@@ -9,6 +9,8 @@ export type TeamSide = 'near' | 'far';
 export type ShotType = 'serve' | 'clear' | 'drop' | 'smash' | 'drive' | 'net' | 'lift';
 export type HitQuality = 'perfect' | 'good' | 'stretch' | 'late';
 export type ServiceBox = 'right' | 'left';
+/** 'sim' = measured elite speeds; 'arcade' = same trajectory shapes, fastest strokes scaled down for playability */
+export type RealismMode = 'sim' | 'arcade';
 
 export interface MatchConfig {
   discipline: Discipline;
@@ -21,6 +23,17 @@ export interface MatchConfig {
   cinematicHud: boolean;
   showcase45?: boolean;
   soundEnabled: boolean;
+  realism?: RealismMode;
+}
+
+/** One point of the predicted shuttle trajectory (flight time t is measured from launch) */
+export interface PredictionSample {
+  t: number;
+  x: number;
+  y: number;
+  z: number;
+  vy: number;
+  hSpeed: number;
 }
 
 export interface ShuttlePrediction {
@@ -33,6 +46,10 @@ export interface ShuttlePrediction {
   interceptPoint: THREE.Vector3;
   interceptTime: number;
   peakY: number;
+  /** Trajectory samples every ~24 ms from launch until landing (used for contact planning) */
+  samples: PredictionSample[];
+  /** Flight time already elapsed when this prediction was computed (re-predictions after net cord) */
+  t0: number;
 }
 
 export interface RacketFaceContact {

@@ -25,6 +25,7 @@ import { VenueManager } from '../scenes/VenueManager';
 import { DynamicCamera } from '../camera/DynamicCamera';
 import { InputManager } from '../input/InputManager';
 import { RealismStats } from '../debug/RealismStats';
+import { DEFAULT_REALISM, getBaseStrokeSpeed } from '../engine/RealismProfile';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -529,6 +530,15 @@ export class BadmintonGame {
       (isBlackFlash ? 1.24 : isJumpSmash ? 1.14 : 1.0) *
       (quality === 'perfect' ? 1.05 : quality === 'late' ? 0.92 : 1.0);
 
+    // Speed-first strokes: launch speed comes from the player's power (gender profile x stamina x difficulty),
+    // and the solver finds the angle. Drops aimed close to the net are slow, deeper ones fast/sliced.
+    const dropIsFast = Math.abs(targetZ) > 1.75;
+    const launchSpeed =
+      getBaseStrokeSpeed(this.config.realism ?? DEFAULT_REALISM, actor.palette.gender, shotType, dropIsFast) *
+      actor.getPowerMultiplier() *
+      aiDiffPower *
+      (isBlackFlash ? 1.1 : isJumpSmash ? 1.05 : 1.0);
+
     const { velocity: vel, faceContact } = solveShotWithRacketFace({
       origin,
       actorPos: actor.pos,
@@ -539,6 +549,8 @@ export class BadmintonGame {
       quality,
       powerScale,
       allowRiskyNetCord: true,
+      launchSpeed,
+      courtHalfWidth: this.rules.isDoubles() ? COURT.HALF_DOUBLES_WIDTH : COURT.HALF_SINGLES_WIDTH,
     });
 
     // Determine backhand vs forehand side relative to right-handed actor facing net
@@ -630,9 +642,8 @@ export class BadmintonGame {
       shotType
     );
 
-    const speedKmh = Math.round(
-      vel.length() * 6.8 + (isBlackFlash ? 65 : isJumpSmash ? 40 : shotType === 'smash' ? 24 : 0)
-    );
+    // HUD shows the true physical launch speed (m/s -> km/h)
+    const speedKmh = Math.round(vel.length() * 3.6);
     if (this.stats) {
       const horiz = Math.hypot(vel.x, vel.z);
       this.stats.onShot({

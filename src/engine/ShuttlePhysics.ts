@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { HitQuality, RacketFaceContact, ShotType, ShuttlePrediction, TeamSide } from '../types';
+import { HitQuality, PredictionSample, RacketFaceContact, ShotType, ShuttlePrediction, TeamSide } from '../types';
 import { COURT, getNetHeightAtX } from './CourtConstants';
+import { isSpeedFirstShot } from './RealismProfile';
 
 /**
  * Authentic Badminton Shuttlecock Aerodynamics
@@ -127,7 +128,7 @@ export class ShuttlePhysics {
             this.vel.set(this.vel.x * 0.15, -0.8, -this.vel.z * 0.12);
             netCollision = 'blocked';
             netContactPos = new THREE.Vector3(crossX, crossY, 0);
-            this.prediction = this.computePrediction(this.pos, this.vel, this.lastHitterTeam, 0);
+            this.prediction = this.computePrediction(this.pos, this.vel, this.lastHitterTeam, 0, this.flightTime);
           } else if (crossY <= cordTop) {
             const forwardSpeed = Math.abs(this.vel.z);
             const clearsTape =
@@ -144,13 +145,13 @@ export class ShuttlePhysics {
               );
               netCollision = 'over_cord';
               netContactPos = new THREE.Vector3(crossX, netTop, 0);
-              this.prediction = this.computePrediction(this.pos, this.vel, this.lastHitterTeam, 0);
+              this.prediction = this.computePrediction(this.pos, this.vel, this.lastHitterTeam, 0, this.flightTime);
             } else {
               this.pos.set(crossX, crossY, prevZ >= 0 ? 0.04 : -0.04);
               this.vel.set(this.vel.x * 0.12, 0.3, -this.vel.z * 0.16);
               netCollision = 'blocked';
               netContactPos = new THREE.Vector3(crossX, netTop, 0);
-              this.prediction = this.computePrediction(this.pos, this.vel, this.lastHitterTeam, 0);
+              this.prediction = this.computePrediction(this.pos, this.vel, this.lastHitterTeam, 0, this.flightTime);
             }
           }
         }
@@ -179,7 +180,8 @@ export class ShuttlePhysics {
     origin: THREE.Vector3,
     velocity: THREE.Vector3,
     hitterTeam: TeamSide,
-    sliceSpin = 0
+    sliceSpin = 0,
+    t0 = 0
   ): ShuttlePrediction {
     let x = origin.x;
     let y = origin.y;
@@ -188,7 +190,8 @@ export class ShuttlePhysics {
     let vy = velocity.y;
     let vz = velocity.z;
 
-    const dt = 0.012;
+    // Midpoint integration at 6 ms (matches the live 4 ms midpoint integrator closely even for 90+ m/s smashes)
+    const dt = 0.006;
     let t = 0;
     let netCrossX = 0;
     let netCrossY = 99;
@@ -201,27 +204,36 @@ export class ShuttlePhysics {
 
     const targetSideSign = hitterTeam === 'near' ? -1 : 1;
     const dragK = SHUTTLE_DRAG_K * (1 + Math.abs(sliceSpin) * 0.12);
+    const samples: PredictionSample[] = [
+      { t: t0, x, y, z, vy, hSpeed: Math.hypot(vx, vz) },
+    ];
 
-    for (let step = 0; step < 360; step++) {
+    for (let step = 0; step < 720; step++) {
       const prevZ = z;
       const prevY = y;
       const prevX = x;
 
       const s = Math.hypot(vx, vy, vz);
       const sliceAccelX = sliceSpin * Math.exp(-t * 2.2) * 1.45;
-      const ax = -dragK * s * vx + sliceAccelX;
-      const ay = -SHUTTLE_GRAVITY - dragK * s * vy;
-      const az = -dragK * s * vz;
-
-      vx += ax * dt;
-      vy += ay * dt;
-      vz += az * dt;
-      x += vx * dt;
-      y += vy * dt;
-      z += vz * dt;
+      const ax1 = -dragK * s * vx + sliceAccelX;
+      const ay1 = -SHUTTLE_GRAVITY - dragK * s * vy;
+      const az1 = -dragK * s * vz;
+      const mvx = vx + ax1 * dt * 0.5;
+      const mvy = vy + ay1 * dt * 0.5;
+      const mvz = vz + az1 * dt * 0.5;
+      const ms = Math.hypot(mvx, mvy, mvz);
+      vx += (-dragK * ms * mvx + sliceAccelX) * dt;
+      vy += (-SHUTTLE_GRAVITY - dragK * ms * mvy) * dt;
+      vz += (-dragK * ms * mvz) * dt;
+      x += mvx * dt;
+      y += mvy * dt;
+      z += mvz * dt;
       t += dt;
 
       if (y > peakY) peakY = y;
+      if (step % 4 === 3 && y > 0.03) {
+        samples.push({ t: t0 + t, x, y, z, vy, hSpeed: Math.hypot(vx, vz) });
+      }
 
       if (!crossedNet && ((prevZ > 0 && z <= 0) || (prevZ < 0 && z >= 0))) {
         crossedNet = true;
@@ -255,8 +267,13 @@ export class ShuttlePhysics {
       interceptPoint.set(x, Math.abs(z) < 2.9 ? 0.92 : 1.25, z);
       interceptTime = Math.max(0.15, t - 0.12);
     }
+    // Express times on the shuttle's flight clock (matters for re-predictions after a net cord)
+    interceptTime += t0;
+    t += t0;
 
     return {
+      samples,
+      t0,
       landX: x,
       landZ: z,
       timeToLand: t,
@@ -286,6 +303,13 @@ export function solveShotWithRacketFace(params: {
   quality: HitQuality;
   powerScale: number;
   allowRiskyNetCord?: boolean;
+  /**
+   * Speed-first strokes (smash / drive / overhead drop): the launch speed set by the player's power.
+   * The solver then searches the launch ANGLE (steepest that clears the net) instead of tuning speed.
+   */
+  launchSpeed?: number;
+  /** Half court width used to keep speed-first strokes inside the sidelines */
+  courtHalfWidth?: number;
 }): { velocity: THREE.Vector3; faceContact: RacketFaceContact } {
   const { origin, actorPos, hitterTeam, targetX, targetZ, shotType, quality, powerScale } = params;
 
@@ -410,7 +434,25 @@ export function solveShotWithRacketFace(params: {
   let bestSpeed = 20;
   let chosenAngle = angleDeg;
 
-  for (let attempt = 0; attempt < 4; attempt++) {
+  const speedFirst =
+    params.launchSpeed !== undefined && isSpeedFirstShot(shotType, isUnderhand)
+      ? solveSpeedFirst({
+          origin,
+          dirX,
+          dirZ,
+          horizDist,
+          dragK,
+          v0: params.launchSpeed,
+          shotType,
+          timingPitchBiasDeg,
+          quality,
+          courtHalfWidth: params.courtHalfWidth ?? COURT.HALF_DOUBLES_WIDTH,
+          riskyNet:
+            Boolean(params.allowRiskyNetCord) && shotType === 'drop' && Math.random() < 0.085,
+        })
+      : null;
+
+  for (let attempt = 0; attempt < 4 && !speedFirst; attempt++) {
     let lo = 4.0;
     let hi = shotType === 'smash' ? 68.0 * powerScale : 54.0 * powerScale;
     let netYAtMid = 0;
@@ -430,12 +472,16 @@ export function solveShotWithRacketFace(params: {
     chosenAngle += 4.5;
   }
 
-  if (params.allowRiskyNetCord && (shotType === 'net' || shotType === 'drop') && Math.random() < 0.085) {
-    chosenAngle -= 2.3;
-  }
-
-  if (quality === 'perfect' && shotType === 'smash') {
-    bestSpeed *= 1.04;
+  if (speedFirst) {
+    bestSpeed = speedFirst.speed;
+    chosenAngle = speedFirst.elevDeg;
+  } else {
+    if (params.allowRiskyNetCord && (shotType === 'net' || shotType === 'drop') && Math.random() < 0.085) {
+      chosenAngle -= 2.3;
+    }
+    if (quality === 'perfect' && shotType === 'smash') {
+      bestSpeed *= 1.04;
+    }
   }
 
   const rad = (chosenAngle * Math.PI) / 180;
@@ -462,4 +508,128 @@ export function solveShotWithRacketFace(params: {
   };
 
   return { velocity, faceContact };
+}
+
+/** 2D (range, height) flight with the same quadratic drag & midpoint integrator as the live shuttle */
+function simFlight2D(
+  speed: number,
+  elevDeg: number,
+  y0: number,
+  netR: number,
+  dragK: number
+): { land: number; netY: number; time: number } {
+  const rad = (elevDeg * Math.PI) / 180;
+  let r = 0;
+  let y = y0;
+  let vr = speed * Math.cos(rad);
+  let vy = speed * Math.sin(rad);
+  let netY = -99; // stays -99 if the shuttle lands before reaching the net
+  let t = 0;
+  const dt = 0.004;
+  for (let i = 0; i < 1500; i++) {
+    const prevR = r;
+    const prevY = y;
+    const sp = Math.hypot(vr, vy);
+    const mvr = vr + -dragK * sp * vr * dt * 0.5;
+    const mvy = vy + (-SHUTTLE_GRAVITY - dragK * sp * vy) * dt * 0.5;
+    const ms = Math.hypot(mvr, mvy);
+    vr += -dragK * ms * mvr * dt;
+    vy += (-SHUTTLE_GRAVITY - dragK * ms * mvy) * dt;
+    r += mvr * dt;
+    y += mvy * dt;
+    t += dt;
+    if (prevR < netR && r >= netR) {
+      netY = prevY + (y - prevY) * ((netR - prevR) / Math.max(1e-6, r - prevR));
+    }
+    if (y <= 0.03) {
+      const frac = (prevY - 0.03) / Math.max(1e-6, prevY - y);
+      r = prevR + (r - prevR) * frac;
+      t = t - dt + dt * frac;
+      break;
+    }
+  }
+  return { land: r, netY, time: t };
+}
+
+/** Elevation search window (deg) and net margin (m above tape) for each speed-first stroke */
+const SPEED_FIRST_WINDOWS: Partial<Record<ShotType, { min: number; max: number; margin: number }>> = {
+  // margins sit above the live net-cord band (tape top + 0.048 m) so a legal solve never clips the cord
+  smash: { min: -40, max: 6, margin: 0.075 },
+  drive: { min: -10, max: 16, margin: 0.09 },
+  drop: { min: -16, max: 10, margin: 0.1 },
+};
+
+/**
+ * Speed-first ballistic solve: keep the stroke's launch speed (player power) and find the launch angle.
+ * - Smash: steepest angle that still clears the tape; aims at the target only if the target is deeper
+ *   than that steepest landing (a faster smash naturally lands shorter / steeper thanks to drag).
+ * - Drive / drop: angle that lands on the target, as flat/steep as the speed allows.
+ * Speed only drops (in 6% steps) when even the steepest legal angle would land out / too deep.
+ */
+function solveSpeedFirst(p: {
+  origin: THREE.Vector3;
+  dirX: number;
+  dirZ: number;
+  horizDist: number;
+  dragK: number;
+  v0: number;
+  shotType: ShotType;
+  timingPitchBiasDeg: number;
+  quality: HitQuality;
+  courtHalfWidth: number;
+  riskyNet: boolean;
+}): { speed: number; elevDeg: number } | null {
+  const win = SPEED_FIRST_WINDOWS[p.shotType];
+  if (!win) return null;
+
+  // Late / stretched contact behind the body cannot be hit as steeply or as hard
+  const qualitySpeed = p.quality === 'perfect' ? 1.0 : p.quality === 'good' ? 0.95 : p.quality === 'stretch' ? 0.86 : 0.8;
+  const qualityLift = p.quality === 'late' ? 6 : p.quality === 'stretch' ? 3.5 : 0;
+  const elevMin = win.min + Math.max(0, p.timingPitchBiasDeg) * 1.2 + qualityLift;
+  const elevMax = win.max + qualityLift;
+  const netR = Math.abs(p.origin.z) / Math.max(0.15, Math.abs(p.dirZ));
+  const netCrossX = p.origin.x + p.dirX * netR;
+  // A risky drop skims the tape (may roll over the cord or be blocked)
+  const netTop = getNetHeightAtX(netCrossX) + (p.riskyNet ? 0.01 : win.margin);
+  // Longest legal landing along this direction (baseline or sideline, small safety margin)
+  const toBase = (COURT.HALF_LENGTH - 0.14 + Math.abs(p.origin.z)) / Math.max(0.15, Math.abs(p.dirZ));
+  const toSide =
+    Math.abs(p.dirX) > 1e-3
+      ? (p.courtHalfWidth - 0.06 - Math.sign(p.dirX) * p.origin.x) / Math.abs(p.dirX)
+      : 99;
+  const courtLimit = Math.max(0.5, Math.min(toBase, toSide));
+  // Drops must die near the target; smashes/drives may land deeper than aimed but must stay in.
+  const maxLand = p.shotType === 'drop' ? Math.min(courtLimit, p.horizDist + 0.9) : courtLimit;
+
+  for (let k = 0; k < 9; k++) {
+    const v = p.v0 * qualitySpeed * (1 - 0.06 * k);
+    const atMax = simFlight2D(v, elevMax, p.origin.y, netR, p.dragK);
+    if (atMax.netY < netTop) continue; // cannot even clear at the highest allowed angle
+
+    let eSteep = elevMin;
+    if (simFlight2D(v, elevMin, p.origin.y, netR, p.dragK).netY < netTop) {
+      let lo = elevMin;
+      let hi = elevMax;
+      for (let i = 0; i < 14; i++) {
+        const mid = (lo + hi) * 0.5;
+        if (simFlight2D(v, mid, p.origin.y, netR, p.dragK).netY >= netTop) hi = mid;
+        else lo = mid;
+      }
+      eSteep = hi;
+    }
+    const lMin = simFlight2D(v, eSteep, p.origin.y, netR, p.dragK).land;
+    if (lMin > maxLand) continue;
+    if (p.horizDist <= lMin) return { speed: v, elevDeg: eSteep };
+    if (atMax.land <= p.horizDist) return { speed: v, elevDeg: elevMax };
+
+    let lo = eSteep;
+    let hi = elevMax;
+    for (let i = 0; i < 14; i++) {
+      const mid = (lo + hi) * 0.5;
+      if (simFlight2D(v, mid, p.origin.y, netR, p.dragK).land < p.horizDist) lo = mid;
+      else hi = mid;
+    }
+    return { speed: v, elevDeg: (lo + hi) * 0.5 };
+  }
+  return null;
 }

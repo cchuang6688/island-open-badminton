@@ -19,6 +19,8 @@ game.setVenue(game.config.venue);
 
 // Opt-in realism telemetry for measurement: ?stats (optionally &simspeed=8 for fixed-step fast simulation)
 const params = new URLSearchParams(window.location.search);
+// ?realism=sim switches to measured elite stroke speeds (default 'arcade' keeps smashes defendable)
+if (params.get('realism') === 'sim') game.config.realism = 'sim';
 if (params.has('stats')) {
   game.stats = new RealismStats();
   game.simSpeed = Math.max(1, Math.min(240, Number(params.get('simspeed') ?? '1') || 1));
