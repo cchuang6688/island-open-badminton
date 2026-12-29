@@ -1860,9 +1860,7 @@ export class BadmintonGame {
         canManualReplay:
           !this.replay.active &&
           this.replay.canReplay() &&
-          (this.phase === 'point_celebration' ||
-            this.phase === 'serve_ready' ||
-            this.phase === 'match_over'),
+          this.phase !== 'menu',
       },
     });
   }

@@ -145,9 +145,10 @@ export class DynamicCamera {
   }
 
   /**
-   * Dramatic low-angle courtside highlight replay camera (matching Badminton 27's REPLAY mode):
-   * - Sweeps smoothly at low courtside elevation (1.25-1.75m) with punchy 30° telephoto framing
-   * - Orbits gently around the diving / jump-smashing highlight focus point!
+   * Dramatic courtside telephoto highlight replay camera (matching Badminton 27's REPLAY mode):
+   * - Sweeps smoothly at elevated courtside height (2.65-3.20m, cleanly above perimeter boards)
+   * - Always looks slightly downward toward the highlight player & green court (y = 0.85-1.35m)
+   *   so the player, court lines, net, and shuttle remain heroically framed!
    */
   public updateReplay(params: {
     dt: number;
@@ -158,29 +159,36 @@ export class DynamicCamera {
     isPortrait45?: boolean;
   }): void {
     const { dt, focusPos, shuttlePos, progress, sideSign, isPortrait45 } = params;
-    const sweepAngle = (progress - 0.5) * 0.52;
-    const radius = isPortrait45 ? 5.6 : 4.65;
+    const sweepAngle = (progress - 0.5) * 0.46;
+    const radius = isPortrait45 ? 7.4 : 6.4;
+
+    // Anchor target on the highlight player / court center, blending gently toward shuttle XZ (never chasing high lobs into ceiling!)
+    const targetLook = new THREE.Vector3(
+      THREE.MathUtils.clamp(THREE.MathUtils.lerp(focusPos.x, shuttlePos.x, 0.28), -3.2, 3.2),
+      THREE.MathUtils.clamp(THREE.MathUtils.lerp(focusPos.y, Math.min(shuttlePos.y, 1.9), 0.22), 0.82, 1.38),
+      THREE.MathUtils.clamp(THREE.MathUtils.lerp(focusPos.z, shuttlePos.z, 0.28), -5.6, 5.6)
+    );
+
     const camX = THREE.MathUtils.clamp(
-      focusPos.x + sideSign * Math.cos(sweepAngle) * radius,
-      -5.4,
-      5.4
+      targetLook.x + sideSign * Math.cos(sweepAngle) * radius * 0.88,
+      -6.2,
+      6.2
     );
+    const zBackSign = targetLook.z >= 0 ? 1 : -1;
     const camZ = THREE.MathUtils.clamp(
-      focusPos.z + Math.sin(sweepAngle) * radius * 0.85 + (focusPos.z >= 0 ? 1.85 : -1.85),
-      -8.2,
-      8.2
+      targetLook.z + zBackSign * (3.6 + Math.sin(sweepAngle) * 1.4),
+      -8.8,
+      8.8
     );
-    const camY = THREE.MathUtils.lerp(1.18, 1.72, Math.sin(progress * Math.PI));
+    const camY = THREE.MathUtils.lerp(2.65, 3.22, Math.sin(progress * Math.PI));
 
     const targetPos = new THREE.Vector3(camX, camY, camZ);
-    const targetLook = focusPos.clone().lerp(shuttlePos, 0.25);
-    targetLook.y = THREE.MathUtils.clamp(targetLook.y, 0.42, 2.35);
 
     const smooth = 1 - Math.exp(-dt * 7.5);
     this.currentPos.lerp(targetPos, smooth);
     this.currentLook.lerp(targetLook, smooth);
 
-    const replayFov = isPortrait45 ? 35 : 30.5;
+    const replayFov = isPortrait45 ? 36 : 32;
     if (Math.abs(this.camera.fov - replayFov) > 0.05) {
       this.camera.fov += (replayFov - this.camera.fov) * Math.min(1, dt * 8);
       this.camera.updateProjectionMatrix();
