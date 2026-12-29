@@ -49,6 +49,13 @@ export class RealismStats {
   private rallyAccPeak = new Map<string, number>();
   private prevVel = new Map<string, { x: number; z: number }>();
   public simTime = 0;
+  public patterns: Record<string, { count: number; steps: number }> = {};
+
+  public onPattern(zone: string, steps: number): void {
+    const e = (this.patterns[zone] ??= { count: 0, steps: 0 });
+    e.count += 1;
+    e.steps += steps;
+  }
 
   public onFrame(dt: number, players: Array<{ id: string; vx: number; vz: number }>, rallyLive: boolean): void {
     this.simTime += dt;
@@ -106,5 +113,6 @@ export class RealismStats {
     this.speedHist.fill(0);
     this.peakSpeeds = [];
     this.peakAccels = [];
+    this.patterns = {};
   }
 }

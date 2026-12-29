@@ -32,6 +32,9 @@ export interface AIDecision {
   moveTargetZ: number;
   /** Set once, when the AI commits to a contact-timed stroke */
   beginStroke?: PlannedStroke;
+  /** Planned contact (flight clock) and position, when the AI has a contact plan */
+  contactT?: number;
+  contactPos?: THREE.Vector3;
   wantsShot: boolean;
   shotType: ShotType;
   aimX: number;
@@ -321,6 +324,8 @@ export class BadmintonAI {
         moveTargetX: THREE.MathUtils.clamp(stance.x, -halfW - 0.5, halfW + 0.5),
         moveTargetZ: stance.z,
         beginStroke,
+        contactT: plan.t,
+        contactPos: plan.point,
         wantsShot: false,
         shotType: 'clear',
         aimX: 0,

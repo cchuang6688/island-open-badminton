@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
 import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
+import { FootworkPattern, samplePatternBody } from './FootworkPlanner';
 
 export type AnimState =
   | 'idle'
@@ -232,6 +233,12 @@ export class ProceduralCharacter {
   private strokeIkActive = false;
   private jumpHeight = 0.4;
   private lastSwingSyncErr: number | null = null;
+  /** Active footwork pattern: planned steps that carry the pelvis (feet lead the body) */
+  private footPattern: FootworkPattern | null = null;
+  private patternClock = 0;
+  private patternNextStep = 0;
+  public patternSeq = -1;
+  private patternBody = new THREE.Vector3();
   private jumpRise = 0.29;
   private legIkBlend = 1.0;
   private leftFoot = {
@@ -729,6 +736,45 @@ export class ProceduralCharacter {
     (this.selectionRing.material as THREE.MeshBasicMaterial).color.setHex(color);
   }
 
+  public hasFootPattern(): boolean {
+    return this.footPattern !== null;
+  }
+
+  public getFootPatternGoal(): THREE.Vector3 | null {
+    return this.footPattern ? this.footPattern.goal : null;
+  }
+
+  public startFootPattern(pattern: FootworkPattern, seq: number): void {
+    this.footPattern = pattern;
+    this.patternClock = 0;
+    this.patternNextStep = 0;
+    this.patternSeq = seq;
+  }
+
+  public abortFootPattern(): void {
+    this.footPattern = null;
+  }
+
+  /**
+   * Advance the footwork pattern: launch each planned step on time and move the pelvis along the
+   * pattern. Returns the pelvis ground position, or null when no pattern is running.
+   */
+  public advanceFootPattern(dt: number): THREE.Vector3 | null {
+    const pat = this.footPattern;
+    if (!pat) return null;
+    this.patternClock += dt;
+    while (this.patternNextStep < pat.steps.length && pat.steps[this.patternNextStep].start <= this.patternClock) {
+      const st = pat.steps[this.patternNextStep];
+      const foot = st.foot === 'L' ? this.leftFoot : this.rightFoot;
+      this.startFootStep(foot, st.target, Math.max(0.09, st.duration - (this.patternClock - st.start)), st.lift);
+      if (st.kind === 'lunge') this.pendingDust = 'lunge';
+      this.patternNextStep++;
+    }
+    const done = samplePatternBody(pat, this.patternClock, this.patternBody);
+    if (done) this.footPattern = null;
+    return this.patternBody;
+  }
+
   /** Top-speed factor from fatigue only (split timing now sharpens the first step instead of top speed) */
   public getSpeedMultiplier(): number {
     return 0.78 + 0.22 * Math.min(1, this.stamina / 65);
@@ -1068,6 +1114,7 @@ export class ProceduralCharacter {
     this.recentDiveTimer = 1.35;
     this.strokeScheduled = false;
     this.strokeIkActive = false;
+    this.footPattern = null;
     this.collapsedFromDive = stayCollapsed;
     this.hitCooldown = 0.36;
     this.drainStamina(15);
@@ -1112,6 +1159,7 @@ export class ProceduralCharacter {
     this.scissorSwapFired = false;
     this.strokeScheduled = false;
     this.strokeIkActive = false;
+    this.footPattern = null;
     this.ikTimer = 0;
     this.brakeHoldTimer = 0;
     this.pendingDust = 'none';
@@ -1518,7 +1566,9 @@ export class ProceduralCharacter {
     const lErr = Math.hypot(lIdeal.x - this.leftFoot.worldPos.x, lIdeal.z - this.leftFoot.worldPos.z);
     const rErr = Math.hypot(rIdeal.x - this.rightFoot.worldPos.x, rIdeal.z - this.rightFoot.worldPos.z);
 
-    if (isLungeState && this.lungeRecoilTimer <= 0) {
+    if (this.footPattern) {
+      // Steps are planned by the footwork pattern (feet lead the body): no reactive stepping
+    } else if (isLungeState && this.lungeRecoilTimer <= 0) {
       // Shoot lead (right) foot aggressively into the front lunge once, then LOCK HARD on the mat!
       if (!this.rightFoot.stepping && rErr > 0.42 && !this.leftFoot.stepping) {
         this.startFootStep(this.rightFoot, rIdeal, 0.13, 0.12);

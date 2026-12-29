@@ -19,6 +19,7 @@ import { ShuttleVisuals } from '../engine/ShuttleVisuals';
 import { AudioEngine } from '../engine/AudioEngine';
 import { RulesEngine, ScoreSnapshot } from './RulesEngine';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
+import { planFootwork } from '../characters/FootworkPlanner';
 import { getRosterForDiscipline, DisciplineRoster } from '../characters/RosterPresets';
 import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
 import { QueuedShotCommand } from '../input/InputManager';
@@ -770,7 +771,7 @@ export class BadmintonGame {
     this.renderer.render(this.scene, this.dynamicCam.camera);
   };
 
-  private stepFrame(dt: number): void {
+  public stepFrame(dt: number): void {
     if (this.debugFrozen) return;
     if (!this.isPaused) {
       if (this.hitStopTimer > 0) {
@@ -1497,7 +1498,52 @@ export class BadmintonGame {
       dt,
     });
 
-    if (actor.animState !== 'dive') {
+    // Footwork patterns: once the AI knows where & when it will hit, plan the textbook step sequence
+    // for that corner and let the planned steps carry the body there.
+    const goalDist = Math.hypot(decision.moveTargetX - actor.pos.x, decision.moveTargetZ - actor.pos.z);
+    if (actor.hasFootPattern()) {
+      const g = actor.getFootPatternGoal()!;
+      const drift = Math.hypot(g.x - decision.moveTargetX, g.z - decision.moveTargetZ);
+      if (drift > 0.45 || actor.patternSeq !== this.shotSequence || actor.lungeRecoilTimer > 0) {
+        actor.abortFootPattern();
+      }
+    } else if (
+      decision.contactT !== undefined &&
+      decision.contactPos &&
+      actor.patternSeq !== this.shotSequence &&
+      actor.lungeRecoilTimer <= 0 &&
+      actor.animState !== 'split_step' &&
+      actor.animState !== 'dive' &&
+      Math.hypot(actor.vel.x, actor.vel.z) < 1.6 &&
+      goalDist > 0.55
+    ) {
+      actor.patternSeq = this.shotSequence;
+      const fwdZ = actor.team === 'near' ? -1 : 1;
+      const pattern = planFootwork({
+        pos: actor.pos,
+        goal: new THREE.Vector3(decision.moveTargetX, 0, decision.moveTargetZ),
+        fwd: new THREE.Vector3(0, 0, fwdZ),
+        right: new THREE.Vector3(actor.team === 'near' ? 1 : -1, 0, 0),
+        timeAvail: decision.contactT - this.shuttlePhysics.flightTime,
+        limits,
+        isFrontCourtContact: Math.abs(decision.contactPos.z) < 2.9 && decision.contactPos.y < 1.85,
+        landBeforeContact: decision.contactPos.y >= 1.8 ? 0.14 : 0.0,
+      });
+      if (pattern) {
+        actor.startFootPattern(pattern, this.shotSequence);
+        this.stats?.onPattern(pattern.zone, pattern.steps.length);
+      }
+    }
+
+    const patternBody = actor.animState !== 'dive' ? actor.advanceFootPattern(dt) : null;
+    if (patternBody) {
+      const nvx = (patternBody.x - actor.pos.x) / Math.max(1e-4, dt);
+      const nvz = (patternBody.z - actor.pos.z) / Math.max(1e-4, dt);
+      actor.vel.x += (nvx - actor.vel.x) * Math.min(1, dt * 30);
+      actor.vel.z += (nvz - actor.vel.z) * Math.min(1, dt * 30);
+      actor.pos.x = patternBody.x;
+      actor.pos.z = patternBody.z;
+    } else if (actor.animState !== 'dive') {
       const dx = decision.moveTargetX - actor.pos.x;
       const dz = decision.moveTargetZ - actor.pos.z;
       const dist = Math.hypot(dx, dz);
