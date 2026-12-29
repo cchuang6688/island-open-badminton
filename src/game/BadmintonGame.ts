@@ -24,6 +24,7 @@ import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
 import { VenueManager } from '../scenes/VenueManager';
 import { DynamicCamera } from '../camera/DynamicCamera';
 import { InputManager } from '../input/InputManager';
+import { RealismStats } from '../debug/RealismStats';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -106,6 +107,10 @@ export class BadmintonGame {
   private lastShotWasBlackFlash = false;
   private lastHumanControlMode: Exclude<ControlMode, 'ai_vs_ai'> = 'hybrid';
   private autoRematchTimer = 0;
+
+  /** Opt-in realism telemetry (`?stats`) and fixed-step fast simulation for headless measurement */
+  public stats: RealismStats | null = null;
+  public simSpeed = 1;
 
   private rafId = 0;
   private lastFrameMs = 0;
@@ -468,6 +473,8 @@ export class BadmintonGame {
     const receivers = server.team === 'near' ? this.farPlayers : this.nearPlayers;
     receivers.forEach((p) => p.triggerSplitStep(false));
 
+    this.stats?.onServe();
+
     this.rules.isServeShotInFlight = true;
     this.rules.rallyCount = 1;
     this.shotSequence += 1;
@@ -626,6 +633,24 @@ export class BadmintonGame {
     const speedKmh = Math.round(
       vel.length() * 6.8 + (isBlackFlash ? 65 : isJumpSmash ? 40 : shotType === 'smash' ? 24 : 0)
     );
+    if (this.stats) {
+      const horiz = Math.hypot(vel.x, vel.z);
+      this.stats.onShot({
+        team: actor.team,
+        shotType,
+        isJumpSmash,
+        isDive,
+        quality,
+        v0: vel.length(),
+        elevDeg: THREE.MathUtils.radToDeg(Math.atan2(vel.y, horiz)),
+        originY: origin.y,
+        originZ: origin.z,
+        hudKmh: speedKmh,
+        swingSyncErr: isDive ? null : actor.getSwingSyncError(),
+        airborneAtContact: isJumpSmash ? actor.getPelvisLift() > 0.12 : null,
+      });
+    }
+
     const event: ShotEvent = {
       hitterId: actor.id,
       team: actor.team,
@@ -680,6 +705,15 @@ export class BadmintonGame {
     const dt = Math.min(0.04, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));
     this.lastFrameMs = nowMs;
 
+    const steps = this.simSpeed > 1 ? Math.round(this.simSpeed) : 1;
+    for (let i = 0; i < steps; i++) {
+      this.stepFrame(steps > 1 ? 1 / 60 : dt);
+    }
+
+    this.renderer.render(this.scene, this.dynamicCam.camera);
+  };
+
+  private stepFrame(dt: number): void {
     if (!this.isPaused) {
       if (this.hitStopTimer > 0) {
         // Tactile sweet-spot hit-stop: freeze shuttle & player rig right at contact while shockwave & camera pulse!
@@ -699,9 +733,7 @@ export class BadmintonGame {
         this.updateSimulation(dt);
       }
     }
-
-    this.renderer.render(this.scene, this.dynamicCam.camera);
-  };
+  }
 
   private updateSimulation(dt: number): void {
     if (this.bannerTimer > 0) {
@@ -716,6 +748,14 @@ export class BadmintonGame {
     const isMenuDemo = this.phase === 'menu';
     const isAiVsAi = this.config.controlMode === 'ai_vs_ai';
     const isRallyLive = this.phase === 'rally' || (isMenuDemo && this.shuttlePhysics.active);
+
+    if (this.stats) {
+      this.stats.onFrame(
+        dt,
+        [...this.nearPlayers, ...this.farPlayers].map((p) => ({ id: p.id, vx: p.vel.x, vz: p.vel.z })),
+        this.phase === 'rally'
+      );
+    }
 
     // Handle Doubles partner manual swap (Tab) when human is playing
     if (!isMenuDemo && !isAiVsAi && this.rules.isDoubles() && this.input.consumePartnerSwap()) {
@@ -1341,6 +1381,7 @@ export class BadmintonGame {
       this.shuttlePhysics.netCordTouched
     );
     this.lastPointInfo = info;
+    this.stats?.onPoint(info.winner, info.reason);
 
     const snap = this.rules.getSnapshot();
     this.venueManager.updateScoreboards(snap.nearPoints, snap.farPoints, snap.nearSets, snap.farSets);

@@ -1,6 +1,7 @@
 import './styles.css';
 import { BadmintonGame, GameUIState } from './game/BadmintonGame';
 import { GameUI } from './ui/GameUI';
+import { RealismStats } from './debug/RealismStats';
 
 const canvasContainer = document.getElementById('canvas-container')!;
 const hudRoot = document.getElementById('hud-root')!;
@@ -15,3 +16,11 @@ const game = new BadmintonGame(canvasContainer, (state: GameUIState) => {
 ui = new GameUI(hudRoot, menuRoot, game);
 // Trigger initial menu render
 game.setVenue(game.config.venue);
+
+// Opt-in realism telemetry for measurement: ?stats (optionally &simspeed=8 for fixed-step fast simulation)
+const params = new URLSearchParams(window.location.search);
+if (params.has('stats')) {
+  game.stats = new RealismStats();
+  game.simSpeed = Math.max(1, Math.min(240, Number(params.get('simspeed') ?? '1') || 1));
+  (window as unknown as { __island: unknown }).__island = { game, stats: game.stats };
+}

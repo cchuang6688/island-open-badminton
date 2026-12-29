@@ -63,6 +63,18 @@ function easeWhip(t: number): number {
   return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
 }
 
+/** Animation phase (0..1) at which each stroke's racket head is at peak speed / visually meets the shuttle */
+const BASELINE_VISUAL_CONTACT_PHASE: Partial<Record<AnimState, number>> = {
+  swing_overhead: 0.4,
+  swing_smash: 0.4,
+  jump_smash: 0.43,
+  swing_forehand: 0.28,
+  swing_backhand: 0.26,
+  swing_net_touch: 0.27,
+  swing_underhand_lunge: 0.27,
+  swing_serve: 0.27,
+};
+
 function easeOutCubic(t: number): number {
   const x = THREE.MathUtils.clamp(t, 0, 1);
   return 1 - Math.pow(1 - x, 3);
@@ -705,6 +717,21 @@ export class ProceduralCharacter {
     if (active.progress < 0.55) return 1.22;
     if (active.progress > 0.82) return 0.78;
     return 1.04;
+  }
+
+  /**
+   * Telemetry: seconds between "now" and the animation phase where the racket visually meets the shuttle.
+   * Positive = the visual contact is still ahead (swing late), negative = already past (swing early).
+   */
+  public getSwingSyncError(): number | null {
+    const phase = BASELINE_VISUAL_CONTACT_PHASE[this.animState];
+    if (phase === undefined) return null;
+    return phase * this.animDuration - this.animTimer;
+  }
+
+  /** Telemetry: how far the pelvis is lifted above the neutral standing height (m) */
+  public getPelvisLift(): number {
+    return this.currentPose.bodyY - 0.72 * this.heightScale;
   }
 
   public getPowerMultiplier(): number {
