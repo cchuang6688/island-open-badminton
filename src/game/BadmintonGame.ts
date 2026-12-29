@@ -21,6 +21,7 @@ import { RulesEngine, ScoreSnapshot } from './RulesEngine';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
 import { getRosterForDiscipline, DisciplineRoster } from '../characters/RosterPresets';
 import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
+import { QueuedShotCommand } from '../input/InputManager';
 import { VenueManager } from '../scenes/VenueManager';
 import { DynamicCamera } from '../camera/DynamicCamera';
 import { InputManager } from '../input/InputManager';
@@ -56,6 +57,21 @@ const DEFAULT_CONFIG: MatchConfig = {
   showcase45: false,
   soundEnabled: true,
 };
+
+/** A stroke whose swing has been (or will be) started ahead of the physical contact */
+interface ScheduledHit {
+  seq: number;
+  contactT: number; // shuttle flight clock
+  shotType: ShotType;
+  aimX: number;
+  aimZ: number;
+  isJumpSmash: boolean;
+  isUnderhand: boolean;
+  isBackhand: boolean;
+  began: boolean;
+  /** Human auto-timing: aim is read from the input at contact */
+  humanAim: boolean;
+}
 
 const SHOT_LABELS: Record<ShotType, string> = {
   serve: 'SERVE 發球',
@@ -112,6 +128,12 @@ export class BadmintonGame {
   /** Opt-in realism telemetry (`?stats`) and fixed-step fast simulation for headless measurement */
   public stats: RealismStats | null = null;
   public simSpeed = 1;
+  /** Debug (?stats&pausehit): freeze on every racket contact so frames can be inspected */
+  public debugPauseOnHit = false;
+  public debugFrozen = false;
+
+  private scheduledHits = new Map<string, ScheduledHit>();
+  private pendingServe: { server: ProceduralCharacter; short: boolean; timer: number } | null = null;
 
   private rafId = 0;
   private lastFrameMs = 0;
@@ -436,9 +458,25 @@ export class BadmintonGame {
     const holdPos = serverActor.getRacketHitOrigin(1.08);
     this.shuttlePhysics.resetAt(holdPos.x, holdPos.y, holdPos.z, servingTeam);
     this.netFaultPending = false;
+    this.scheduledHits.clear();
+    this.pendingServe = null;
     this.aiServeDelay = isMenuDemo ? 0.55 : 0.85;
     this.ai.reset();
     this.input.consumeShot();
+  }
+
+  /** Start the serve swing; the shuttle leaves the racket on the swing's contact frame */
+  private beginServe(server: ProceduralCharacter, isShortLowServe: boolean): void {
+    if (this.pendingServe) return;
+    const lead = server.getLeadTimeFor('serve', false, false, true);
+    server.beginStroke({
+      shotType: 'serve',
+      isBackhand: false,
+      isJumpSmash: false,
+      isUnderhand: true,
+      timeToContact: lead,
+    });
+    this.pendingServe = { server, short: isShortLowServe, timer: lead };
   }
 
   private executeServe(server: ProceduralCharacter, isShortLowServe: boolean): void {
@@ -644,6 +682,7 @@ export class BadmintonGame {
 
     // HUD shows the true physical launch speed (m/s -> km/h)
     const speedKmh = Math.round(vel.length() * 3.6);
+    if (this.debugPauseOnHit) this.debugFrozen = true;
     if (this.stats) {
       const horiz = Math.hypot(vel.x, vel.z);
       this.stats.onShot({
@@ -725,6 +764,7 @@ export class BadmintonGame {
   };
 
   private stepFrame(dt: number): void {
+    if (this.debugFrozen) return;
     if (!this.isPaused) {
       if (this.hitStopTimer > 0) {
         // Tactile sweet-spot hit-stop: freeze shuttle & player rig right at contact while shockwave & camera pulse!
@@ -797,18 +837,26 @@ export class BadmintonGame {
       if (!isMenuDemo && !isAiVsAi && this.rules.servingTeam === 'near') {
         const queued = this.input.peekFreshShot();
         const splitPressed = this.input.consumeSplitOrDive();
-        if (queued || splitPressed) {
+        if ((queued || splitPressed) && !this.pendingServe) {
           this.input.consumeShot();
           const shortServe = queued?.shotType === 'auto_soft' || queued?.shotType === 'drop';
-          this.executeServe(server, shortServe);
+          this.beginServe(server, shortServe);
         }
-      } else {
+      } else if (!this.pendingServe) {
         this.aiServeDelay -= dt;
         if (this.aiServeDelay <= 0) {
           const shortServe = this.rules.isDoubles()
             ? Math.random() < 0.75
             : Math.random() < 0.42;
-          this.executeServe(server, shortServe);
+          this.beginServe(server, shortServe);
+        }
+      }
+      if (this.pendingServe) {
+        this.pendingServe.timer -= dt;
+        if (this.pendingServe.timer <= 0) {
+          const ps = this.pendingServe;
+          this.pendingServe = null;
+          this.executeServe(ps.server, ps.short);
         }
       }
     } else if (this.phase === 'point_celebration') {
@@ -882,7 +930,12 @@ export class BadmintonGame {
       !livePred.willHitNet &&
       this.preSplitTriggeredSeq !== this.shotSequence
     ) {
-      const timeToContact = livePred.interceptTime - this.shuttlePhysics.flightTime;
+      // Use the receiver's scheduled contact if one exists (that is when the racket really meets the shuttle)
+      let contactT = livePred.interceptTime;
+      for (const [id, sh] of this.scheduledHits) {
+        if (sh.seq === this.shotSequence && !id.startsWith(this.shuttlePhysics.lastHitterTeam)) contactT = sh.contactT;
+      }
+      const timeToContact = contactT - this.shuttlePhysics.flightTime;
       if (timeToContact > 0.04 && timeToContact <= 0.14) {
         this.preSplitTriggeredSeq = this.shotSequence;
         const waitingTeam =
@@ -909,6 +962,7 @@ export class BadmintonGame {
       } else {
         actor.vel.multiplyScalar(Math.max(0, 1 - dt * 10));
       }
+      this.processScheduledHit(actor);
 
       // Clamp player within legal half-court apron
       const maxW = COURT.HALF_DOUBLES_WIDTH + 1.15;
@@ -1179,7 +1233,14 @@ export class BadmintonGame {
 
     // Check buffered shot commands (Left/Right Click or J/K/L/U)
     const queued = this.input.peekFreshShot();
-    if (queued && shuttleIncoming && shuttleOnNearSide && actor.hitCooldown <= 0) {
+    if (queued && shuttleIncoming && actor.hitCooldown <= 0 && !this.scheduledHits.has(actor.id)) {
+      // Auto-timing: schedule the swing onto the best contact point in reach over the next ~0.45 s
+      if (this.scheduleHumanShot(actor, queued)) {
+        this.input.consumeShot();
+        return;
+      }
+    }
+    if (queued && shuttleIncoming && shuttleOnNearSide && actor.hitCooldown <= 0 && !this.scheduledHits.has(actor.id)) {
       if (distXZ <= 1.58 && shuttleY >= 0.22 && shuttleY <= 2.95) {
         this.input.consumeShot();
         const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, shuttleY);
@@ -1212,6 +1273,109 @@ export class BadmintonGame {
         });
       }
     }
+  }
+
+  /** Pick the contact sample for a buffered human shot and schedule the swing onto it */
+  private scheduleHumanShot(actor: ProceduralCharacter, queued: QueuedShotCommand): boolean {
+    const pred = this.shuttlePhysics.prediction;
+    if (!pred || pred.willHitNet) return false;
+    const now = this.shuttlePhysics.flightTime;
+    let best: { t: number; x: number; y: number; z: number } | null = null;
+    let bestScore = Infinity;
+    for (const smp of pred.samples) {
+      if (smp.t < now + 0.02 || smp.t > now + 0.45) continue;
+      if (smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) continue;
+      const ahead = Math.min(0.3, smp.t - now);
+      const px = actor.pos.x + actor.vel.x * ahead * 0.6;
+      const pz = actor.pos.z + actor.vel.z * ahead * 0.6;
+      const dist = Math.hypot(smp.x - px, smp.z - pz);
+      if (dist > 1.45) continue;
+      const score = dist + (smp.t - now) * 0.4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = smp;
+      }
+    }
+    if (!best) return false;
+    const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, best.y);
+    const isUnderhand =
+      resolved.shotType === 'net' ||
+      resolved.shotType === 'lift' ||
+      (Math.abs(best.z) <= 2.98 && best.y < 1.85) ||
+      best.y < 1.28;
+    const relX = best.x - actor.pos.x;
+    this.scheduledHits.set(actor.id, {
+      seq: this.shotSequence,
+      contactT: best.t,
+      shotType: resolved.shotType,
+      aimX: 0,
+      aimZ: 0,
+      isJumpSmash: resolved.isJumpSmash,
+      isUnderhand,
+      isBackhand: relX < -0.18,
+      began: false,
+      humanAim: true,
+    });
+    return true;
+  }
+
+  /** Start scheduled swings on time and fire the shot on the contact frame */
+  private processScheduledHit(actor: ProceduralCharacter): void {
+    const sh = this.scheduledHits.get(actor.id);
+    if (!sh) return;
+    const shuttle = this.shuttlePhysics;
+    const valid =
+      shuttle.active && sh.seq === this.shotSequence && shuttle.lastHitterTeam !== actor.team && actor.animState !== 'dive';
+    if (!valid) {
+      this.scheduledHits.delete(actor.id);
+      actor.cancelScheduledStroke();
+      return;
+    }
+    const ttc = sh.contactT - shuttle.flightTime;
+    if (!sh.began) {
+      const lead = actor.getLeadTimeFor(sh.shotType, sh.isBackhand, sh.isJumpSmash, sh.isUnderhand);
+      if (ttc <= lead) {
+        sh.began = true;
+        const pred = shuttle.prediction;
+        const smp = pred?.samples.reduce((a, b) => (Math.abs(b.t - sh.contactT) < Math.abs(a.t - sh.contactT) ? b : a));
+        actor.beginStroke({
+          shotType: sh.shotType,
+          isBackhand: sh.isBackhand,
+          isJumpSmash: sh.isJumpSmash,
+          isUnderhand: sh.isUnderhand,
+          timeToContact: ttc,
+          contactWorldPos: smp ? new THREE.Vector3(smp.x, smp.y, smp.z) : undefined,
+        });
+      }
+      return;
+    }
+    if (ttc > 0.004) return;
+
+    this.scheduledHits.delete(actor.id);
+    const distXZ = Math.hypot(shuttle.pos.x - actor.pos.x, shuttle.pos.z - actor.pos.z);
+    const reach = actor.isHumanControlled ? 1.62 : 1.4;
+    const onMySide = actor.team === 'near' ? shuttle.pos.z > -0.15 : shuttle.pos.z < 0.15;
+    if (distXZ > reach || shuttle.pos.y < 0.18 || !onMySide) {
+      // Shuttle is not where the swing expected it: whiff, and let the AI re-plan
+      actor.cancelScheduledStroke();
+      this.ai.clearPlan(actor.id);
+      return;
+    }
+    let aimX = sh.aimX;
+    let aimZ = sh.aimZ;
+    if (sh.humanAim) {
+      const aim = this.computeHumanAimTarget(actor, sh.shotType, this.input.getMoveVector());
+      aimX = aim.x;
+      aimZ = aim.z;
+    }
+    this.executeShot({
+      actor,
+      shotType: sh.shotType,
+      targetX: aimX,
+      targetZ: aimZ,
+      isJumpSmash: sh.isJumpSmash,
+      isDive: false,
+    });
   }
 
   private resolveHumanShotType(
@@ -1371,7 +1535,23 @@ export class BadmintonGame {
       actor.pos.z += actor.vel.z * dt;
     }
 
-    if (decision.wantsShot) {
+    if (decision.beginStroke) {
+      const b = decision.beginStroke;
+      this.scheduledHits.set(actor.id, {
+        seq: this.shotSequence,
+        contactT: b.contactT,
+        shotType: b.shotType,
+        aimX: b.aimX,
+        aimZ: b.aimZ,
+        isJumpSmash: b.isJumpSmash,
+        isUnderhand: b.isUnderhand,
+        isBackhand: b.isBackhand,
+        began: false,
+        humanAim: false,
+      });
+    }
+
+    if (decision.wantsShot && !this.scheduledHits.has(actor.id)) {
       this.executeShot({
         actor,
         shotType: decision.shotType,

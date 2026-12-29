@@ -63,17 +63,53 @@ function easeWhip(t: number): number {
   return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
 }
 
-/** Animation phase (0..1) at which each stroke's racket head is at peak speed / visually meets the shuttle */
-const BASELINE_VISUAL_CONTACT_PHASE: Partial<Record<AnimState, number>> = {
-  swing_overhead: 0.4,
-  swing_smash: 0.4,
-  jump_smash: 0.43,
-  swing_forehand: 0.28,
-  swing_backhand: 0.26,
-  swing_net_touch: 0.27,
-  swing_underhand_lunge: 0.27,
-  swing_serve: 0.27,
+/**
+ * Contact-aligned stroke timeline (seconds from stroke start). Every stroke is scheduled so that
+ * `contact` lands exactly on the physical shuttle contact:
+ *   prep (coil) -> forward swing of length `fwd` that accelerates INTO contact -> equally fast
+ *   follow-through sweep of length `fwd` -> recovery until `duration`.
+ * Elite references: men's overhead forward swing ~183 ms, women's ~211 ms (Towler & King 2023);
+ * drives ~100-140 ms; net touches ~60-120 ms.
+ */
+interface StrokeTiming {
+  duration: number;
+  contact: number;
+  fwd: number;
+}
+
+const STROKE_TIMING: Partial<Record<AnimState, StrokeTiming>> = {
+  swing_overhead: { duration: 0.76, contact: 0.46, fwd: 0.18 },
+  swing_smash: { duration: 0.76, contact: 0.46, fwd: 0.17 },
+  jump_smash: { duration: 0.96, contact: 0.44, fwd: 0.17 },
+  swing_forehand: { duration: 0.54, contact: 0.25, fwd: 0.12 },
+  swing_backhand: { duration: 0.54, contact: 0.25, fwd: 0.12 },
+  swing_net_touch: { duration: 0.62, contact: 0.3, fwd: 0.09 },
+  swing_underhand_lunge: { duration: 0.66, contact: 0.3, fwd: 0.12 },
+  swing_serve: { duration: 0.54, contact: 0.3, fwd: 0.14 },
 };
+
+/** Seconds a stroke must start before contact (used by AI / human auto-timing to schedule the swing) */
+export function getStrokeLeadTime(state: AnimState): number {
+  return STROKE_TIMING[state]?.contact ?? 0.25;
+}
+
+/**
+ * Racket sweep parameter u (0..1, 0.5 = contact): cubic ease-in during the forward swing so the
+ * racket is FASTEST at contact, then a mirrored cubic ease-out of the same length (C1-continuous
+ * peak velocity exactly at contact, then sharp deceleration).
+ */
+function strokeSweep(tRel: number, fwd: number): number {
+  if (tRel <= -fwd) return 0;
+  if (tRel < 0) {
+    const x = (tRel + fwd) / fwd;
+    return 0.5 * x * x * x;
+  }
+  if (tRel < fwd) {
+    const y = 1 - tRel / fwd;
+    return 1 - 0.5 * y * y * y;
+  }
+  return 1;
+}
 
 function easeOutCubic(t: number): number {
   const x = THREE.MathUtils.clamp(t, 0, 1);
@@ -186,6 +222,15 @@ export class ProceduralCharacter {
   public lungeRecoilDir = new THREE.Vector2();
   private lungeRecoilFired = false;
   private scissorSwapFired = false;
+  /** Seconds into the current stroke animation at which the racket meets the shuttle */
+  private strokeContactTime = 0;
+  private strokeFwd = 0.15;
+  /** True when the stroke was scheduled ahead of contact (AI plan / human auto-timing) */
+  private strokeScheduled = false;
+  private strokeIkActive = false;
+  private jumpHeight = 0.4;
+  private lastSwingSyncErr: number | null = null;
+  private jumpRise = 0.29;
   private legIkBlend = 1.0;
   private leftFoot = {
     worldPos: new THREE.Vector3(),
@@ -704,8 +749,9 @@ export class ProceduralCharacter {
       this.animState === 'swing_net_touch' ||
       this.animState === 'swing_underhand_lunge'
     ) {
-      const p = this.animTimer / Math.max(0.01, this.animDuration);
-      return p < 0.58 ? 0.42 : 1.15;
+      // The lunge IS the last step into contact; the body plants only after the racket meets the shuttle
+      const tRel = this.animTimer - this.strokeContactTime;
+      return tRel < 0 ? 1.0 : tRel < 0.16 ? 0.42 : 1.15;
     }
     const active = this.leftFoot.stepping
       ? this.leftFoot
@@ -724,9 +770,7 @@ export class ProceduralCharacter {
    * Positive = the visual contact is still ahead (swing late), negative = already past (swing early).
    */
   public getSwingSyncError(): number | null {
-    const phase = BASELINE_VISUAL_CONTACT_PHASE[this.animState];
-    if (phase === undefined) return null;
-    return phase * this.animDuration - this.animTimer;
+    return this.lastSwingSyncErr;
   }
 
   /** Telemetry: how far the pelvis is lifted above the neutral standing height (m) */
@@ -772,7 +816,16 @@ export class ProceduralCharacter {
     ) {
       return true;
     }
+    if (STROKE_TIMING[this.animState]) {
+      // Locked from the coil until just after contact, then free to flow into recovery footwork
+      return this.animTimer < this.strokeContactTime + 0.12;
+    }
     return this.animTimer < this.animDuration * 0.72;
+  }
+
+  /** Seconds relative to this stroke's contact (negative = before contact) */
+  public getStrokeTimeToContact(): number {
+    return this.strokeContactTime - this.animTimer;
   }
 
   public setApproachPrep(prep: 'none' | 'overhead' | 'backhand' | 'lunge', sideSign = 1): void {
@@ -824,6 +877,98 @@ export class ProceduralCharacter {
     return true;
   }
 
+  /** Pick the stroke animation for a shot (shared by scheduled and immediate swings) */
+  private resolveStrokeState(
+    shotType: ShotType,
+    isBackhand: boolean,
+    isJumpSmash: boolean,
+    isUnderhand: boolean
+  ): { state: AnimState; trail: number; dust: FootDustType } {
+    if (isJumpSmash && !isUnderhand) return { state: 'jump_smash', trail: 0xfef9c3, dust: 'jump' };
+    if (shotType === 'serve') return { state: 'swing_serve', trail: 0xffffff, dust: 'none' };
+    if (isUnderhand) {
+      return shotType === 'net' || shotType === 'drop'
+        ? { state: 'swing_net_touch', trail: 0xf8fafc, dust: 'lunge' }
+        : { state: 'swing_underhand_lunge', trail: 0xffffff, dust: 'lunge' };
+    }
+    if (shotType === 'smash') return { state: 'swing_smash', trail: 0xffffff, dust: 'jump' };
+    if (shotType === 'clear' || shotType === 'drop') {
+      return { state: isBackhand ? 'swing_backhand' : 'swing_overhead', trail: 0xffffff, dust: 'none' };
+    }
+    return { state: isBackhand ? 'swing_backhand' : 'swing_forehand', trail: 0xffffff, dust: 'brake' };
+  }
+
+  /** Lead time (s) the stroke for this shot needs before contact */
+  public getLeadTimeFor(shotType: ShotType, isBackhand: boolean, isJumpSmash: boolean, isUnderhand: boolean): number {
+    return getStrokeLeadTime(this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand).state);
+  }
+
+  private applyStrokeFace(faceContact?: RacketFaceContact): void {
+    this.strokeAimYawRad = faceContact
+      ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(faceContact.yawDeg), -0.85, 0.85)
+      : 0;
+    this.strokeFacePitchRad = faceContact
+      ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(faceContact.pitchDeg), -0.45, 1.05)
+      : 0;
+  }
+
+  private startStrokeAnim(state: AnimState, isBackhand: boolean): void {
+    const tm = STROKE_TIMING[state]!;
+    const femaleSlow = this.palette.gender === 'F' ? 1.1 : 1.0;
+    this.animState = state;
+    this.animDuration = tm.duration;
+    this.strokeContactTime = tm.contact;
+    this.strokeFwd = tm.fwd * femaleSlow;
+    this.lungeSide = isBackhand ? -1 : 1;
+    this.lungeRecoilFired = false;
+    this.scissorSwapFired = false;
+    if (state === 'jump_smash') {
+      // Take off so the apex of the jump coincides with contact: rise time = sqrt(2h/g)
+      this.jumpHeight = this.palette.gender === 'M' ? 0.44 : 0.24;
+      this.jumpRise = Math.sqrt((2 * this.jumpHeight) / 9.81);
+    }
+  }
+
+  /**
+   * Schedule a stroke ahead of contact so the swing's contact frame lands exactly on the
+   * physical hit (coil -> accelerate into the shuttle -> follow-through).
+   */
+  public beginStroke(opts: {
+    shotType: ShotType;
+    isBackhand: boolean;
+    isJumpSmash: boolean;
+    isUnderhand: boolean;
+    timeToContact: number;
+    faceContact?: RacketFaceContact;
+    contactWorldPos?: THREE.Vector3;
+  }): void {
+    const res = this.resolveStrokeState(opts.shotType, opts.isBackhand, opts.isJumpSmash, opts.isUnderhand);
+    this.startStrokeAnim(res.state, opts.isBackhand);
+    this.animTimer = Math.max(0, this.strokeContactTime - Math.max(0, opts.timeToContact));
+    this.strokeScheduled = true;
+    this.applyStrokeFace(opts.faceContact);
+    this.swingTrailColor.setHex(res.trail);
+    this.swingSamples.length = 0;
+    this.swingTrailActive = true;
+    this.strokeIkActive = Boolean(opts.contactWorldPos);
+    if (opts.contactWorldPos) this.ikTargetWorld.copy(opts.contactWorldPos);
+    this.ikTimer = 0;
+    if (res.state === 'swing_net_touch' || res.state === 'swing_underhand_lunge') this.pendingDust = 'lunge';
+  }
+
+  /** Cancel a scheduled stroke that will not reach contact (shuttle never arrived) */
+  public cancelScheduledStroke(): void {
+    if (!this.strokeScheduled) return;
+    this.strokeScheduled = false;
+    this.strokeIkActive = false;
+    if (this.animTimer < this.strokeContactTime && STROKE_TIMING[this.animState]) {
+      this.animState = Math.hypot(this.vel.x, this.vel.z) > 0.35 ? 'run' : 'idle';
+      this.animTimer = 0;
+      this.swingTrailActive = false;
+    }
+  }
+
+  /** Called on the physical contact frame (the shuttle is launched now) */
   public triggerSwing(
     shotType: ShotType,
     isBackhand: boolean,
@@ -834,82 +979,36 @@ export class ProceduralCharacter {
     isBlackFlash = false
   ): void {
     this.hitCooldown = 0.25;
-    this.lungeSide = isBackhand ? -1 : 1;
-    this.lungeRecoilFired = false;
-    this.swingSamples.length = 0;
+    const isUnderhand = faceContact ? faceContact.isUnderhand : contactY < 1.28;
+    const res = this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand);
+
+    const syncedSchedule =
+      this.strokeScheduled &&
+      Boolean(STROKE_TIMING[this.animState]) &&
+      Math.abs(this.animTimer - this.strokeContactTime) < 0.16;
+    this.lastSwingSyncErr = syncedSchedule
+      ? this.strokeContactTime - this.animTimer
+      : this.strokeFwd * 0.35;
+
+    if (!syncedSchedule) {
+      // Unscheduled (late reflex / fallback): enter the stroke just before contact so the whip still reads
+      this.startStrokeAnim(res.state, isBackhand);
+      this.animTimer = Math.max(0, this.strokeContactTime - this.strokeFwd * 0.35);
+      this.swingSamples.length = 0;
+      if (res.dust !== 'none') this.pendingDust = res.dust;
+    }
+    this.strokeScheduled = false;
+    this.animTimer = syncedSchedule ? this.strokeContactTime : this.animTimer;
     this.swingTrailActive = true;
+    this.swingTrailColor.setHex(isBlackFlash && (res.state === 'jump_smash' || res.state === 'swing_smash') ? 0xf43f5e : res.trail);
+    if (res.state === 'jump_smash' || res.state === 'swing_smash') this.pendingDust = 'jump';
+    this.applyStrokeFace(faceContact);
 
     if (contactWorldPos) {
       this.ikTargetWorld.copy(contactWorldPos);
-      this.ikTimer = this.ikMaxDuration;
+      this.strokeIkActive = true;
     }
-
-    this.strokeAimYawRad = faceContact
-      ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(faceContact.yawDeg), -0.85, 0.85)
-      : 0;
-    this.strokeFacePitchRad = faceContact
-      ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(faceContact.pitchDeg), -0.45, 1.05)
-      : 0;
-
-    const isUnderhand = faceContact ? faceContact.isUnderhand : contactY < 1.28;
-
-    if (isJumpSmash && !isUnderhand) {
-      this.animState = 'jump_smash';
-      this.animDuration = 0.64;
-      this.animTimer = this.animDuration * 0.28;
-      this.swingTrailColor.setHex(isBlackFlash ? 0xf43f5e : 0xfef9c3);
-      this.pendingDust = 'jump';
-      return;
-    }
-
-    if (shotType === 'serve') {
-      this.animState = 'swing_serve';
-      this.animDuration = 0.46;
-      this.animTimer = this.animDuration * 0.22;
-      this.swingTrailColor.setHex(0xffffff);
-      return;
-    }
-
-    if (isUnderhand) {
-      this.pendingDust = 'lunge';
-      if (shotType === 'net' || shotType === 'drop') {
-        this.animState = 'swing_net_touch';
-        this.animDuration = 0.54;
-        this.animTimer = this.animDuration * 0.20;
-        // Clean translucent white air-streak matching the Threads broadcast aesthetic
-        this.swingTrailColor.setHex(0xf8fafc);
-      } else {
-        this.animState = 'swing_underhand_lunge';
-        this.animDuration = 0.58;
-        this.animTimer = this.animDuration * 0.20;
-        this.swingTrailColor.setHex(0xffffff);
-      }
-      return;
-    }
-
-    switch (shotType) {
-      case 'smash':
-        this.animState = 'swing_smash';
-        this.animDuration = 0.54;
-        this.animTimer = this.animDuration * 0.26;
-        this.swingTrailColor.setHex(isBlackFlash ? 0xf43f5e : 0xffffff);
-        this.pendingDust = 'jump';
-        break;
-      case 'clear':
-      case 'drop':
-        this.animState = isBackhand ? 'swing_backhand' : 'swing_overhead';
-        this.animDuration = 0.54;
-        this.animTimer = this.animDuration * 0.25;
-        this.swingTrailColor.setHex(0xffffff);
-        break;
-      default:
-        this.animState = isBackhand ? 'swing_backhand' : 'swing_forehand';
-        this.animDuration = 0.46;
-        this.animTimer = this.animDuration * 0.22;
-        this.swingTrailColor.setHex(0xffffff);
-        this.pendingDust = 'brake';
-        break;
-    }
+    this.ikTimer = 0;
   }
 
   public triggerDive(
@@ -926,6 +1025,8 @@ export class ProceduralCharacter {
     this.animTimer = contactWorldPos ? this.animDuration * 0.14 : 0;
     this.diveCooldown = 1.05;
     this.recentDiveTimer = 1.35;
+    this.strokeScheduled = false;
+    this.strokeIkActive = false;
     this.collapsedFromDive = stayCollapsed;
     this.hitCooldown = 0.36;
     this.drainStamina(15);
@@ -947,6 +1048,8 @@ export class ProceduralCharacter {
     this.animDuration = 2.4;
     this.swingTrailActive = false;
     this.ikTimer = 0;
+    this.strokeScheduled = false;
+    this.strokeIkActive = false;
   }
 
   public resetPose(x: number, z: number): void {
@@ -965,6 +1068,8 @@ export class ProceduralCharacter {
     this.lungeRecoilTimer = 0;
     this.lungeRecoilFired = false;
     this.scissorSwapFired = false;
+    this.strokeScheduled = false;
+    this.strokeIkActive = false;
     this.ikTimer = 0;
     this.brakeHoldTimer = 0;
     this.pendingDust = 'none';
@@ -1132,7 +1237,7 @@ export class ProceduralCharacter {
     if (
       (this.animState === 'swing_net_touch' || this.animState === 'swing_underhand_lunge') &&
       !this.lungeRecoilFired &&
-      this.animTimer >= this.animDuration * 0.58
+      this.animTimer >= this.strokeContactTime + 0.16
     ) {
       this.lungeRecoilFired = true;
       const centerZ = this.team === 'near' ? 3.72 : -3.72;
@@ -1221,7 +1326,9 @@ export class ProceduralCharacter {
 
     // Compute upper-body & base keyframe pose & blend
     const targetPose = this.computeTargetPose(dt, horizSpeed);
-    const blendRate = this.ikTimer > 0 ? 50 : this.isLockedInStroke() ? 32 : 18;
+    const nearContact =
+      Boolean(STROKE_TIMING[this.animState]) && Math.abs(this.animTimer - this.strokeContactTime) < 0.2;
+    const blendRate = this.ikTimer > 0 || nearContact ? 50 : this.isLockedInStroke() ? 32 : 18;
     const alpha = 1 - Math.exp(-dt * blendRate);
     this.blendIntoCurrentPose(targetPose, alpha);
     this.applyPoseToJoints(this.currentPose);
@@ -1247,7 +1354,13 @@ export class ProceduralCharacter {
 
     this.syncTransform();
 
-    if (this.ikTimer > 0) {
+    if (this.strokeIkActive && STROKE_TIMING[this.animState]) {
+      // Reach for the shuttle in a narrow window centred on contact
+      const tRel = this.animTimer - this.strokeContactTime;
+      const w = THREE.MathUtils.clamp(1 - Math.abs(tRel) / 0.1, 0, 1);
+      if (w > 0) this.applyRacketContactIK(w);
+      if (tRel > 0.1) this.strokeIkActive = false;
+    } else if (this.ikTimer > 0) {
       this.applyRacketContactIK(this.ikTimer / this.ikMaxDuration);
     }
 
@@ -1282,8 +1395,9 @@ export class ProceduralCharacter {
    * - Hard-locks lead & trailing feet during deep lunges and rear-court overhead coils!
    */
   private updateFootLockIK(dt: number, horizSpeed: number): boolean {
+    const jumpT = this.animTimer - this.strokeContactTime;
     const isAirborneOrSpecial =
-      this.animState === 'jump_smash' ||
+      (this.animState === 'jump_smash' && Math.abs(jumpT) < this.jumpRise) ||
       this.animState === 'dive' ||
       this.animState === 'celebrate' ||
       (this.animState === 'dejected' && this.collapsedFromDive);
@@ -1373,8 +1487,9 @@ export class ProceduralCharacter {
       // Right (rear) foot snaps forward & Left (front) foot kicks behind in a crisp low-hop swap!
       const isSwingingOverhead =
         this.animState === 'swing_overhead' || this.animState === 'swing_smash';
-      const swingP = this.animTimer / Math.max(0.01, this.animDuration);
-      if (isSwingingOverhead && !this.scissorSwapFired && swingP >= 0.24) {
+      // Swap right at contact: rear racket-leg comes through as the arm whips (scissor kick)
+      const swingT = this.animTimer - this.strokeContactTime;
+      if (isSwingingOverhead && !this.scissorSwapFired && swingT >= -0.03) {
         this.scissorSwapFired = true;
         const fwdX = Math.sin(this.facingYaw);
         const fwdZ = Math.cos(this.facingYaw);
@@ -1582,6 +1697,12 @@ export class ProceduralCharacter {
     const tiredRatio = Math.max(0, 1 - this.stamina / 45);
     this.breathCycle += dt * (3.4 + tiredRatio * 4.8);
     const p = Math.min(1, this.animTimer / Math.max(0.01, this.animDuration));
+    // Contact-aligned stroke clock (see STROKE_TIMING)
+    const tRel = this.animTimer - this.strokeContactTime;
+    const fwd = this.strokeFwd;
+    const sweep = strokeSweep(tRel, fwd);
+    const coilW = easeOutCubic(this.animTimer / Math.max(0.06, this.strokeContactTime - fwd));
+    const recovW = easeOutCubic((tRel - fwd) / Math.max(0.06, this.animDuration - this.strokeContactTime - fwd));
 
     switch (this.animState) {
       case 'idle': {
@@ -1822,8 +1943,8 @@ export class ProceduralCharacter {
         const faceYaw = -this.strokeAimYawRad * 0.95;
         const pitchBias = this.strokeFacePitchRad * 0.44;
 
-        if (p < 0.22) {
-          const w = easeOutCubic(p / 0.22);
+        if (tRel < -fwd) {
+          const w = coilW;
           pose.bodyY -= 0.09 * w;
           pose.bodyYaw = -1.08;
           pose.torsoYaw = -0.42;
@@ -1845,9 +1966,10 @@ export class ProceduralCharacter {
           pose.lHipX = -0.54;
           pose.lKneeX = 0.72;
           pose.lAnkleX = -0.28;
-        } else if (p < 0.58) {
-          const rawS = (p - 0.22) / 0.36;
-          const s = easeWhip(rawS); // Exponential acceleration through contact!
+        } else if (tRel < fwd) {
+          const rawS = (tRel + fwd) / (2 * fwd);
+          const s = sweep; // Accelerates INTO contact (s = 0.5), fastest exactly at contact
+          const sArm = s * s; // Arm still high & extended at contact, then sweeps down cross-body
           const hop = Math.sin(rawS * Math.PI);
           pose.bodyY += hop * (isSmash ? 0.30 : 0.16);
           pose.bodyYaw = THREE.MathUtils.lerp(-1.08, 0.42 + faceYaw * 0.24, s);
@@ -1859,7 +1981,7 @@ export class ProceduralCharacter {
           pose.lShZ = 0.42;
           pose.lElX = -1.42;
           // High full extension -> explosive forearm pronation -> sweeping cross-body follow-through!
-          pose.rShX = THREE.MathUtils.lerp(-3.08, isSmash ? -0.58 : -0.98, s);
+          pose.rShX = THREE.MathUtils.lerp(-3.08, isSmash ? -0.58 : -0.98, sArm);
           pose.rShZ = THREE.MathUtils.lerp(-0.32, 0.74 + faceYaw * 0.22, s);
           pose.rElX = THREE.MathUtils.lerp(-0.08, -0.82, s);
           pose.rElY = THREE.MathUtils.lerp(-0.42, 1.18, s); // Pronation snap!
@@ -1873,7 +1995,7 @@ export class ProceduralCharacter {
           pose.rAnkleX = THREE.MathUtils.lerp(0.32, -0.30, s);
           pose.lAnkleX = THREE.MathUtils.lerp(-0.25, 0.48, s);
         } else {
-          const f = easeOutCubic((p - 0.58) / 0.42);
+          const f = recovW;
           pose.bodyYaw = THREE.MathUtils.lerp(0.42, 0, f);
           pose.torsoYaw = THREE.MathUtils.lerp(0.68, -0.14, f);
           pose.torsoPitch = THREE.MathUtils.lerp(isSmash ? 0.48 : 0.22, 0.12, f);
@@ -1892,10 +2014,20 @@ export class ProceduralCharacter {
       }
 
       case 'jump_smash': {
-        const air = Math.sin(Math.min(1, p / 0.88) * Math.PI);
-        pose.bodyY += p < 0.12 ? -0.18 * (p / 0.12) : air * 0.80;
-        const strike = easeWhip(THREE.MathUtils.clamp((p - 0.26) / 0.34, 0, 1));
-        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.62) / 0.38, 0, 1));
+        // Crouch -> take off so the apex (jumpHeight) is reached exactly at contact -> land -> cushion
+        const takeoffT = this.strokeContactTime - this.jumpRise;
+        const landT = this.strokeContactTime + this.jumpRise;
+        if (this.animTimer < takeoffT) {
+          pose.bodyY -= 0.2 * easeOutCubic(this.animTimer / Math.max(0.05, takeoffT));
+        } else if (this.animTimer < landT) {
+          const q = tRel / this.jumpRise;
+          pose.bodyY += this.jumpHeight * (1 - q * q);
+        } else {
+          const c = (this.animTimer - landT) / 0.14;
+          pose.bodyY -= c < 1 ? 0.16 * Math.sin(c * Math.PI) : 0;
+        }
+        const strike = sweep;
+        const recov = recovW;
         const faceYaw = -this.strokeAimYawRad * 0.95;
 
         pose.bodyYaw = THREE.MathUtils.lerp(-1.18, 0.46 + faceYaw * 0.25, strike) * (1 - recov);
@@ -1905,7 +2037,7 @@ export class ProceduralCharacter {
 
         pose.lShX = THREE.MathUtils.lerp(-2.60, 0.52, strike);
         pose.lElX = -1.15;
-        pose.rShX = THREE.MathUtils.lerp(-3.08, -0.48, strike);
+        pose.rShX = THREE.MathUtils.lerp(-3.08, -0.48, strike * strike);
         pose.rShZ = THREE.MathUtils.lerp(-0.55, 0.78 + faceYaw * 0.22, strike);
         pose.rElX = THREE.MathUtils.lerp(-1.45, -0.12, Math.min(1, strike * 1.45));
         pose.rElY = THREE.MathUtils.lerp(-0.42, 1.24, strike); // Full pronation!
@@ -1923,8 +2055,8 @@ export class ProceduralCharacter {
       }
 
       case 'swing_forehand': {
-        const s = easeWhip(THREE.MathUtils.clamp(p / 0.56, 0, 1));
-        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.56) / 0.44, 0, 1));
+        const s = sweep;
+        const recov = recovW;
         const faceYaw = -this.strokeAimYawRad * 0.9;
         pose.bodyY -= 0.16 * (1 - recov);
         pose.bodyYaw = THREE.MathUtils.lerp(-0.90, 0.56 + faceYaw * 0.2, s) * (1 - recov);
@@ -1949,9 +2081,9 @@ export class ProceduralCharacter {
 
       case 'swing_backhand': {
         // Authentic Badminton Backhand Whip: Back-to-net -> High Elbow Lead -> Explosive Supination Snap + Rebound Brake!
-        const rawS = THREE.MathUtils.clamp(p / 0.52, 0, 1);
-        const s = easeWhip(rawS);
-        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.56) / 0.44, 0, 1));
+        const rawS = sweep; // elbow lead peaks right at contact
+        const s = sweep;
+        const recov = recovW;
         const faceYaw = -this.strokeAimYawRad * 0.85;
         pose.bodyY -= 0.14 * (1 - recov);
         pose.bodyYaw = THREE.MathUtils.lerp(1.78, 0.12, s) * (1 - recov);
@@ -1978,8 +2110,14 @@ export class ProceduralCharacter {
       case 'swing_net_touch': {
         // Video-accurate Textbook Net Lunge: Deep >95° lead knee + straight trailing leg skimming mat + back counterbalance arm!
         const isNet = this.animState === 'swing_net_touch';
-        const lungePeak = p < 0.66 ? easeOutCubic(Math.min(1, p / 0.16)) : 1 - easeOutCubic((p - 0.66) / 0.34);
-        const flick = easeWhip(THREE.MathUtils.clamp((p - 0.08) / 0.38, 0, 1));
+        // Lead foot lands (deepest lunge) on the contact beat, holds briefly, then pushes back
+        const lungeIn = easeOutCubic(this.animTimer / Math.max(0.08, this.strokeContactTime - 0.02));
+        const holdEnd = 0.18;
+        const lungePeak =
+          tRel < holdEnd
+            ? lungeIn
+            : 1 - easeOutCubic((tRel - holdEnd) / Math.max(0.08, this.animDuration - this.strokeContactTime - holdEnd));
+        const flick = sweep;
         const faceYaw = -this.strokeAimYawRad * 1.18;
 
         pose.bodyY -= (isNet ? 0.28 : 0.32) * lungePeak;
@@ -2020,8 +2158,8 @@ export class ProceduralCharacter {
       }
 
       case 'swing_serve': {
-        const s = easeWhip(THREE.MathUtils.clamp(p / 0.54, 0, 1));
-        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.54) / 0.46, 0, 1));
+        const s = sweep;
+        const recov = recovW;
         const faceYaw = -this.strokeAimYawRad * 0.85;
         pose.bodyPitch = 0.24;
         pose.torsoYaw = THREE.MathUtils.lerp(-0.26, 0.20, s) * (1 - recov);

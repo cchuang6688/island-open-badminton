@@ -4,9 +4,31 @@ import { COURT } from '../engine/CourtConstants';
 import { ShuttlePhysics } from '../engine/ShuttlePhysics';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
 
+/** A stroke the AI commits to ahead of contact (the swing starts `lead` seconds before contactT) */
+export interface PlannedStroke {
+  contactT: number; // on the shuttle flight clock
+  contactPos: THREE.Vector3;
+  shotType: ShotType;
+  aimX: number;
+  aimZ: number;
+  isJumpSmash: boolean;
+  isUnderhand: boolean;
+  isBackhand: boolean;
+}
+
+interface ContactPlan {
+  seq: number;
+  t: number;
+  point: THREE.Vector3;
+  committed: boolean;
+  shot: Omit<PlannedStroke, 'contactT' | 'contactPos'> | null;
+}
+
 export interface AIDecision {
   moveTargetX: number;
   moveTargetZ: number;
+  /** Set once, when the AI commits to a contact-timed stroke */
+  beginStroke?: PlannedStroke;
   wantsShot: boolean;
   shotType: ShotType;
   aimX: number;
@@ -62,8 +84,15 @@ export class BadmintonAI {
   private rallyShotCount = 0;
   private netStreak = 0;
   private driveStreak = 0;
+  private plans = new Map<string, ContactPlan>();
+
+  /** Forget an actor's contact plan (e.g. the shuttle was not there at contact -> re-plan) */
+  public clearPlan(actorId: string): void {
+    this.plans.delete(actorId);
+  }
 
   public reset(): void {
+    this.plans.clear();
     this.reactionTimers.clear();
     this.lastShotSeq = -1;
     this.rallyShotCount = 0;
@@ -79,6 +108,7 @@ export class BadmintonAI {
   ): void {
     if (shotSeq === this.lastShotSeq) return;
     this.lastShotSeq = shotSeq;
+    this.plans.clear();
     if (shotType === 'serve') {
       this.rallyShotCount = 0;
       this.netStreak = 0;
@@ -116,7 +146,7 @@ export class BadmintonAI {
     baseSpeed: number;
     dt: number;
   }): AIDecision {
-    const { actor, teammate, opponents, shuttle, isDoubles, difficulty, dt } = params;
+    const { actor, teammate, opponents, shuttle, isDoubles, difficulty, dt, baseSpeed } = params;
     const isAssistingHuman = actor.team === 'near' && Boolean(teammate?.isHumanControlled);
     const effectiveDiff: Difficulty =
       isAssistingHuman && difficulty === 'rookie' ? 'club' : difficulty;
@@ -230,7 +260,58 @@ export class BadmintonAI {
       };
     }
 
-    // Move to intercept shuttle!
+    // Contact-timed stroke planning: pick the contact point on the predicted trajectory, run there,
+    // and commit to the swing `lead` seconds ahead so the racket meets the shuttle on the beat.
+    const moveSpeed = baseSpeed * actor.getSpeedMultiplier() * profile.speedMult;
+    const plan = this.updateContactPlan(actor, shuttle, moveSpeed, signZ);
+    if (plan) {
+      const ttc = plan.t - shuttle.flightTime;
+      let beginStroke: PlannedStroke | undefined;
+      if (!plan.committed && ttc <= 0.5) {
+        if (!plan.shot) {
+          const choice = this.chooseTacticalShot(
+            actor,
+            opponents,
+            shuttle,
+            isDoubles,
+            profile,
+            false,
+            plan.point.y,
+            Math.abs(plan.point.z)
+          );
+          const isUnderhand =
+            choice.shotType === 'net' ||
+            choice.shotType === 'lift' ||
+            (Math.abs(plan.point.z) <= 2.98 && plan.point.y < 1.85) ||
+            plan.point.y < 1.28;
+          const relX = (plan.point.x - actor.pos.x) * (actor.team === 'near' ? 1 : -1);
+          plan.shot = { ...choice, isUnderhand, isBackhand: relX < -0.18 };
+        }
+        const lead = actor.getLeadTimeFor(
+          plan.shot.shotType,
+          plan.shot.isBackhand,
+          plan.shot.isJumpSmash,
+          plan.shot.isUnderhand
+        );
+        if (ttc <= lead && actor.hitCooldown <= 0) {
+          plan.committed = true;
+          beginStroke = { ...plan.shot, contactT: plan.t, contactPos: plan.point.clone() };
+        }
+      }
+      return {
+        moveTargetX: THREE.MathUtils.clamp(plan.point.x, -halfW - 0.5, halfW + 0.5),
+        moveTargetZ: plan.point.z,
+        beginStroke,
+        wantsShot: false,
+        shotType: 'clear',
+        aimX: 0,
+        aimZ: -signZ * 4.5,
+        isJumpSmash: false,
+        wantsDive: false,
+      };
+    }
+
+    // No reachable contact on the trajectory: chase the intercept & fall back to reflex hits / dives
     const interceptX = THREE.MathUtils.clamp(pred.interceptPoint.x, -halfW - 0.5, halfW + 0.5);
     const interceptZ = THREE.MathUtils.clamp(
       pred.interceptPoint.z,
@@ -296,7 +377,9 @@ export class BadmintonAI {
       shuttle,
       isDoubles,
       profile,
-      wantsDive
+      wantsDive,
+      shuttle.pos.y,
+      Math.abs(actor.pos.z)
     );
 
     return {
@@ -311,18 +394,71 @@ export class BadmintonAI {
     };
   }
 
+  /**
+   * Choose (and keep) the contact point for the incoming shuttle: the first predicted sample that sits in
+   * a stroke-friendly height window for that court zone AND that the actor can reach in time.
+   * Re-planned every frame until the stroke is committed.
+   */
+  private updateContactPlan(
+    actor: ProceduralCharacter,
+    shuttle: ShuttlePhysics,
+    moveSpeed: number,
+    signZ: number
+  ): ContactPlan | null {
+    const pred = shuttle.prediction;
+    if (!pred) return null;
+    const existing = this.plans.get(actor.id);
+    if (existing && existing.seq === this.lastShotSeq && existing.committed) return existing;
+
+    const now = shuttle.flightTime;
+    const reach = 1.0;
+    let chosen: { t: number; x: number; y: number; z: number } | null = null;
+    for (const smp of pred.samples) {
+      if (smp.t < now + 0.06) continue;
+      if (smp.z * signZ < 0.35) continue;
+      const absZ = Math.abs(smp.z);
+      const isFast = smp.hSpeed > 10.2 && smp.y <= 2.05;
+      const isOverhead = absZ >= 2.25 && smp.vy <= 1.15 && smp.y >= 1.55 && smp.y <= 2.48;
+      const isFront =
+        absZ < 2.85 &&
+        ((smp.vy <= 0.55 && smp.y >= 0.34 && smp.y <= 1.66) || (smp.y >= 1.76 && smp.y <= 2.25 && smp.vy <= 1.2));
+      const isLow = smp.vy < -0.1 && smp.y >= 0.3 && smp.y < 1.55;
+      if (!(isFast || isOverhead || isFront || isLow)) continue;
+      const dist = Math.hypot(smp.x - actor.pos.x, smp.z - actor.pos.z);
+      if (Math.max(0, dist - reach) <= moveSpeed * 0.88 * (smp.t - now)) {
+        chosen = smp;
+        break;
+      }
+    }
+    if (!chosen) {
+      if (existing && existing.seq === this.lastShotSeq) this.plans.delete(actor.id);
+      return null;
+    }
+    const plan: ContactPlan =
+      existing && existing.seq === this.lastShotSeq
+        ? existing
+        : { seq: this.lastShotSeq, t: 0, point: new THREE.Vector3(), committed: false, shot: null };
+    if (Math.abs(plan.t - chosen.t) > 0.03) plan.shot = null; // contact moved: re-pick the stroke
+    plan.t = chosen.t;
+    plan.point.set(chosen.x, chosen.y, chosen.z);
+    this.plans.set(actor.id, plan);
+    return plan;
+  }
+
   private chooseTacticalShot(
     actor: ProceduralCharacter,
     opponents: ProceduralCharacter[],
     shuttle: ShuttlePhysics,
     isDoubles: boolean,
     profile: DifficultyProfile,
-    isDive: boolean
+    isDive: boolean,
+    contactY: number,
+    contactAbsZ: number
   ): { shotType: ShotType; aimX: number; aimZ: number; isJumpSmash: boolean } {
     const oppSignZ = actor.team === 'near' ? -1 : 1;
     const halfW = isDoubles ? COURT.HALF_DOUBLES_WIDTH - 0.32 : COURT.HALF_SINGLES_WIDTH - 0.30;
-    const myAbsZ = Math.abs(actor.pos.z);
-    const shuttleY = shuttle.pos.y;
+    const myAbsZ = contactAbsZ;
+    const shuttleY = contactY;
 
     let oppAvgZ = 0;
     let oppAvgX = 0;

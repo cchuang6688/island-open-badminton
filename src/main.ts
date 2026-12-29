@@ -23,6 +23,7 @@ const params = new URLSearchParams(window.location.search);
 if (params.get('realism') === 'sim') game.config.realism = 'sim';
 if (params.has('stats')) {
   game.stats = new RealismStats();
+  game.debugPauseOnHit = params.has('pausehit');
   game.simSpeed = Math.max(1, Math.min(240, Number(params.get('simspeed') ?? '1') || 1));
   (window as unknown as { __island: unknown }).__island = { game, stats: game.stats };
 }
