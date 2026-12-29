@@ -64,6 +64,14 @@ export class GameUI {
   private elStaminaFill: HTMLElement | null = null;
   private elStaminaVal: HTMLElement | null = null;
   private elLegend: HTMLElement | null = null;
+  private elScorebug: HTMLElement | null = null;
+  private elToolbar: HTMLElement | null = null;
+  private elHudBottom: HTMLElement | null = null;
+  private elReplayBtn: HTMLButtonElement | null = null;
+  private elReplayOverlay: HTMLElement | null = null;
+  private elReplayHeadline: HTMLElement | null = null;
+  private elReplayShots: HTMLElement | null = null;
+  private elReplayFill: HTMLElement | null = null;
 
   constructor(hudRoot: HTMLElement, menuRoot: HTMLElement, game: BadmintonGame) {
     this.hudRoot = hudRoot;
@@ -82,7 +90,7 @@ export class GameUI {
     ).join('');
 
     this.hudRoot.innerHTML = `
-      <div class="hud-scorebug">
+      <div id="hud-scorebug" class="hud-scorebug">
         <div class="score-card">
           <div class="score-header">
             <span id="hud-set-title">ISLAND OPEN · SET 1</span>
@@ -104,13 +112,14 @@ export class GameUI {
         <div id="hud-rally-strip" class="rally-strip"></div>
       </div>
 
-      <div class="hud-toolbar">
+      <div id="hud-toolbar" class="hud-toolbar">
         <select id="hud-venue-select" class="hud-select" title="即時切換場景 (V)">
           ${venueOptions}
         </select>
         <button id="hud-cam-btn" class="hud-btn" title="切換鏡頭 (C)"></button>
         <button id="hud-ctrl-btn" class="hud-btn" title="切換操控模式"></button>
         <button id="hud-aivsai-btn" class="hud-btn" title="一鍵切換雙 AI 自動對戰 / 玩家接手 (P)">雙 AI 對打</button>
+        <button id="hud-replay-btn" class="hud-btn" title="慢動作重播上一分精華 (R)" style="display:none;">重播 (R)</button>
         <button id="hud-45-btn" class="hud-btn" title="還原 Threads 影片 4:5 無介面劇場比例 (F)">4:5 劇場</button>
         <button id="hud-cine-btn" class="hud-btn" title="純淨全螢幕無介面視角 (H)">純淨模式</button>
         <button id="hud-snd-btn" class="hud-btn"></button>
@@ -122,7 +131,7 @@ export class GameUI {
         輪到你發球！按 左鍵 / J / Space 發高遠球，或 右鍵 / K 發網前短球
       </div>
 
-      <div class="hud-bottom">
+      <div id="hud-bottom" class="hud-bottom">
         <div class="stamina-wrap">
           <span id="hud-stamina-label" class="stamina-label">體力</span>
           <div class="stamina-track">
@@ -132,8 +141,26 @@ export class GameUI {
         </div>
         <div id="hud-legend" class="controls-legend"></div>
       </div>
+
+      <div id="hud-replay-overlay" class="replay-overlay" style="display:none;">
+        <div class="replay-header">
+          <div class="replay-header-row">
+            <span class="replay-badge"><span class="replay-dot"></span>REPLAY</span>
+            <span class="replay-sep">|</span>
+            <span id="hud-replay-headline" class="replay-headline">RALLY HIGHLIGHTS</span>
+            <span id="hud-replay-shots" class="replay-shots">0 SHOTS</span>
+          </div>
+          <div class="replay-progress-track">
+            <div id="hud-replay-fill" class="replay-progress-fill"></div>
+          </div>
+        </div>
+        <button id="hud-replay-skip" class="replay-skip-btn" title="跳過慢動作重播 (Space)">TAP SKIP</button>
+      </div>
     `;
 
+    this.elScorebug = this.hudRoot.querySelector('#hud-scorebug');
+    this.elToolbar = this.hudRoot.querySelector('#hud-toolbar');
+    this.elHudBottom = this.hudRoot.querySelector('#hud-bottom');
     this.elSetTitle = this.hudRoot.querySelector('#hud-set-title');
     this.elDiscTag = this.hudRoot.querySelector('#hud-disc-tag');
     this.elServeNear = this.hudRoot.querySelector('#hud-serve-near');
@@ -149,6 +176,7 @@ export class GameUI {
     this.elCamBtn = this.hudRoot.querySelector('#hud-cam-btn');
     this.elCtrlBtn = this.hudRoot.querySelector('#hud-ctrl-btn');
     this.elAiVsAiBtn = this.hudRoot.querySelector('#hud-aivsai-btn');
+    this.elReplayBtn = this.hudRoot.querySelector('#hud-replay-btn');
     this.elSndBtn = this.hudRoot.querySelector('#hud-snd-btn');
     this.elBanner = this.hudRoot.querySelector('#hud-banner');
     this.elServePrompt = this.hudRoot.querySelector('#hud-serve-prompt');
@@ -156,6 +184,10 @@ export class GameUI {
     this.elStaminaFill = this.hudRoot.querySelector('#hud-stamina-fill');
     this.elStaminaVal = this.hudRoot.querySelector('#hud-stamina-val');
     this.elLegend = this.hudRoot.querySelector('#hud-legend');
+    this.elReplayOverlay = this.hudRoot.querySelector('#hud-replay-overlay');
+    this.elReplayHeadline = this.hudRoot.querySelector('#hud-replay-headline');
+    this.elReplayShots = this.hudRoot.querySelector('#hud-replay-shots');
+    this.elReplayFill = this.hudRoot.querySelector('#hud-replay-fill');
 
     this.elVenueSelect?.addEventListener('change', (e) => {
       this.game.setVenue((e.target as HTMLSelectElement).value as VenueId);
@@ -174,6 +206,13 @@ export class GameUI {
     this.elAiVsAiBtn?.addEventListener('click', () => {
       this.game.toggleAiVsAi();
       this.elAiVsAiBtn?.blur();
+    });
+    this.elReplayBtn?.addEventListener('click', () => {
+      this.game.triggerManualReplay();
+      this.elReplayBtn?.blur();
+    });
+    this.hudRoot.querySelector('#hud-replay-skip')?.addEventListener('click', () => {
+      this.game.skipReplay();
     });
     this.hudRoot.querySelector('#hud-45-btn')?.addEventListener('click', () => {
       this.game.setShowcase45(true);
@@ -215,13 +254,44 @@ export class GameUI {
         this.hudMode = 'cinematic';
         const exitLabel = state.config.showcase45 ? '退出 4:5 劇場 (F/H)' : '顯示介面 (H)';
         this.hudRoot.innerHTML = `
+          <div id="hud-replay-overlay" class="replay-overlay" style="display:none;">
+            <div class="replay-header">
+              <div class="replay-header-row">
+                <span class="replay-badge"><span class="replay-dot"></span>REPLAY</span>
+                <span class="replay-sep">|</span>
+                <span id="hud-replay-headline" class="replay-headline">RALLY HIGHLIGHTS</span>
+                <span id="hud-replay-shots" class="replay-shots">0 SHOTS</span>
+              </div>
+              <div class="replay-progress-track">
+                <div id="hud-replay-fill" class="replay-progress-fill"></div>
+              </div>
+            </div>
+            <button id="hud-replay-skip" class="replay-skip-btn" title="跳過慢動作重播 (Space)">TAP SKIP</button>
+          </div>
           <div class="cinematic-hint">
             <button id="btn-exit-cinematic" class="hud-btn">${exitLabel}</button>
           </div>
         `;
+        this.elReplayOverlay = this.hudRoot.querySelector('#hud-replay-overlay');
+        this.elReplayHeadline = this.hudRoot.querySelector('#hud-replay-headline');
+        this.elReplayShots = this.hudRoot.querySelector('#hud-replay-shots');
+        this.elReplayFill = this.hudRoot.querySelector('#hud-replay-fill');
+        this.hudRoot.querySelector('#hud-replay-skip')?.addEventListener('click', () => {
+          this.game.skipReplay();
+        });
         this.hudRoot.querySelector('#btn-exit-cinematic')?.addEventListener('click', () => {
           this.game.setCinematicHud(false);
         });
+      }
+      if (this.elReplayOverlay) {
+        this.elReplayOverlay.style.display = state.replay.active ? 'block' : 'none';
+      }
+      if (state.replay.active) {
+        if (this.elReplayHeadline) this.elReplayHeadline.textContent = state.replay.headline;
+        if (this.elReplayShots) this.elReplayShots.textContent = `${state.replay.rallyShots} SHOTS`;
+        if (this.elReplayFill) {
+          this.elReplayFill.style.width = `${Math.round(state.replay.progress * 100)}%`;
+        }
       }
       return;
     }
@@ -229,6 +299,22 @@ export class GameUI {
     if (this.hudMode !== 'full') {
       this.hudMode = 'full';
       this.mountFullHUD();
+    }
+
+    const replayActive = state.replay.active;
+    if (this.elScorebug) this.elScorebug.style.display = replayActive ? 'none' : 'flex';
+    if (this.elToolbar) this.elToolbar.style.display = replayActive ? 'none' : 'flex';
+    if (this.elHudBottom) this.elHudBottom.style.display = replayActive ? 'none' : 'flex';
+    if (this.elReplayOverlay) this.elReplayOverlay.style.display = replayActive ? 'block' : 'none';
+    if (replayActive) {
+      if (this.elBanner) this.elBanner.style.display = 'none';
+      if (this.elServePrompt) this.elServePrompt.style.display = 'none';
+      if (this.elReplayHeadline) this.elReplayHeadline.textContent = state.replay.headline;
+      if (this.elReplayShots) this.elReplayShots.textContent = `${state.replay.rallyShots} SHOTS`;
+      if (this.elReplayFill) {
+        this.elReplayFill.style.width = `${Math.round(state.replay.progress * 100)}%`;
+      }
+      return;
     }
 
     const s = state.score;
@@ -268,6 +354,9 @@ export class GameUI {
       this.elAiVsAiBtn.textContent = isAiVsAi ? '接手操控 (P)' : '雙 AI 對打 (P)';
       this.elAiVsAiBtn.classList.toggle('active', isAiVsAi);
     }
+    if (this.elReplayBtn) {
+      this.elReplayBtn.style.display = state.replay.canManualReplay ? 'inline-flex' : 'none';
+    }
     if (this.elSndBtn) {
       this.elSndBtn.textContent = state.config.soundEnabled ? '音效 開' : '音效 關';
       this.elSndBtn.classList.toggle('active', state.config.soundEnabled);
@@ -305,12 +394,12 @@ export class GameUI {
     if (this.elLegend) {
       const legendHtml =
         state.config.controlMode === 'ai_vs_ai'
-          ? `<strong>雙 AI 自動對戰觀戰中</strong> · 按 <kbd>P</kbd> 隨時接手操控 · <kbd>V</kbd> 切換場館 · <kbd>C</kbd> 切換鏡頭 · <kbd>F</kbd> 4:5 劇場模式`
+          ? `<strong>雙 AI 自動對戰觀戰中</strong> · <kbd>P</kbd> 接手操控 · <kbd>R</kbd> 慢動作重播 · <kbd>V</kbd> 場館 · <kbd>C</kbd> 鏡頭 · <kbd>F</kbd> 4:5 劇場`
           : state.config.controlMode === 'hybrid'
-            ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動 · <kbd>滑鼠</kbd> 瞄準落點 · <kbd>左鍵</kbd> 高遠/平抽/殺球 · <kbd>右鍵</kbd> 切球/放網 · <kbd>Space</kbd> 墊步/跳殺/飛撲 · <kbd>P</kbd> 雙AI對打${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 切換球員' : ''}`
+            ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動 · <kbd>滑鼠</kbd> 瞄準 · <kbd>左鍵</kbd> 強攻 · <kbd>右鍵</kbd> 放網 · <kbd>Space</kbd> 墊步/飛撲 · <kbd>R</kbd> 重播 · <kbd>P</kbd> 雙AI${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 換人' : ''}`
             : state.config.controlMode === 'keyboard'
-              ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動+控方向 · <kbd>J</kbd> 高遠 · <kbd>K</kbd> 切球/網前 · <kbd>L</kbd> 殺球 · <kbd>U</kbd> 挑球 · <kbd>Space</kbd> 墊步/飛撲 · <kbd>P</kbd> 雙AI對打${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 切換球員' : ''}`
-              : `<kbd>滑鼠移動</kbd> 引導跑位與落點 · <kbd>左鍵</kbd> 強攻/高遠/殺球 · <kbd>右鍵</kbd> 切球/網前小球 · <kbd>中鍵</kbd>/<kbd>Space</kbd> 跳殺/飛撲 · <kbd>P</kbd> 雙AI對打`;
+              ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動 · <kbd>J</kbd> 高遠 · <kbd>K</kbd> 放網 · <kbd>L</kbd> 殺球 · <kbd>U</kbd> 挑球 · <kbd>Space</kbd> 墊步/飛撲 · <kbd>R</kbd> 重播 · <kbd>P</kbd> 雙AI${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 換人' : ''}`
+              : `<kbd>滑鼠</kbd> 跑位與落點 · <kbd>左鍵</kbd> 強攻 · <kbd>右鍵</kbd> 放網 · <kbd>Space</kbd> 跳殺/飛撲 · <kbd>R</kbd> 重播 · <kbd>P</kbd> 雙AI`;
       if (this.elLegend.innerHTML !== legendHtml) {
         this.elLegend.innerHTML = legendHtml;
       }

@@ -240,6 +240,11 @@ export class ProceduralCharacter {
   public patternSeq = -1;
   private patternBody = new THREE.Vector3();
   private jumpRise = 0.29;
+  /** Extreme lateral sideline stretch intensity (0..1) for wide defensive reaches */
+  private lateralStretch = 0;
+  /** Decoupled upper-body preparation layer (allows legs to keep running/chassing while torso coils!) */
+  private upperPrep: 'none' | 'overhead' | 'backhand' | 'lunge' = 'none';
+  private upperPrepBlend = 0;
   private legIkBlend = 1.0;
   private leftFoot = {
     worldPos: new THREE.Vector3(),
@@ -894,15 +899,24 @@ export class ProceduralCharacter {
   }
 
   public setApproachPrep(prep: 'none' | 'overhead' | 'backhand' | 'lunge', sideSign = 1): void {
-    if (this.isLockedInStroke() || this.animState === 'split_step') return;
+    if (this.isLockedInStroke() || this.animState === 'split_step') {
+      this.upperPrep = 'none';
+      return;
+    }
     this.lungeSide = sideSign;
-    if (prep === 'none') {
+    this.upperPrep = prep;
+
+    // Upper/Lower Body Separation:
+    // While actively moving or running a FootworkPattern, keep animState = 'run' so legs keep
+    // chassing/stepping cleanly while the upper body smoothly coils via applyUpperBodyPrepLayer()!
+    const isMoving = Math.hypot(this.vel.x, this.vel.z) > 0.45 || this.footPattern !== null;
+    if (prep === 'none' || isMoving) {
       if (
         this.animState === 'prep_overhead' ||
         this.animState === 'prep_backhand' ||
         this.animState === 'prep_lunge'
       ) {
-        this.animState = Math.hypot(this.vel.x, this.vel.z) > 0.35 ? 'run' : 'idle';
+        this.animState = isMoving ? 'run' : 'idle';
       }
       return;
     }
@@ -1038,7 +1052,13 @@ export class ProceduralCharacter {
     this.swingSamples.length = 0;
     this.swingTrailActive = true;
     this.strokeIkActive = Boolean(opts.contactWorldPos);
-    if (opts.contactWorldPos) this.ikTargetWorld.copy(opts.contactWorldPos);
+    if (opts.contactWorldPos) {
+      this.ikTargetWorld.copy(opts.contactWorldPos);
+      const latReach = Math.abs(opts.contactWorldPos.x - this.pos.x);
+      this.lateralStretch = THREE.MathUtils.clamp((latReach - 0.62) / 0.52, 0, 1);
+    } else {
+      this.lateralStretch = 0;
+    }
     this.ikTimer = 0;
     if (res.state === 'swing_net_touch' || res.state === 'swing_underhand_lunge') this.pendingDust = 'lunge';
   }
@@ -1048,6 +1068,7 @@ export class ProceduralCharacter {
     if (!this.strokeScheduled) return;
     this.strokeScheduled = false;
     this.strokeIkActive = false;
+    this.lateralStretch = 0;
     if (this.animTimer < this.strokeContactTime && STROKE_TIMING[this.animState]) {
       this.animState = Math.hypot(this.vel.x, this.vel.z) > 0.35 ? 'run' : 'idle';
       this.animTimer = 0;
@@ -1094,6 +1115,11 @@ export class ProceduralCharacter {
     if (contactWorldPos) {
       this.ikTargetWorld.copy(contactWorldPos);
       this.strokeIkActive = true;
+      const latReach = Math.abs(contactWorldPos.x - this.pos.x);
+      this.lateralStretch = Math.max(
+        this.lateralStretch,
+        THREE.MathUtils.clamp((latReach - 0.62) / 0.52, 0, 1)
+      );
     }
     this.ikTimer = 0;
   }
@@ -1115,6 +1141,8 @@ export class ProceduralCharacter {
     this.strokeScheduled = false;
     this.strokeIkActive = false;
     this.footPattern = null;
+    this.lateralStretch = 0;
+    this.upperPrep = 'none';
     this.collapsedFromDive = stayCollapsed;
     this.hitCooldown = 0.36;
     this.drainStamina(15);
@@ -1138,6 +1166,7 @@ export class ProceduralCharacter {
     this.ikTimer = 0;
     this.strokeScheduled = false;
     this.strokeIkActive = false;
+    this.upperPrep = 'none';
   }
 
   public resetPose(x: number, z: number): void {
@@ -1160,6 +1189,9 @@ export class ProceduralCharacter {
     this.strokeScheduled = false;
     this.strokeIkActive = false;
     this.footPattern = null;
+    this.lateralStretch = 0;
+    this.upperPrep = 'none';
+    this.upperPrepBlend = 0;
     this.ikTimer = 0;
     this.brakeHoldTimer = 0;
     this.pendingDust = 'none';
@@ -1533,13 +1565,15 @@ export class ProceduralCharacter {
     stepFoot(this.leftFoot);
     stepFoot(this.rightFoot);
 
-    // Safety tether: never let a planted foot stretch impossibly far from pelvis (>1.25m)
+    // Safety tether: allow wide 1.38m stretch on extreme lateral sideline saves & 1.18m on deep lunges!
     const maxTether =
-      this.animState === 'swing_net_touch' ||
-      this.animState === 'swing_underhand_lunge' ||
-      this.animState === 'prep_lunge'
-        ? 1.15
-        : 0.96;
+      this.lateralStretch > 0.35
+        ? 1.38
+        : this.animState === 'swing_net_touch' ||
+            this.animState === 'swing_underhand_lunge' ||
+            this.animState === 'prep_lunge'
+          ? 1.18
+          : 0.96;
     for (const f of [this.leftFoot, this.rightFoot]) {
       if (!f.stepping) {
         const dx = f.worldPos.x - this.pos.x;
@@ -2109,95 +2143,119 @@ export class ProceduralCharacter {
       }
 
       case 'jump_smash': {
-        // Crouch -> take off so the apex (jumpHeight) is reached exactly at contact -> land -> cushion
+        // Badminton 27 style 5-stage jump smash:
+        // Sight & deep crouch -> explosive vertical takeoff -> chest-open back arch + shin tuck -> apex pronation snap -> scissor landing
         const takeoffT = this.strokeContactTime - this.jumpRise;
         const landT = this.strokeContactTime + this.jumpRise;
+        let airArch = 0;
         if (this.animTimer < takeoffT) {
-          pose.bodyY -= 0.2 * easeOutCubic(this.animTimer / Math.max(0.05, takeoffT));
+          pose.bodyY -= 0.24 * easeOutCubic(this.animTimer / Math.max(0.05, takeoffT));
         } else if (this.animTimer < landT) {
           const q = tRel / this.jumpRise;
-          pose.bodyY += this.jumpHeight * (1 - q * q);
+          const airFrac = Math.max(0, 1 - q * q);
+          pose.bodyY += this.jumpHeight * airFrac;
+          // Peak back-arch right as the player rises into the trophy coil before contact!
+          airArch = tRel < 0.04 ? airFrac : airFrac * Math.max(0, 1 - tRel / 0.14);
         } else {
-          const c = (this.animTimer - landT) / 0.14;
-          pose.bodyY -= c < 1 ? 0.16 * Math.sin(c * Math.PI) : 0;
+          const c = (this.animTimer - landT) / 0.15;
+          pose.bodyY -= c < 1 ? 0.18 * Math.sin(c * Math.PI) : 0;
         }
         const strike = sweep;
         const recov = recovW;
         const faceYaw = -this.strokeAimYawRad * 0.95;
 
-        pose.bodyYaw = THREE.MathUtils.lerp(-1.18, 0.46 + faceYaw * 0.25, strike) * (1 - recov);
-        pose.torsoYaw = THREE.MathUtils.lerp(-0.48, 0.82 + faceYaw * 0.25, strike) * (1 - recov);
-        pose.torsoPitch = THREE.MathUtils.lerp(-0.50, 0.56, strike) * (1 - recov) + 0.18 * recov;
-        pose.headYaw = THREE.MathUtils.lerp(1.18, -0.35, strike) * (1 - recov);
+        pose.bodyPitch = (-0.16 * airArch + 0.22 * strike) * (1 - recov);
+        pose.bodyYaw = THREE.MathUtils.lerp(-1.22, 0.48 + faceYaw * 0.25, strike) * (1 - recov);
+        pose.torsoYaw = THREE.MathUtils.lerp(-0.52, 0.86 + faceYaw * 0.25, strike) * (1 - recov);
+        pose.torsoPitch =
+          THREE.MathUtils.lerp(-0.60 - 0.12 * airArch, 0.58, strike) * (1 - recov) + 0.18 * recov;
+        pose.headPitch = -0.46 * (1 - strike) * (1 - recov);
+        pose.headYaw = THREE.MathUtils.lerp(1.22, -0.35, strike) * (1 - recov);
 
-        pose.lShX = THREE.MathUtils.lerp(-2.60, 0.52, strike);
-        pose.lElX = -1.15;
-        pose.rShX = THREE.MathUtils.lerp(-3.08, -0.48, strike * strike);
-        pose.rShZ = THREE.MathUtils.lerp(-0.55, 0.78 + faceYaw * 0.22, strike);
-        pose.rElX = THREE.MathUtils.lerp(-1.45, -0.12, Math.min(1, strike * 1.45));
-        pose.rElY = THREE.MathUtils.lerp(-0.42, 1.24, strike); // Full pronation!
-        pose.rWristX = THREE.MathUtils.lerp(0.68, -1.28 + this.strokeFacePitchRad * 0.35, strike);
+        // Non-racket left arm extends straight high (~140°) then pulls sharply to hip for torque!
+        pose.lShX = THREE.MathUtils.lerp(-2.68, 0.56, strike);
+        pose.lShZ = THREE.MathUtils.lerp(0.24, 0.48, strike);
+        pose.lElX = THREE.MathUtils.lerp(-0.22, -1.28, strike);
+
+        // Deep behind-back racket drop -> full apex extension -> explosive forearm/wrist pronation!
+        pose.rShX = THREE.MathUtils.lerp(-3.12, -0.46, strike * strike);
+        pose.rShZ = THREE.MathUtils.lerp(-0.64, 0.82 + faceYaw * 0.22, strike);
+        pose.rElX = THREE.MathUtils.lerp(-1.68, -0.08, Math.min(1, strike * 1.5));
+        pose.rElY = THREE.MathUtils.lerp(-0.48, 1.32, strike);
+        pose.rWristX = THREE.MathUtils.lerp(0.74, -1.32 + this.strokeFacePitchRad * 0.35, strike);
         pose.rWristY = faceYaw * (1 - recov);
 
-        // Mid-air arched tuck -> dramatic scissor-kick -> cushioned forefoot landing!
-        pose.lHipX = THREE.MathUtils.lerp(-0.68, 0.86, strike) * (1 - recov) - 0.44 * recov;
-        pose.rHipX = THREE.MathUtils.lerp(0.64, -0.92, strike) * (1 - recov) - 0.28 * recov;
-        pose.lKneeX = THREE.MathUtils.lerp(1.60, 0.88, strike);
-        pose.rKneeX = THREE.MathUtils.lerp(1.50, 0.78, strike);
-        pose.lAnkleX = THREE.MathUtils.lerp(0.55, -0.32, recov);
-        pose.rAnkleX = THREE.MathUtils.lerp(0.55, -0.34, recov);
+        // Mid-air arched shin tuck -> dramatic scissor-kick -> cushioned forefoot landing!
+        pose.lHipX = THREE.MathUtils.lerp(-0.64, 0.90, strike) * (1 - recov) - 0.44 * recov;
+        pose.rHipX = THREE.MathUtils.lerp(0.72, -0.96, strike) * (1 - recov) - 0.28 * recov;
+        pose.lKneeX = THREE.MathUtils.lerp(1.74, 0.90, strike);
+        pose.rKneeX = THREE.MathUtils.lerp(1.66, 0.82, strike);
+        pose.lAnkleX = THREE.MathUtils.lerp(0.64, -0.32, recov);
+        pose.rAnkleX = THREE.MathUtils.lerp(0.64, -0.34, recov);
         break;
       }
 
       case 'swing_forehand': {
         const s = sweep;
         const recov = recovW;
+        const st = this.lateralStretch * (1 - recov);
         const faceYaw = -this.strokeAimYawRad * 0.9;
-        pose.bodyY -= 0.16 * (1 - recov);
+        pose.bodyY -= (0.16 + 0.14 * st) * (1 - recov);
+        pose.bodyPitch = 0.24 + 0.22 * st;
+        // Extreme lateral sideline stretch tilts torso strongly right (-Z roll) & flings left arm horizontally back!
+        pose.bodyRoll = -0.38 * st;
         pose.bodyYaw = THREE.MathUtils.lerp(-0.90, 0.56 + faceYaw * 0.2, s) * (1 - recov);
         pose.torsoYaw = THREE.MathUtils.lerp(-0.38, 0.62, s) * (1 - recov);
-        pose.rShX = -1.48;
+        pose.rShX = -1.48 + 0.28 * st;
         pose.rShZ =
-          THREE.MathUtils.lerp(-1.42, 0.88 + faceYaw * 0.2, s) * (1 - recov) - 0.26 * recov;
-        pose.rElX = THREE.MathUtils.lerp(-0.88, -0.18, s);
+          THREE.MathUtils.lerp(-1.46 - 0.22 * st, 0.88 + faceYaw * 0.2, s) * (1 - recov) - 0.26 * recov;
+        pose.rElX = THREE.MathUtils.lerp(-0.88 * (1 - st * 0.65), -0.14, s);
         pose.rElY = THREE.MathUtils.lerp(-0.35, 0.85, s);
         pose.rWristX = THREE.MathUtils.lerp(0.58, -0.88 + this.strokeFacePitchRad * 0.45, s);
         pose.rWristY = faceYaw * (1 - recov);
-        pose.lShX = 0.28;
-        pose.lShZ = 0.74;
-        pose.rHipX = -0.92 * (1 - recov) - 0.28 * recov;
-        pose.rHipZ = -0.48 * (1 - recov) - 0.16 * recov;
-        pose.rKneeX = 1.08 * (1 - recov) + 0.64 * recov;
+        pose.lShX = 0.28 + 0.42 * st;
+        pose.lShZ = 0.74 + 0.62 * st;
+        pose.lElX = -0.95 * (1 - st * 0.82);
+        pose.rHipX = (-0.92 - 0.28 * st) * (1 - recov) - 0.28 * recov;
+        pose.rHipZ = (-0.48 - 0.26 * st) * (1 - recov) - 0.16 * recov;
+        pose.rKneeX = (1.08 + 0.28 * st) * (1 - recov) + 0.64 * recov;
         pose.rAnkleX = -0.38 * (1 - recov) - 0.32 * recov;
-        pose.lHipX = 0.38 * (1 - recov) - 0.44 * recov;
-        pose.lAnkleX = 0.48 * (1 - recov) - 0.34 * recov;
+        pose.lHipX = (0.38 + 0.44 * st) * (1 - recov) - 0.44 * recov;
+        pose.lHipZ = (0.24 + 0.36 * st) * (1 - recov) + 0.16 * recov;
+        pose.lKneeX = (0.72 * (1 - st * 0.7)) * (1 - recov) + 0.78 * recov;
+        pose.lAnkleX = (0.48 + 0.28 * st) * (1 - recov) - 0.34 * recov;
         break;
       }
 
       case 'swing_backhand': {
-        // Authentic Badminton Backhand Whip: Back-to-net -> High Elbow Lead -> Explosive Supination Snap + Rebound Brake!
-        const rawS = sweep; // elbow lead peaks right at contact
+        // Authentic Badminton Backhand Whip + Extreme Lateral Backhand Stretch!
+        const rawS = sweep;
         const s = sweep;
         const recov = recovW;
+        const st = this.lateralStretch * (1 - recov);
         const faceYaw = -this.strokeAimYawRad * 0.85;
-        pose.bodyY -= 0.14 * (1 - recov);
+        pose.bodyY -= (0.14 + 0.14 * st) * (1 - recov);
+        pose.bodyPitch = 0.24 + 0.20 * st;
+        pose.bodyRoll = 0.34 * st;
         pose.bodyYaw = THREE.MathUtils.lerp(1.78, 0.12, s) * (1 - recov);
         pose.torsoYaw = THREE.MathUtils.lerp(0.62, -0.64, s) * (1 - recov);
         pose.headYaw = THREE.MathUtils.lerp(-1.62, 0, s) * (1 - recov);
         pose.rShX =
           THREE.MathUtils.lerp(-1.75, -2.55, Math.sin(rawS * Math.PI)) * (1 - recov) - 0.84 * recov;
         pose.rShZ = THREE.MathUtils.lerp(0.92, -1.36, s) * (1 - recov) - 0.26 * recov;
-        pose.rElX = THREE.MathUtils.lerp(-1.82, -0.10, s) * (1 - recov) - 1.25 * recov;
-        pose.rElY = THREE.MathUtils.lerp(0.65, -0.95, s) * (1 - recov) + 0.2 * recov; // Forearm supination!
+        pose.rElX = THREE.MathUtils.lerp(-1.82 * (1 - st * 0.55), -0.08, s) * (1 - recov) - 1.25 * recov;
+        pose.rElY = THREE.MathUtils.lerp(0.65, -0.95, s) * (1 - recov) + 0.2 * recov;
         pose.rWristX = THREE.MathUtils.lerp(0.70, -1.02 + this.strokeFacePitchRad * 0.45, s);
         pose.rWristY = faceYaw * (1 - recov);
-        pose.lShX = 0.42;
-        pose.lShZ = 0.78;
-        pose.rHipX = -0.92 * (1 - recov) - 0.28 * recov;
-        pose.rKneeX = 1.10 * (1 - recov) + 0.64 * recov;
+        pose.lShX = 0.42 + 0.45 * st;
+        pose.lShZ = 0.78 + 0.55 * st;
+        pose.lElX = -0.85 * (1 - st * 0.78);
+        pose.rHipX = (-0.92 - 0.26 * st) * (1 - recov) - 0.28 * recov;
+        pose.rKneeX = (1.10 + 0.26 * st) * (1 - recov) + 0.64 * recov;
         pose.rAnkleX = -0.40 * (1 - recov) - 0.32 * recov;
-        pose.lHipX = 0.46 * (1 - recov) - 0.44 * recov;
-        pose.lAnkleX = 0.55 * (1 - recov) - 0.34 * recov;
+        pose.lHipX = (0.46 + 0.42 * st) * (1 - recov) - 0.44 * recov;
+        pose.lKneeX = (0.68 * (1 - st * 0.68)) * (1 - recov) + 0.78 * recov;
+        pose.lAnkleX = (0.55 + 0.24 * st) * (1 - recov) - 0.34 * recov;
         break;
       }
 
@@ -2276,30 +2334,38 @@ export class ProceduralCharacter {
       }
 
       case 'dive': {
+        // Badminton 27 style Floor-Braced Diving Save:
+        // Left palm braces down onto the green court mat to keep chest hovering ~0.34m off floor,
+        // right racket arm reaches fully ahead with upward wrist scoop, head tilted up tracking shuttle,
+        // and both knees/shins hooked upward behind!
         const downPhase =
           p < 0.14
             ? easeOutCubic(p / 0.14)
             : this.collapsedFromDive || p < 0.74
               ? 1.0
               : 1 - easeOutCubic((p - 0.74) / 0.26);
-        pose.bodyY = THREE.MathUtils.lerp(0.72 * this.heightScale, 0.20, downPhase);
-        pose.bodyPitch = 1.48 * downPhase;
-        pose.torsoPitch = 0.14 * downPhase;
-        pose.headPitch = -0.88 * downPhase;
-        pose.rShX = -3.08 * downPhase - 0.58 * (1 - downPhase);
-        pose.rShZ = -0.12;
-        pose.rElX = -0.05 * downPhase - 1.04 * (1 - downPhase);
-        pose.rWristX = 0.38 * downPhase;
+        const scoop = easeOutCubic(THREE.MathUtils.clamp((p - 0.12) / 0.22, 0, 1));
+        const hoverY = this.collapsedFromDive ? 0.22 : 0.34;
+        pose.bodyY = THREE.MathUtils.lerp(0.72 * this.heightScale, hoverY, downPhase);
+        pose.bodyPitch = (this.collapsedFromDive ? 1.46 : 1.24) * downPhase;
+        pose.torsoPitch = (this.collapsedFromDive ? 0.12 : -0.14) * downPhase; // Chest lifted off court!
+        pose.headPitch = -1.06 * downPhase; // Head up intently tracking the shuttle!
+        pose.rShX = THREE.MathUtils.lerp(-2.72, -3.14, scoop) * downPhase - 0.58 * (1 - downPhase);
+        pose.rShZ = -0.16 * downPhase - 0.28 * (1 - downPhase);
+        pose.rElX = -0.06 * downPhase - 1.04 * (1 - downPhase);
+        pose.rWristX = THREE.MathUtils.lerp(0.72, 0.12, scoop) * downPhase; // Upward wrist scoop!
         pose.rWristY = -this.strokeAimYawRad * 0.6 * downPhase;
-        pose.lShX = -1.36 * downPhase - 0.54 * (1 - downPhase);
-        pose.lShZ = 0.96 * downPhase + 0.42 * (1 - downPhase);
-        pose.lElX = -0.50;
-        pose.lHipX = 0.24 * downPhase - 0.58 * (1 - downPhase);
-        pose.rHipX = -0.22 * downPhase - 0.44 * (1 - downPhase);
-        pose.lKneeX = 0.36 * downPhase + 1.02 * (1 - downPhase);
-        pose.rKneeX = 0.58 * downPhase + 0.90 * (1 - downPhase);
-        pose.lAnkleX = 0.72 * downPhase - 0.44 * (1 - downPhase);
-        pose.rAnkleX = 0.72 * downPhase - 0.42 * (1 - downPhase);
+        // Non-racket left arm reaches straight down to brace palm flat on the court mat!
+        pose.lShX = -1.48 * downPhase - 0.54 * (1 - downPhase);
+        pose.lShZ = 0.28 * downPhase + 0.42 * (1 - downPhase);
+        pose.lElX = -0.16 * downPhase - 0.96 * (1 - downPhase);
+        // Trailing legs lifted & knees bent upward behind (matches slow-mo replay!)
+        pose.lHipX = 0.14 * downPhase - 0.58 * (1 - downPhase);
+        pose.rHipX = -0.08 * downPhase - 0.44 * (1 - downPhase);
+        pose.lKneeX = (this.collapsedFromDive ? 0.45 : 1.18) * downPhase + 1.02 * (1 - downPhase);
+        pose.rKneeX = (this.collapsedFromDive ? 0.58 : 1.28) * downPhase + 0.90 * (1 - downPhase);
+        pose.lAnkleX = 0.76 * downPhase - 0.44 * (1 - downPhase);
+        pose.rAnkleX = 0.76 * downPhase - 0.42 * (1 - downPhase);
         break;
       }
 
@@ -2358,6 +2424,45 @@ export class ProceduralCharacter {
           pose.rAnkleX = -0.34;
         }
         break;
+      }
+    }
+
+    // Upper/Lower Body Independent Layering:
+    // While legs continue running/chassing/executing FootworkPlanner steps, smoothly overlay
+    // the upper-body trophy coil / backhand turn / low net reach onto torso, head, and arms!
+    const wantsUpperLayer = this.animState === 'run' && this.upperPrep !== 'none';
+    const targetUpperW = wantsUpperLayer ? 1 : 0;
+    this.upperPrepBlend += (targetUpperW - this.upperPrepBlend) * Math.min(1, dt * 11);
+    if (this.upperPrepBlend > 0.02 && this.animState === 'run') {
+      const w = this.upperPrepBlend;
+      if (this.upperPrep === 'overhead') {
+        pose.torsoYaw = THREE.MathUtils.lerp(pose.torsoYaw, -0.42, w);
+        pose.torsoPitch = THREE.MathUtils.lerp(pose.torsoPitch, -0.18, w);
+        pose.headPitch = THREE.MathUtils.lerp(pose.headPitch, -0.38, w);
+        pose.lShX = THREE.MathUtils.lerp(pose.lShX, -2.42, w);
+        pose.lShZ = THREE.MathUtils.lerp(pose.lShZ, 0.26, w);
+        pose.lElX = THREE.MathUtils.lerp(pose.lElX, -0.22, w);
+        pose.rShX = THREE.MathUtils.lerp(pose.rShX, -2.18, w);
+        pose.rShZ = THREE.MathUtils.lerp(pose.rShZ, -0.92, w);
+        pose.rElX = THREE.MathUtils.lerp(pose.rElX, -1.82, w);
+        pose.rWristX = THREE.MathUtils.lerp(pose.rWristX, 0.60, w);
+      } else if (this.upperPrep === 'backhand') {
+        pose.torsoYaw = THREE.MathUtils.lerp(pose.torsoYaw, 0.56, w);
+        pose.lShX = THREE.MathUtils.lerp(pose.lShX, -0.38, w);
+        pose.lShZ = THREE.MathUtils.lerp(pose.lShZ, 0.72, w);
+        pose.rShX = THREE.MathUtils.lerp(pose.rShX, -1.72, w);
+        pose.rShZ = THREE.MathUtils.lerp(pose.rShZ, 0.80, w);
+        pose.rElX = THREE.MathUtils.lerp(pose.rElX, -1.76, w);
+        pose.rWristX = THREE.MathUtils.lerp(pose.rWristX, 0.62, w);
+      } else if (this.upperPrep === 'lunge') {
+        pose.torsoYaw = THREE.MathUtils.lerp(pose.torsoYaw, this.lungeSide > 0 ? -0.32 : 0.42, w);
+        pose.lShX = THREE.MathUtils.lerp(pose.lShX, 0.92, w);
+        pose.lShZ = THREE.MathUtils.lerp(pose.lShZ, 0.62, w);
+        pose.lElX = THREE.MathUtils.lerp(pose.lElX, -0.26, w);
+        pose.rShX = THREE.MathUtils.lerp(pose.rShX, -0.84, w);
+        pose.rShZ = THREE.MathUtils.lerp(pose.rShZ, this.lungeSide > 0 ? -0.22 : 0.36, w);
+        pose.rElX = THREE.MathUtils.lerp(pose.rElX, -0.26, w);
+        pose.rWristX = THREE.MathUtils.lerp(pose.rWristX, 0.82, w);
       }
     }
 
@@ -2464,8 +2569,151 @@ export class ProceduralCharacter {
     colAttr.needsUpdate = true;
   }
 
+  /** Capture exact world-space + post-IK joint state for slow-motion highlight replay */
+  public captureReplaySnapshot(): PlayerReplaySnapshot {
+    return {
+      id: this.id,
+      x: this.pos.x,
+      z: this.pos.z,
+      facingYaw: this.facingYaw,
+      bodyY: this.bodyPivot.position.y,
+      bodyPitch: this.bodyPivot.rotation.x,
+      bodyYaw: this.bodyPivot.rotation.y,
+      bodyRoll: this.bodyPivot.rotation.z,
+      torsoPitch: this.torso.rotation.x,
+      torsoYaw: this.torso.rotation.y,
+      torsoRoll: this.torso.rotation.z,
+      headPitch: this.headGroup.rotation.x,
+      headYaw: this.headGroup.rotation.y,
+      lShX: this.leftShoulder.rotation.x,
+      lShY: this.leftShoulder.rotation.y,
+      lShZ: this.leftShoulder.rotation.z,
+      lElX: this.leftElbow.rotation.x,
+      rShX: this.rightShoulder.rotation.x,
+      rShY: this.rightShoulder.rotation.y,
+      rShZ: this.rightShoulder.rotation.z,
+      rElX: this.rightElbow.rotation.x,
+      rElY: this.rightElbow.rotation.y,
+      rWristX: this.rightWrist.rotation.x,
+      rWristY: this.rightWrist.rotation.y,
+      rWristZ: this.rightWrist.rotation.z,
+      lHipX: this.leftHip.rotation.x,
+      lHipZ: this.leftHip.rotation.z,
+      lKneeX: this.leftKnee.rotation.x,
+      lAnkleX: this.leftAnkle.rotation.x,
+      lAnkleY: this.leftAnkle.rotation.y,
+      lAnkleZ: this.leftAnkle.rotation.z,
+      rHipX: this.rightHip.rotation.x,
+      rHipZ: this.rightHip.rotation.z,
+      rKneeX: this.rightKnee.rotation.x,
+      rAnkleX: this.rightAnkle.rotation.x,
+      rAnkleY: this.rightAnkle.rotation.y,
+      rAnkleZ: this.rightAnkle.rotation.z,
+      ponytailX: this.ponytailPivot ? this.ponytailPivot.rotation.x : 0,
+      ponytailZ: this.ponytailPivot ? this.ponytailPivot.rotation.z : 0,
+      isHighlightPose: this.animState === 'dive' || this.animState === 'jump_smash',
+    };
+  }
+
+  /** Apply interpolated snapshot between frame A and frame B during slow-motion replay */
+  public applyReplaySnapshot(a: PlayerReplaySnapshot, b: PlayerReplaySnapshot, t: number): void {
+    const lerp = THREE.MathUtils.lerp;
+    const lerpAngle = (u: number, v: number, k: number) =>
+      u + Math.atan2(Math.sin(v - u), Math.cos(v - u)) * k;
+
+    this.root.position.set(lerp(a.x, b.x, t), 0, lerp(a.z, b.z, t));
+    this.root.rotation.y = lerpAngle(a.facingYaw, b.facingYaw, t);
+    this.bodyPivot.position.y = lerp(a.bodyY, b.bodyY, t);
+    this.bodyPivot.rotation.set(
+      lerp(a.bodyPitch, b.bodyPitch, t),
+      lerp(a.bodyYaw, b.bodyYaw, t),
+      lerp(a.bodyRoll, b.bodyRoll, t)
+    );
+    this.torso.rotation.set(
+      lerp(a.torsoPitch, b.torsoPitch, t),
+      lerp(a.torsoYaw, b.torsoYaw, t),
+      lerp(a.torsoRoll, b.torsoRoll, t)
+    );
+    this.headGroup.rotation.set(lerp(a.headPitch, b.headPitch, t), lerp(a.headYaw, b.headYaw, t), 0);
+
+    this.leftShoulder.rotation.set(lerp(a.lShX, b.lShX, t), lerp(a.lShY, b.lShY, t), lerp(a.lShZ, b.lShZ, t));
+    this.leftElbow.rotation.set(lerp(a.lElX, b.lElX, t), 0, 0);
+    this.rightShoulder.rotation.set(lerp(a.rShX, b.rShX, t), lerp(a.rShY, b.rShY, t), lerp(a.rShZ, b.rShZ, t));
+    this.rightElbow.rotation.set(lerp(a.rElX, b.rElX, t), lerp(a.rElY, b.rElY, t), 0);
+    this.rightWrist.rotation.set(
+      lerp(a.rWristX, b.rWristX, t),
+      lerp(a.rWristY, b.rWristY, t),
+      lerp(a.rWristZ, b.rWristZ, t)
+    );
+
+    this.leftHip.rotation.set(lerp(a.lHipX, b.lHipX, t), 0, lerp(a.lHipZ, b.lHipZ, t));
+    this.leftKnee.rotation.set(lerp(a.lKneeX, b.lKneeX, t), 0, 0);
+    this.leftAnkle.rotation.set(
+      lerp(a.lAnkleX, b.lAnkleX, t),
+      lerp(a.lAnkleY, b.lAnkleY, t),
+      lerp(a.lAnkleZ, b.lAnkleZ, t)
+    );
+
+    this.rightHip.rotation.set(lerp(a.rHipX, b.rHipX, t), 0, lerp(a.rHipZ, b.rHipZ, t));
+    this.rightKnee.rotation.set(lerp(a.rKneeX, b.rKneeX, t), 0, 0);
+    this.rightAnkle.rotation.set(
+      lerp(a.rAnkleX, b.rAnkleX, t),
+      lerp(a.rAnkleY, b.rAnkleY, t),
+      lerp(a.rAnkleZ, b.rAnkleZ, t)
+    );
+
+    if (this.ponytailPivot) {
+      this.ponytailPivot.rotation.x = lerp(a.ponytailX, b.ponytailX, t);
+      this.ponytailPivot.rotation.z = lerp(a.ponytailZ, b.ponytailZ, t);
+    }
+    this.swingTrailMesh.visible = false;
+  }
+
   private syncTransform(): void {
     this.root.position.set(this.pos.x, 0, this.pos.z);
     this.root.rotation.y = this.facingYaw;
   }
+}
+
+export interface PlayerReplaySnapshot {
+  id: string;
+  x: number;
+  z: number;
+  facingYaw: number;
+  bodyY: number;
+  bodyPitch: number;
+  bodyYaw: number;
+  bodyRoll: number;
+  torsoPitch: number;
+  torsoYaw: number;
+  torsoRoll: number;
+  headPitch: number;
+  headYaw: number;
+  lShX: number;
+  lShY: number;
+  lShZ: number;
+  lElX: number;
+  rShX: number;
+  rShY: number;
+  rShZ: number;
+  rElX: number;
+  rElY: number;
+  rWristX: number;
+  rWristY: number;
+  rWristZ: number;
+  lHipX: number;
+  lHipZ: number;
+  lKneeX: number;
+  lAnkleX: number;
+  lAnkleY: number;
+  lAnkleZ: number;
+  rHipX: number;
+  rHipZ: number;
+  rKneeX: number;
+  rAnkleX: number;
+  rAnkleY: number;
+  rAnkleZ: number;
+  ponytailX: number;
+  ponytailZ: number;
+  isHighlightPose: boolean;
 }

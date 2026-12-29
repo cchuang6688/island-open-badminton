@@ -34,6 +34,7 @@ import {
   getMoveLimits,
   stepVelocity,
 } from '../engine/MovementModel';
+import { ReplayManager } from './ReplayManager';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -50,6 +51,13 @@ export interface GameUIState {
   canHumanServe: boolean;
   isPaused: boolean;
   lastPointInfo: PointEndInfo | null;
+  replay: {
+    active: boolean;
+    progress: number;
+    rallyShots: number;
+    headline: string;
+    canManualReplay: boolean;
+  };
 }
 
 const DEFAULT_CONFIG: MatchConfig = {
@@ -130,6 +138,11 @@ export class BadmintonGame {
   private lastShotWasBlackFlash = false;
   private lastHumanControlMode: Exclude<ControlMode, 'ai_vs_ai'> = 'hybrid';
   private autoRematchTimer = 0;
+  private replay = new ReplayManager();
+  private replayPendingDelay = 0;
+  private lastReplayProgress = 0;
+  private lastReplayHeadline = 'RALLY HIGHLIGHTS';
+  private lastReplayShots = 0;
 
   /** Opt-in realism telemetry (`?stats`) and fixed-step fast simulation for headless measurement */
   public stats: RealismStats | null = null;
@@ -145,6 +158,18 @@ export class BadmintonGame {
   private lastFrameMs = 0;
   private uiCallback: (state: GameUIState) => void;
   private uiEmitAccum = 0;
+
+  private replayKeyHandler = (e: KeyboardEvent): void => {
+    if (this.phase === 'menu' || this.isPaused) return;
+    if (e.code === 'KeyR' && !this.replay.active && this.replay.canReplay()) {
+      e.preventDefault();
+      this.triggerManualReplay();
+    } else if (this.replay.active && (e.code === 'Space' || e.code === 'Escape')) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.skipReplay();
+    }
+  };
 
   constructor(container: HTMLElement, onStateUpdate: (state: GameUIState) => void) {
     this.container = container;
@@ -184,6 +209,10 @@ export class BadmintonGame {
     this.input.onToggleShowcase45 = () => this.setShowcase45(!this.config.showcase45);
     this.input.onToggleAiVsAi = () => this.toggleAiVsAi();
     this.input.onTogglePause = () => {
+      if (this.replay.active) {
+        this.skipReplay();
+        return;
+      }
       if (this.phase !== 'menu' && this.phase !== 'match_over') {
         this.isPaused = !this.isPaused;
         this.emitUIState();
@@ -191,6 +220,7 @@ export class BadmintonGame {
     };
 
     window.addEventListener('resize', this.handleResize);
+    window.addEventListener('keydown', this.replayKeyHandler, true);
 
     // Spawn initial roster and start lively background demo rally behind title screen
     this.rebuildPlayers();
@@ -235,6 +265,9 @@ export class BadmintonGame {
     this.audio.enabled = this.config.soundEnabled;
 
     this.rules.resetMatch(this.config);
+    this.replay.resetRally();
+    this.replayPendingDelay = 0;
+    this.lastReplayProgress = 0;
     this.rebuildPlayers();
     this.isPaused = false;
     this.lastPointInfo = null;
@@ -248,10 +281,34 @@ export class BadmintonGame {
 
   public returnToMenu(): void {
     this.isPaused = false;
+    this.replay.resetRally();
+    this.replayPendingDelay = 0;
+    this.lastReplayProgress = 0;
     this.phase = 'menu';
     this.rules.resetMatch(this.config);
     this.rebuildPlayers();
     this.prepareServe(true);
+    this.emitUIState();
+  }
+
+  public triggerManualReplay(): void {
+    if (this.phase === 'menu' || this.replay.active || !this.replay.canReplay()) return;
+    const shots = this.lastPointInfo?.rallyLength ?? Math.max(1, this.rules.rallyCount);
+    if (this.replay.startReplay(shots)) {
+      this.replayPendingDelay = 0;
+      this.lastReplayProgress = 0;
+      this.emitUIState();
+    }
+  }
+
+  public skipReplay(): void {
+    if (!this.replay.active) return;
+    this.replay.stop();
+    this.replayPendingDelay = 0;
+    this.lastReplayProgress = 0;
+    if (this.phase === 'point_celebration') {
+      this.phaseTimer = Math.min(this.phaseTimer, 0.25);
+    }
     this.emitUIState();
   }
 
@@ -533,6 +590,8 @@ export class BadmintonGame {
       this.lastOpponentHitTime = this.elapsed;
     }
     this.lastShotWasBlackFlash = false;
+    this.replay.resetRally();
+    this.replayPendingDelay = 0;
 
     if (this.phase !== 'menu') {
       this.phase = 'rally';
@@ -633,6 +692,12 @@ export class BadmintonGame {
 
     const isTumblingNet = faceContact.isUnderhand && (shotType === 'net' || shotType === 'drop');
     this.shuttlePhysics.launch(origin, vel, actor.team, shotType, faceContact.sliceFactor, isTumblingNet);
+    if (this.phase !== 'menu' && !this.stats) {
+      if (isBlackFlash) this.replay.markHighlight('black_flash', origin);
+      else if (isDive) this.replay.markHighlight('dive', origin);
+      else if (isJumpSmash) this.replay.markHighlight('jump_smash', origin);
+      else if (shotType === 'smash' && quality === 'perfect') this.replay.markHighlight('smash', origin);
+    }
     this.shuttleVisuals.spawnHitShockwave(
       origin,
       vel,
@@ -795,6 +860,54 @@ export class BadmintonGame {
   }
 
   private updateSimulation(dt: number): void {
+    if (this.replay.active) {
+      const allPlayers = [...this.nearPlayers, ...this.farPlayers];
+      const pb = this.replay.step(dt, allPlayers);
+      if (!pb) {
+        this.lastReplayProgress = 0;
+        if (this.phase === 'point_celebration') {
+          this.phaseTimer = Math.min(this.phaseTimer, 0.35);
+        }
+        this.emitUIState();
+        return;
+      }
+      this.venueManager.update(dt * 0.35, this.elapsed, pb.shuttlePos);
+      this.dynamicCam.updateReplay({
+        dt,
+        focusPos: pb.focusPos,
+        shuttlePos: pb.shuttlePos,
+        progress: pb.progress,
+        sideSign: pb.cameraSideSign,
+        isPortrait45: this.config.showcase45,
+      });
+      this.shuttleVisuals.update({
+        dt: dt * 0.32,
+        pos: pb.shuttlePos,
+        vel: pb.shuttleVel,
+        trail: pb.trail,
+        active: pb.shuttleActive,
+        isTumbling: pb.shuttleTumbling,
+        lastShotType: pb.lastShotType,
+        showLandingRing: false,
+        landX: 0,
+        landZ: 0,
+        timeToLand: 0.5,
+        showAimReticle: false,
+        aimX: 0,
+        aimZ: 0,
+        cameraPos: this.dynamicCam.camera.position,
+      });
+      this.lastReplayProgress = pb.progress;
+      this.lastReplayHeadline = pb.headline;
+      this.lastReplayShots = pb.rallyShots;
+      this.uiEmitAccum += dt;
+      if (this.uiEmitAccum >= 0.04) {
+        this.uiEmitAccum = 0;
+        this.emitUIState();
+      }
+      return;
+    }
+
     if (this.bannerTimer > 0) {
       this.bannerTimer = Math.max(0, this.bannerTimer - dt);
       if (this.bannerTimer === 0) {
@@ -868,6 +981,17 @@ export class BadmintonGame {
         }
       }
     } else if (this.phase === 'point_celebration') {
+      if (this.replayPendingDelay > 0) {
+        this.replayPendingDelay -= dt;
+        if (this.replayPendingDelay <= 0) {
+          const shots = this.lastPointInfo?.rallyLength ?? Math.max(1, this.rules.rallyCount);
+          if (this.replay.startReplay(shots)) {
+            this.lastReplayProgress = 0;
+            this.emitUIState();
+            return;
+          }
+        }
+      }
       this.phaseTimer -= dt;
       if (this.phaseTimer <= 0) {
         if (this.lastPointInfo?.matchWonBy) {
@@ -896,6 +1020,9 @@ export class BadmintonGame {
         this.venueManager.triggerNetWave(res.netContactPos?.x ?? 0);
         this.audio.playNetCord(res.netCollision === 'over_cord');
         if (res.netCollision === 'over_cord') {
+          if (!isMenuDemo && !this.stats) {
+            this.replay.markHighlight('net_cord', res.netContactPos ?? this.shuttlePhysics.pos);
+          }
           if (!isMenuDemo) {
             this.audio.playCrowdGasp();
             this.showBanner('NET CORD! 擦網滾過！', 'gold', 1.25);
@@ -1073,6 +1200,22 @@ export class BadmintonGame {
       aimZ: this.input.mouseAimWorld.z,
       cameraPos: this.dynamicCam.camera.position,
     });
+
+    if (
+      !isMenuDemo &&
+      !this.stats &&
+      (isRallyLive || (this.phase === 'point_celebration' && this.replayPendingDelay > 0))
+    ) {
+      this.replay.recordFrame({
+        t: this.elapsed,
+        shuttlePos: this.shuttlePhysics.pos,
+        shuttleVel: this.shuttlePhysics.vel,
+        shuttleActive: this.shuttlePhysics.active,
+        shuttleTumbling: this.shuttlePhysics.isTumbling,
+        lastShotType: this.shuttlePhysics.lastShotType,
+        players: allPlayers,
+      });
+    }
 
     // Periodic UI sync for smooth stamina bar
     this.uiEmitAccum += dt;
@@ -1673,6 +1816,12 @@ export class BadmintonGame {
 
     this.phase = 'point_celebration';
     this.phaseTimer = info.setWonBy ? 2.5 : 1.95;
+    if (!this.stats && this.replay.shouldAutoReplay(info.rallyLength, info.wasNetCord)) {
+      this.replayPendingDelay = 0.72;
+      this.phaseTimer = Math.max(this.phaseTimer, 2.2);
+    } else {
+      this.replayPendingDelay = 0;
+    }
     this.emitUIState();
   }
 
@@ -1703,12 +1852,25 @@ export class BadmintonGame {
         this.config.controlMode !== 'ai_vs_ai',
       isPaused: this.isPaused,
       lastPointInfo: this.lastPointInfo,
+      replay: {
+        active: this.replay.active,
+        progress: this.lastReplayProgress,
+        rallyShots: this.lastReplayShots,
+        headline: this.lastReplayHeadline,
+        canManualReplay:
+          !this.replay.active &&
+          this.replay.canReplay() &&
+          (this.phase === 'point_celebration' ||
+            this.phase === 'serve_ready' ||
+            this.phase === 'match_over'),
+      },
     });
   }
 
   public destroy(): void {
     cancelAnimationFrame(this.rafId);
     window.removeEventListener('resize', this.handleResize);
+    window.removeEventListener('keydown', this.replayKeyHandler, true);
     this.input.dispose();
     this.renderer.dispose();
   }

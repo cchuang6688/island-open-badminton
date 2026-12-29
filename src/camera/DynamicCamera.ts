@@ -119,11 +119,14 @@ export class DynamicCamera {
     this.currentPos.lerp(targetPos, smooth);
     this.currentLook.lerp(targetLook, smooth);
 
-    // Smoothly relax FOV punch back to base telephoto FOV
+    // Smoothly relax FOV back to base telephoto FOV (+ any active pulse)
+    const targetFov = this.baseFov + this.fovPulse;
     if (Math.abs(this.fovPulse) > 0.01) {
       this.fovPulse *= Math.exp(-dt * 7.2);
       if (Math.abs(this.fovPulse) <= 0.01) this.fovPulse = 0;
-      this.camera.fov = this.baseFov + this.fovPulse;
+    }
+    if (Math.abs(this.camera.fov - targetFov) > 0.02) {
+      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 8);
       this.camera.updateProjectionMatrix();
     }
 
@@ -138,6 +141,52 @@ export class DynamicCamera {
     }
 
     this.camera.position.copy(finalPos);
+    this.camera.lookAt(this.currentLook);
+  }
+
+  /**
+   * Dramatic low-angle courtside highlight replay camera (matching Badminton 27's REPLAY mode):
+   * - Sweeps smoothly at low courtside elevation (1.25-1.75m) with punchy 30° telephoto framing
+   * - Orbits gently around the diving / jump-smashing highlight focus point!
+   */
+  public updateReplay(params: {
+    dt: number;
+    focusPos: THREE.Vector3;
+    shuttlePos: THREE.Vector3;
+    progress: number;
+    sideSign: number;
+    isPortrait45?: boolean;
+  }): void {
+    const { dt, focusPos, shuttlePos, progress, sideSign, isPortrait45 } = params;
+    const sweepAngle = (progress - 0.5) * 0.52;
+    const radius = isPortrait45 ? 5.6 : 4.65;
+    const camX = THREE.MathUtils.clamp(
+      focusPos.x + sideSign * Math.cos(sweepAngle) * radius,
+      -5.4,
+      5.4
+    );
+    const camZ = THREE.MathUtils.clamp(
+      focusPos.z + Math.sin(sweepAngle) * radius * 0.85 + (focusPos.z >= 0 ? 1.85 : -1.85),
+      -8.2,
+      8.2
+    );
+    const camY = THREE.MathUtils.lerp(1.18, 1.72, Math.sin(progress * Math.PI));
+
+    const targetPos = new THREE.Vector3(camX, camY, camZ);
+    const targetLook = focusPos.clone().lerp(shuttlePos, 0.25);
+    targetLook.y = THREE.MathUtils.clamp(targetLook.y, 0.42, 2.35);
+
+    const smooth = 1 - Math.exp(-dt * 7.5);
+    this.currentPos.lerp(targetPos, smooth);
+    this.currentLook.lerp(targetLook, smooth);
+
+    const replayFov = isPortrait45 ? 35 : 30.5;
+    if (Math.abs(this.camera.fov - replayFov) > 0.05) {
+      this.camera.fov += (replayFov - this.camera.fov) * Math.min(1, dt * 8);
+      this.camera.updateProjectionMatrix();
+    }
+
+    this.camera.position.copy(this.currentPos);
     this.camera.lookAt(this.currentLook);
   }
 }
