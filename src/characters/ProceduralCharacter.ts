@@ -169,6 +169,30 @@ export class ProceduralCharacter {
   private pendingDust: FootDustType = 'none';
   private brakeHoldTimer = 0;
 
+  // True World-Space Foot-Lock & 2-Bone Leg IK + Lunge Recoil Hop state!
+  public lungeRecoilTimer = 0;
+  public lungeRecoilDir = new THREE.Vector2();
+  private lungeRecoilFired = false;
+  private legIkBlend = 1.0;
+  private leftFoot = {
+    worldPos: new THREE.Vector3(),
+    startPos: new THREE.Vector3(),
+    targetPos: new THREE.Vector3(),
+    stepping: false,
+    progress: 1,
+    duration: 0.16,
+    liftHeight: 0.13,
+  };
+  private rightFoot = {
+    worldPos: new THREE.Vector3(),
+    startPos: new THREE.Vector3(),
+    targetPos: new THREE.Vector3(),
+    stepping: false,
+    progress: 1,
+    duration: 0.16,
+    liftHeight: 0.13,
+  };
+
   // Contact-frame IK target
   private ikTargetWorld = new THREE.Vector3();
   private ikTimer = 0;
@@ -267,6 +291,7 @@ export class ProceduralCharacter {
     this.bodyPivot.scale.setScalar(this.heightScale);
     this.root.add(this.bodyPivot);
     this.applyPoseToJoints(this.currentPose);
+    this.snapFeetToIdeal();
   }
 
   private buildRig(): void {
@@ -647,7 +672,38 @@ export class ProceduralCharacter {
   public getSpeedMultiplier(): number {
     const staminaFactor = 0.78 + 0.22 * Math.min(1, this.stamina / 65);
     const splitBonus = this.splitStepBoostTimer > 0 ? 1.25 : 1.0;
-    return staminaFactor * splitBonus;
+    return staminaFactor * splitBonus * this.getStepImpulseMultiplier();
+  }
+
+  /**
+   * Step-by-step badminton velocity impulse modulation:
+   * - Explosive burst during foot push-off & lunge recoil hop
+   * - Crisp load/plant trough on foot strike, split-step drop, & hard braking!
+   */
+  public getStepImpulseMultiplier(): number {
+    if (this.lungeRecoilTimer > 0) return 1.38;
+    if (this.brakeHoldTimer > 0) return 0.68;
+    if (this.animState === 'split_step') {
+      const p = this.animTimer / Math.max(0.01, this.animDuration);
+      return p < 0.55 ? 0.62 : 1.18;
+    }
+    if (
+      this.animState === 'swing_net_touch' ||
+      this.animState === 'swing_underhand_lunge'
+    ) {
+      const p = this.animTimer / Math.max(0.01, this.animDuration);
+      return p < 0.58 ? 0.42 : 1.15;
+    }
+    const active = this.leftFoot.stepping
+      ? this.leftFoot
+      : this.rightFoot.stepping
+        ? this.rightFoot
+        : null;
+    if (!active) return 0.86; // Double-stance brief load beat
+    // Push-off surge in first half of step -> crisp plant slowdown at touchdown!
+    if (active.progress < 0.55) return 1.22;
+    if (active.progress > 0.82) return 0.78;
+    return 1.04;
   }
 
   public getPowerMultiplier(): number {
@@ -720,6 +776,23 @@ export class ProceduralCharacter {
     this.animTimer = 0;
     this.animDuration = 0.24;
     this.pendingDust = 'step';
+
+    // Synchronized two-foot outward hop landing wide beyond shoulder width!
+    const baseYaw = this.team === 'near' ? Math.PI : 0;
+    const charLeftX = Math.cos(baseYaw);
+    const charLeftZ = -Math.sin(baseYaw);
+    this.startFootStep(
+      this.leftFoot,
+      new THREE.Vector3(this.pos.x + charLeftX * 0.36, 0, this.pos.z + charLeftZ * 0.36),
+      0.19,
+      0.14
+    );
+    this.startFootStep(
+      this.rightFoot,
+      new THREE.Vector3(this.pos.x - charLeftX * 0.36, 0, this.pos.z - charLeftZ * 0.36),
+      0.19,
+      0.14
+    );
     return true;
   }
 
@@ -734,6 +807,7 @@ export class ProceduralCharacter {
   ): void {
     this.hitCooldown = 0.25;
     this.lungeSide = isBackhand ? -1 : 1;
+    this.lungeRecoilFired = false;
     this.swingSamples.length = 0;
     this.swingTrailActive = true;
 
@@ -860,6 +934,8 @@ export class ProceduralCharacter {
     this.recentDiveTimer = 0;
     this.collapsedFromDive = false;
     this.splitStepBoostTimer = 0;
+    this.lungeRecoilTimer = 0;
+    this.lungeRecoilFired = false;
     this.ikTimer = 0;
     this.brakeHoldTimer = 0;
     this.pendingDust = 'none';
@@ -869,6 +945,8 @@ export class ProceduralCharacter {
     this.currentPose = createNeutralPose(this.heightScale);
     this.applyPoseToJoints(this.currentPose);
     this.syncTransform();
+    this.snapFeetToIdeal();
+    this.legIkBlend = 1.0;
   }
 
   public getRacketHitOrigin(shotHeight: number): THREE.Vector3 {
@@ -882,8 +960,90 @@ export class ProceduralCharacter {
     );
   }
 
+  private startFootStep(
+    foot: typeof this.leftFoot,
+    target: THREE.Vector3,
+    duration: number,
+    liftHeight: number
+  ): void {
+    foot.startPos.copy(foot.worldPos);
+    foot.startPos.y = 0;
+    foot.targetPos.copy(target);
+    foot.targetPos.y = 0;
+    foot.stepping = true;
+    foot.progress = 0;
+    foot.duration = Math.max(0.09, duration);
+    foot.liftHeight = liftHeight;
+  }
+
+  private snapFeetToIdeal(): void {
+    const lIdeal = this.computeIdealFootWorld(true, 0);
+    const rIdeal = this.computeIdealFootWorld(false, 0);
+    this.leftFoot.worldPos.copy(lIdeal);
+    this.leftFoot.startPos.copy(lIdeal);
+    this.leftFoot.targetPos.copy(lIdeal);
+    this.leftFoot.stepping = false;
+    this.leftFoot.progress = 1;
+    this.rightFoot.worldPos.copy(rIdeal);
+    this.rightFoot.startPos.copy(rIdeal);
+    this.rightFoot.targetPos.copy(rIdeal);
+    this.rightFoot.stepping = false;
+    this.rightFoot.progress = 1;
+  }
+
+  private computeIdealFootWorld(isLeft: boolean, leadTime: number): THREE.Vector3 {
+    const fwdX = Math.sin(this.facingYaw);
+    const fwdZ = Math.cos(this.facingYaw);
+    const leftX = Math.cos(this.facingYaw);
+    const leftZ = -Math.sin(this.facingYaw);
+
+    let lat = isLeft ? 0.22 : -0.22;
+    let fore = isLeft ? 0.08 : -0.08;
+
+    if (this.animState === 'split_step') {
+      lat = isLeft ? 0.36 : -0.36;
+      fore = 0;
+    } else if (
+      this.animState === 'prep_lunge' ||
+      this.animState === 'swing_net_touch' ||
+      this.animState === 'swing_underhand_lunge'
+    ) {
+      // Textbook badminton front-court lunge: right lead foot reaches far forward, left trails far behind!
+      lat = isLeft ? 0.20 : -0.14;
+      fore = isLeft ? -0.54 : 0.62;
+    } else if (
+      this.animState === 'prep_overhead' ||
+      this.animState === 'swing_overhead' ||
+      this.animState === 'swing_smash'
+    ) {
+      // Wide grounded base (~0.85m) supporting 75°-90° sideways overhead coil!
+      lat = isLeft ? 0.26 : -0.26;
+      fore = isLeft ? 0.26 : -0.30;
+    } else if (this.brakeHoldTimer > 0) {
+      lat = isLeft ? 0.24 : -0.22;
+      fore = isLeft ? -0.28 : 0.42;
+    }
+
+    // Velocity lead makes swinging foot reach cleanly AHEAD of the pelvis into each stride!
+    let leadX = this.vel.x * leadTime;
+    let leadZ = this.vel.z * leadTime;
+    const leadLen = Math.hypot(leadX, leadZ);
+    const maxLead = 0.56;
+    if (leadLen > maxLead) {
+      leadX = (leadX / leadLen) * maxLead;
+      leadZ = (leadZ / leadLen) * maxLead;
+    }
+
+    return new THREE.Vector3(
+      this.pos.x + leftX * lat + fwdX * fore + leadX,
+      0,
+      this.pos.z + leftZ * lat + fwdZ * fore + leadZ
+    );
+  }
+
   /**
-   * Advance distance-locked running, articulated ankles, kinetic-chain swings, IK, and dust cues.
+   * Advance step-impulse footwork, 4-corner dynamic yaw, 2-Bone Leg IK world foot-lock,
+   * lunge recoil hop, kinetic-chain swings, and dust cues.
    */
   public update(
     dt: number,
@@ -894,6 +1054,9 @@ export class ProceduralCharacter {
     if (this.recentDiveTimer > 0) this.recentDiveTimer = Math.max(0, this.recentDiveTimer - dt);
     if (this.splitStepBoostTimer > 0) {
       this.splitStepBoostTimer = Math.max(0, this.splitStepBoostTimer - dt);
+    }
+    if (this.lungeRecoilTimer > 0) {
+      this.lungeRecoilTimer = Math.max(0, this.lungeRecoilTimer - dt);
     }
     if (this.ikTimer > 0) this.ikTimer = Math.max(0, this.ikTimer - dt);
     if (this.brakeHoldTimer > 0) this.brakeHoldTimer = Math.max(0, this.brakeHoldTimer - dt);
@@ -936,6 +1099,24 @@ export class ProceduralCharacter {
       this.pantTimer = 0.35;
     }
 
+    // Trigger explosive Lunge Recoil Hop right as a front-court lunge finishes!
+    if (
+      (this.animState === 'swing_net_touch' || this.animState === 'swing_underhand_lunge') &&
+      !this.lungeRecoilFired &&
+      this.animTimer >= this.animDuration * 0.58
+    ) {
+      this.lungeRecoilFired = true;
+      const centerZ = this.team === 'near' ? 3.72 : -3.72;
+      const toCenterX = 0 - this.pos.x;
+      const toCenterZ = centerZ - this.pos.z;
+      const distC = Math.hypot(toCenterX, toCenterZ);
+      if (distC > 0.85 && isRallyActive) {
+        this.lungeRecoilDir.set(toCenterX / distC, toCenterZ / distC);
+        this.lungeRecoilTimer = 0.24;
+        this.pendingDust = 'brake';
+      }
+    }
+
     this.animTimer += dt;
     const inStroke = this.isInStrokeAnimation();
     if (
@@ -965,53 +1146,84 @@ export class ProceduralCharacter {
       this.pos.z += this.diveDirZ * slideSpeed * dt;
     }
 
-    // Authentic badminton net-oriented facing
+    // 4-Corner Dynamic Badminton Hip & Body Orientation (45°-90° dynamic turn matching Threads video!)
     const baseYaw = this.team === 'near' ? Math.PI : 0;
+    const netFwd = this.vel.x * Math.sin(baseYaw) + this.vel.z * Math.cos(baseYaw);
+    const netLeft = this.vel.x * Math.cos(baseYaw) - this.vel.z * Math.sin(baseYaw);
     let targetYaw = baseYaw;
+
     if (this.animState === 'dive' || (this.animState === 'dejected' && this.collapsedFromDive)) {
       targetYaw = Math.atan2(this.diveDirX, this.diveDirZ);
-    } else if (horizSpeed > 0.6 && (this.animState === 'run' || this.animState === 'prep_lunge')) {
-      const moveYaw = Math.atan2(this.vel.x, this.vel.z);
-      const diff = Math.atan2(Math.sin(moveYaw - baseYaw), Math.cos(moveYaw - baseYaw));
-      targetYaw = baseYaw + THREE.MathUtils.clamp(diff * 0.28, -0.40, 0.40);
+    } else if (
+      this.animState === 'prep_lunge' ||
+      this.animState === 'swing_net_touch' ||
+      this.animState === 'swing_underhand_lunge'
+    ) {
+      // Rotate hips 45°-52° along the front-court lunge axis!
+      targetYaw = baseYaw + (this.lungeSide > 0 ? -0.82 : 0.74);
+    } else if (
+      this.animState === 'prep_overhead' ||
+      this.animState === 'swing_overhead' ||
+      this.animState === 'swing_smash'
+    ) {
+      // Combines with bodyYaw so hips & shoulders open cleanly 75°-90° sideways to the net!
+      targetYaw = baseYaw - 0.34;
+    } else if (this.animState === 'prep_backhand' || this.animState === 'swing_backhand') {
+      targetYaw = baseYaw + 0.62;
+    } else if (this.animState === 'run' && horizSpeed > 0.45) {
+      if (netFwd > 0.35) {
+        // Front forehand / backhand corner approach -> 42°-52° dynamic diagonal hip turn!
+        const diagAngle = Math.atan2(netLeft, netFwd);
+        targetYaw = baseYaw + THREE.MathUtils.clamp(diagAngle * 0.85, -0.92, 0.92);
+      } else if (netFwd < -0.35) {
+        // Rear corner chasse / crossover retreat -> 50°-62° sideways turn!
+        targetYaw = baseYaw + (netLeft > 0.65 ? 0.92 : -1.02);
+      } else {
+        // Lateral sideline chasse -> 42° turn toward sideline!
+        targetYaw = baseYaw + THREE.MathUtils.clamp(Math.sign(netLeft) * 0.74, -0.74, 0.74);
+      }
     }
+
     const yawDiff = Math.atan2(
       Math.sin(targetYaw - this.facingYaw),
       Math.cos(targetYaw - this.facingYaw)
     );
-    this.facingYaw += yawDiff * Math.min(1, dt * 14);
+    this.facingYaw += yawDiff * Math.min(1, dt * 13);
 
-    // Compute pose & blend
-    const prevCyclePhase = Math.floor(this.runCycle / Math.PI);
+    // Compute upper-body & base keyframe pose & blend
     const targetPose = this.computeTargetPose(dt, horizSpeed);
     const blendRate = this.ikTimer > 0 ? 50 : this.isLockedInStroke() ? 32 : 18;
     const alpha = 1 - Math.exp(-dt * blendRate);
     this.blendIntoCurrentPose(targetPose, alpha);
     this.applyPoseToJoints(this.currentPose);
-    this.syncTransform();
 
-    // Footstep strike detection synced to distance-locked stride!
-    let steppedFoot = false;
-    if (this.animState === 'run' && horizSpeed > 0.85) {
-      const newPhase = Math.floor(this.runCycle / Math.PI);
-      if (newPhase !== prevCyclePhase && newPhase !== this.prevStepPhase) {
-        this.prevStepPhase = newPhase;
-        steppedFoot = true;
-      }
+    // Keep eyes & head tracking the net/shuttle cleanly while hips turn 45°-90°!
+    const rootTurn = Math.atan2(
+      Math.sin(this.facingYaw - baseYaw),
+      Math.cos(this.facingYaw - baseYaw)
+    );
+    if (this.animState !== 'dive' && !(this.animState === 'dejected' && this.collapsedFromDive)) {
+      this.headGroup.rotation.y = THREE.MathUtils.clamp(
+        this.currentPose.headYaw - rootTurn * 0.78,
+        -1.38,
+        1.38
+      );
     }
+
+    // Explosive upward hip pop during Lunge Recoil Hop!
+    if (this.lungeRecoilTimer > 0) {
+      const rp = 1 - this.lungeRecoilTimer / 0.24;
+      this.bodyPivot.position.y += Math.sin(rp * Math.PI) * 0.13;
+    }
+
+    this.syncTransform();
 
     if (this.ikTimer > 0) {
       this.applyRacketContactIK(this.ikTimer / this.ikMaxDuration);
     }
 
-    if (
-      this.animState !== 'jump_smash' &&
-      this.animState !== 'split_step' &&
-      this.animState !== 'dive' &&
-      !(this.animState === 'dejected' && this.collapsedFromDive)
-    ) {
-      this.clampFeetToFloor();
-    }
+    // Apply Dual-Leg Analytical 2-Bone Leg IK + World-Space Foot-Lock (ZERO ice-skating!)
+    const steppedFoot = this.updateFootLockIK(dt, horizSpeed);
 
     // Secondary motion: ponytail & pleated skirt
     if (this.ponytailPivot) {
@@ -1032,6 +1244,226 @@ export class ProceduralCharacter {
     const dustType = this.pendingDust;
     this.pendingDust = 'none';
     return { shouldPant, steppedFoot, dustType };
+  }
+
+  /**
+   * World-Space Foot-Lock & Bipedal 2-3 Step Badminton Footwork Controller:
+   * - Planted shoes stay anchored to exact court world coordinates (ZERO ice-skating drift!)
+   * - Steps only trigger on big badminton stride thresholds (0.58-0.66m) -> crisp 2-3 steps per corner!
+   * - Hard-locks lead & trailing feet during deep lunges and rear-court overhead coils!
+   */
+  private updateFootLockIK(dt: number, horizSpeed: number): boolean {
+    const isAirborneOrSpecial =
+      this.animState === 'jump_smash' ||
+      this.animState === 'dive' ||
+      this.animState === 'celebrate' ||
+      (this.animState === 'dejected' && this.collapsedFromDive);
+
+    const targetBlend = isAirborneOrSpecial ? 0.0 : 1.0;
+    this.legIkBlend += (targetBlend - this.legIkBlend) * Math.min(1, dt * 22);
+
+    this.root.updateMatrixWorld(true);
+
+    if (isAirborneOrSpecial) {
+      // Keep foot anchors synced to actual sole world positions for seamless landing blend!
+      this.leftSoleMarker.getWorldPosition(this.leftFoot.worldPos);
+      this.rightSoleMarker.getWorldPosition(this.rightFoot.worldPos);
+      this.leftFoot.worldPos.y = Math.max(0, this.leftFoot.worldPos.y);
+      this.rightFoot.worldPos.y = Math.max(0, this.rightFoot.worldPos.y);
+      this.leftFoot.stepping = false;
+      this.rightFoot.stepping = false;
+      return false;
+    }
+
+    let landedStep = false;
+    const leadTime = horizSpeed > 0.5 ? 0.16 : 0;
+    const lIdeal = this.computeIdealFootWorld(true, leadTime);
+    const rIdeal = this.computeIdealFootWorld(false, leadTime);
+
+    // Advance any in-flight parabolic foot steps
+    const stepFoot = (foot: typeof this.leftFoot) => {
+      if (!foot.stepping) return;
+      foot.progress = Math.min(1, foot.progress + dt / foot.duration);
+      const smoothT = foot.progress * foot.progress * (3 - 2 * foot.progress);
+      foot.worldPos.lerpVectors(foot.startPos, foot.targetPos, smoothT);
+      foot.worldPos.y = Math.sin(foot.progress * Math.PI) * foot.liftHeight;
+      if (foot.progress >= 1) {
+        foot.worldPos.copy(foot.targetPos);
+        foot.worldPos.y = 0;
+        foot.stepping = false;
+        landedStep = true;
+      }
+    };
+    stepFoot(this.leftFoot);
+    stepFoot(this.rightFoot);
+
+    // Safety tether: never let a planted foot stretch impossibly far from pelvis (>1.25m)
+    const maxTether =
+      this.animState === 'swing_net_touch' ||
+      this.animState === 'swing_underhand_lunge' ||
+      this.animState === 'prep_lunge'
+        ? 1.15
+        : 0.96;
+    for (const f of [this.leftFoot, this.rightFoot]) {
+      if (!f.stepping) {
+        const dx = f.worldPos.x - this.pos.x;
+        const dz = f.worldPos.z - this.pos.z;
+        const d = Math.hypot(dx, dz);
+        if (d > maxTether) {
+          const s = maxTether / d;
+          f.worldPos.x = this.pos.x + dx * s;
+          f.worldPos.z = this.pos.z + dz * s;
+        }
+      }
+    }
+
+    // Decide whether to launch a new discrete badminton step!
+    const isLungeState =
+      this.animState === 'prep_lunge' ||
+      this.animState === 'swing_net_touch' ||
+      this.animState === 'swing_underhand_lunge';
+    const isOverheadLock =
+      this.animState === 'prep_overhead' ||
+      this.animState === 'swing_overhead' ||
+      this.animState === 'swing_smash';
+
+    const lErr = Math.hypot(lIdeal.x - this.leftFoot.worldPos.x, lIdeal.z - this.leftFoot.worldPos.z);
+    const rErr = Math.hypot(rIdeal.x - this.rightFoot.worldPos.x, rIdeal.z - this.rightFoot.worldPos.z);
+
+    if (isLungeState && this.lungeRecoilTimer <= 0) {
+      // Shoot lead (right) foot aggressively into the front lunge once, then LOCK HARD on the mat!
+      if (!this.rightFoot.stepping && rErr > 0.42 && !this.leftFoot.stepping) {
+        this.startFootStep(this.rightFoot, rIdeal, 0.13, 0.12);
+      }
+      // Trailing (left) foot stays anchored on the mat unless stretched past 0.92m!
+      if (!this.leftFoot.stepping && lErr > 0.92 && !this.rightFoot.stepping) {
+        this.startFootStep(this.leftFoot, lIdeal, 0.16, 0.04);
+      }
+    } else if (isOverheadLock) {
+      // Foot-locked wide base during 90° trophy coil & overhead whip!
+      if (!this.leftFoot.stepping && !this.rightFoot.stepping) {
+        if (rErr > 0.72) this.startFootStep(this.rightFoot, rIdeal, 0.15, 0.09);
+        else if (lErr > 0.72) this.startFootStep(this.leftFoot, lIdeal, 0.15, 0.09);
+      }
+    } else if (this.animState !== 'split_step') {
+      // Crisp 2-3 big badminton steps across court (zero tiny jogging treadmill steps!)
+      const triggerDist =
+        this.lungeRecoilTimer > 0
+          ? 0.34
+          : horizSpeed > 3.0
+            ? 0.60
+            : horizSpeed > 0.6
+              ? 0.48
+              : 0.34;
+      const stepDur = THREE.MathUtils.clamp(0.205 - horizSpeed * 0.013, 0.12, 0.19);
+      const liftH = horizSpeed > 2.2 ? 0.15 : 0.10;
+
+      const leftReady = !this.leftFoot.stepping && (!this.rightFoot.stepping || this.rightFoot.progress > 0.72);
+      const rightReady = !this.rightFoot.stepping && (!this.leftFoot.stepping || this.leftFoot.progress > 0.72);
+
+      if (leftReady && lErr > triggerDist && (!rightReady || lErr >= rErr)) {
+        this.startFootStep(this.leftFoot, lIdeal, stepDur, liftH);
+      } else if (rightReady && rErr > triggerDist) {
+        this.startFootStep(this.rightFoot, rIdeal, stepDur, liftH);
+      }
+    }
+
+    // Dynamic pelvis vertical drop when feet spread wide (deep lunge / split-step) + bounce on step push-off!
+    const footSpan = Math.hypot(
+      this.leftFoot.worldPos.x - this.rightFoot.worldPos.x,
+      this.leftFoot.worldPos.z - this.rightFoot.worldPos.z
+    );
+    const maxLegReach = 0.80 * this.heightScale;
+    const halfSpan = Math.min(maxLegReach * 0.90, footSpan * 0.5);
+    const maxPelvisY = Math.sqrt(Math.max(0.14, maxLegReach * maxLegReach - halfSpan * halfSpan)) + 0.055;
+    const stepBounce =
+      (this.leftFoot.stepping ? Math.sin(this.leftFoot.progress * Math.PI) * 0.045 : 0) +
+      (this.rightFoot.stepping ? Math.sin(this.rightFoot.progress * Math.PI) * 0.045 : 0);
+
+    const desiredPelvisY = Math.min(this.bodyPivot.position.y + stepBounce, maxPelvisY);
+    this.bodyPivot.position.y = Math.max(0.42 * this.heightScale, desiredPelvisY);
+    this.root.updateMatrixWorld(true);
+
+    // Solve Exact Analytical 2-Bone Leg IK for both legs!
+    const isTrailingLungeFoot = isLungeState && !this.leftFoot.stepping;
+    this.solveTwoBoneLegIK(
+      this.leftHip,
+      this.leftKnee,
+      this.leftAnkle,
+      this.leftFoot.worldPos,
+      this.legIkBlend,
+      this.leftFoot.stepping,
+      isTrailingLungeFoot
+    );
+    this.solveTwoBoneLegIK(
+      this.rightHip,
+      this.rightKnee,
+      this.rightAnkle,
+      this.rightFoot.worldPos,
+      this.legIkBlend,
+      this.rightFoot.stepping,
+      false
+    );
+    this.root.updateMatrixWorld(true);
+
+    if (landedStep && horizSpeed > 3.6 && this.pendingDust === 'none') {
+      this.pendingDust = 'step';
+    }
+    return landedStep;
+  }
+
+  /**
+   * Closed-form Analytical 2-Bone Leg IK in bodyPivot local space (L1 = L2 = 0.41):
+   * Solves hip pitch/roll, knee flexion, and flat-to-court ankle orientation so planted
+   * sneakers lock cleanly onto world-space court coordinates without sliding!
+   */
+  private solveTwoBoneLegIK(
+    hip: THREE.Group,
+    knee: THREE.Group,
+    ankle: THREE.Group,
+    soleWorldTarget: THREE.Vector3,
+    weight: number,
+    isStepping: boolean,
+    isTrailingLungeDrag: boolean
+  ): void {
+    if (weight <= 0.01) return;
+
+    const L = 0.41; // Exact thigh & shin bone lengths in bodyPivot local space
+    const ankleWorldTarget = soleWorldTarget.clone();
+    ankleWorldTarget.y += 0.056 * this.heightScale;
+
+    const bodyInv = new THREE.Matrix4().copy(this.bodyPivot.matrixWorld).invert();
+    const targetInBody = ankleWorldTarget.applyMatrix4(bodyInv);
+    const rel = targetInBody.sub(hip.position);
+
+    const dist = THREE.MathUtils.clamp(rel.length(), 0.24, 2 * L - 0.008);
+    const u = rel.clone().normalize();
+
+    const cosHalf = THREE.MathUtils.clamp(dist / (2 * L), -0.999, 0.999);
+    const halfAngle = Math.acos(cosHalf);
+    const ikKneeX = THREE.MathUtils.clamp(2 * halfAngle, 0.10, 2.25);
+
+    const ikHipZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(u.x, -0.84, 0.84)), -0.95, 0.95);
+    const pitchToTarget = Math.atan2(-u.z, -u.y);
+    const ikHipX = THREE.MathUtils.clamp(pitchToTarget - halfAngle, -1.85, 1.35);
+
+    // Orient ankle flat onto the green court mat (or trailing inner-toe drag on deep lunges!)
+    const totalPitch = this.bodyPivot.rotation.x + ikHipX + ikKneeX;
+    const totalRoll = this.bodyPivot.rotation.z + ikHipZ;
+    const ikAnkleX = isTrailingLungeDrag
+      ? 0.72
+      : isStepping
+        ? THREE.MathUtils.clamp(-totalPitch + 0.16, -0.65, 0.65)
+        : THREE.MathUtils.clamp(-totalPitch, -0.78, 0.78);
+    const ikAnkleZ = isTrailingLungeDrag
+      ? -0.42
+      : THREE.MathUtils.clamp(-totalRoll, -0.52, 0.52);
+
+    hip.rotation.x = THREE.MathUtils.lerp(hip.rotation.x, ikHipX, weight);
+    hip.rotation.z = THREE.MathUtils.lerp(hip.rotation.z, ikHipZ, weight);
+    knee.rotation.x = THREE.MathUtils.lerp(knee.rotation.x, ikKneeX, weight);
+    ankle.rotation.x = THREE.MathUtils.lerp(ankle.rotation.x, ikAnkleX, weight);
+    ankle.rotation.z = THREE.MathUtils.lerp(ankle.rotation.z, ikAnkleZ, weight);
   }
 
   private applyRacketContactIK(weight: number): void {
@@ -1063,20 +1495,6 @@ export class ProceduralCharacter {
     this.rightShoulder.rotation.z = THREE.MathUtils.lerp(this.rightShoulder.rotation.z, ikShZ, w);
     this.rightElbow.rotation.x = THREE.MathUtils.lerp(this.rightElbow.rotation.x, ikElX, w);
     this.root.updateMatrixWorld(true);
-  }
-
-  private clampFeetToFloor(): void {
-    this.root.updateMatrixWorld(true);
-    const lPos = new THREE.Vector3();
-    const rPos = new THREE.Vector3();
-    this.leftSoleMarker.getWorldPosition(lPos);
-    this.rightSoleMarker.getWorldPosition(rPos);
-    const minSoleY = Math.min(lPos.y, rPos.y);
-    const correction = 0.008 - minSoleY;
-    if (Math.abs(correction) > 0.002 && Math.abs(correction) < 0.35) {
-      this.bodyPivot.position.y += correction;
-      this.currentPose.bodyY = this.bodyPivot.position.y;
-    }
   }
 
   private computeTargetPose(dt: number, horizSpeed: number): JointPose {
@@ -1191,11 +1609,11 @@ export class ProceduralCharacter {
           pose.lShX = -0.46;
           pose.lShZ = 0.58;
         } else if (isRetreat) {
-          // Backward Sideways Crossover Retreat with early bow-and-arrow racket prep!
+          // Backward Sideways Crossover Retreat (root facingYaw already turns ~58°; bodyYaw adds subtle 14° coil -> ~72°!)
           pose.bodyY += Math.abs(c) * 0.075 * speedNorm - 0.06;
-          pose.bodyYaw = -0.98;
-          pose.torsoYaw = -0.26 + s * 0.12;
-          pose.headYaw = 1.08;
+          pose.bodyYaw = -0.24;
+          pose.torsoYaw = -0.22 + s * 0.12;
+          pose.headYaw = 0.44;
           pose.bodyPitch = 0.14 + THREE.MathUtils.clamp(localAz * 0.012, -0.14, 0.14);
 
           const strideAmp = 0.88 * speedNorm;
@@ -1222,8 +1640,8 @@ export class ProceduralCharacter {
           pose.bodyPitch = (isRecoveryJog ? 0.28 : 0.38) + accelLean;
           pose.bodyRoll = THREE.MathUtils.clamp(-localVx * 0.044, -0.22, 0.22) + s * 0.045;
 
-          pose.bodyYaw = s * 0.16 * speedNorm;
-          pose.torsoYaw = -s * 0.24 * speedNorm - 0.12;
+          pose.bodyYaw = s * 0.14 * speedNorm;
+          pose.torsoYaw = -s * 0.22 * speedNorm - 0.12;
           pose.headYaw = s * 0.08 * speedNorm;
 
           pose.lHipX = s * strideAmp - 0.38;
@@ -1248,12 +1666,12 @@ export class ProceduralCharacter {
       }
 
       case 'prep_overhead': {
-        // Video-accurate 90° Sideways Trophy / Bow-and-Arrow Coil (側身90°、左手高舉指球、右肘後引蓄力)!
+        // Video-accurate 90° Sideways Trophy / Bow-and-Arrow Coil (root -0.34 + bodyYaw -0.92 + torso -0.32 = ~90°!)
         pose.bodyY -= 0.09;
-        pose.bodyYaw = -1.24;
-        pose.torsoYaw = -0.40;
+        pose.bodyYaw = -0.92;
+        pose.torsoYaw = -0.32;
         pose.torsoPitch = -0.20;
-        pose.headYaw = 1.28;
+        pose.headYaw = 1.05;
         pose.headPitch = -0.44;
         // Non-racket left arm raised straight high pointing at the falling shuttlecock!
         pose.lShX = -2.56;

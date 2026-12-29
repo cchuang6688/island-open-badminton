@@ -1025,7 +1025,13 @@ export class BadmintonGame {
     }
 
     if (actor.animState !== 'dive') {
-      const accel = 1 - Math.exp(-dt * 14);
+      // Assist human player with crisp backward push-off recoil hop out of a front-court lunge unless holding forward!
+      if (actor.lungeRecoilTimer > 0 && moveVec.z >= -0.15) {
+        const recoilSpeed = baseMoveSpeed * 1.15;
+        desiredVx = actor.lungeRecoilDir.x * recoilSpeed * 0.7 + desiredVx * 0.35;
+        desiredVz = actor.lungeRecoilDir.y * recoilSpeed;
+      }
+      const accel = 1 - Math.exp(-dt * (actor.lungeRecoilTimer > 0 ? 18 : 14));
       actor.vel.x += (desiredVx - actor.vel.x) * accel;
       actor.vel.z += (desiredVz - actor.vel.z) * accel;
       actor.pos.x += actor.vel.x * dt;
@@ -1286,10 +1292,17 @@ export class BadmintonGame {
       const dx = decision.moveTargetX - actor.pos.x;
       const dz = decision.moveTargetZ - actor.pos.z;
       const dist = Math.hypot(dx, dz);
-      const desiredVx = dist > 0.12 ? (dx / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
-      const desiredVz = dist > 0.12 ? (dz / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
+      let desiredVx = dist > 0.12 ? (dx / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
+      let desiredVz = dist > 0.12 ? (dz / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
 
-      const accel = 1 - Math.exp(-dt * 11.5);
+      // Explosive backward push-off recoil hop out of a deep front-court lunge (~1.0m single bounce back to center!)
+      if (actor.lungeRecoilTimer > 0) {
+        const recoilSpeed = baseMoveSpeed * 1.22;
+        desiredVx = actor.lungeRecoilDir.x * recoilSpeed;
+        desiredVz = actor.lungeRecoilDir.y * recoilSpeed;
+      }
+
+      const accel = 1 - Math.exp(-dt * (actor.lungeRecoilTimer > 0 ? 18 : 12.5));
       actor.vel.x += (desiredVx - actor.vel.x) * accel;
       actor.vel.z += (desiredVz - actor.vel.z) * accel;
       actor.pos.x += actor.vel.x * dt;
