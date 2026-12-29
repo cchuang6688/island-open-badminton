@@ -1,0 +1,1740 @@
+import * as THREE from 'three';
+import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
+
+export type AnimState =
+  | 'idle'
+  | 'run'
+  | 'split_step'
+  | 'prep_overhead'
+  | 'prep_backhand'
+  | 'prep_lunge'
+  | 'swing_overhead'
+  | 'swing_smash'
+  | 'swing_forehand'
+  | 'swing_backhand'
+  | 'swing_underhand_lunge'
+  | 'swing_net_touch'
+  | 'swing_serve'
+  | 'jump_smash'
+  | 'dive'
+  | 'celebrate'
+  | 'dejected';
+
+export type FootDustType = 'none' | 'step' | 'brake' | 'lunge' | 'jump';
+
+interface JointPose {
+  bodyY: number;
+  bodyPitch: number;
+  bodyRoll: number;
+  bodyYaw: number;
+  torsoPitch: number;
+  torsoYaw: number;
+  torsoRoll: number;
+  headPitch: number;
+  headYaw: number;
+  lShX: number;
+  lShY: number;
+  lShZ: number;
+  lElX: number;
+  rShX: number;
+  rShY: number;
+  rShZ: number;
+  rElX: number;
+  rElY: number;
+  rWristX: number;
+  rWristY: number;
+  rWristZ: number;
+  lHipX: number;
+  lHipZ: number;
+  lKneeX: number;
+  lAnkleX: number;
+  lAnkleZ: number;
+  rHipX: number;
+  rHipZ: number;
+  rKneeX: number;
+  rAnkleX: number;
+  rAnkleZ: number;
+}
+
+/** Smooth S-curve acceleration for authentic kinetic-chain racket whip */
+function easeWhip(t: number): number {
+  const x = THREE.MathUtils.clamp(t, 0, 1);
+  // Slow coil entry, explosive peak velocity through contact (t~0.45), smooth deceleration!
+  return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+function easeOutCubic(t: number): number {
+  const x = THREE.MathUtils.clamp(t, 0, 1);
+  return 1 - Math.pow(1 - x, 3);
+}
+
+function createNeutralPose(scale: number): JointPose {
+  return {
+    bodyY: 0.72 * scale,
+    bodyPitch: 0.24,
+    bodyRoll: 0,
+    bodyYaw: 0,
+    torsoPitch: 0.14,
+    torsoYaw: -0.14,
+    torsoRoll: 0,
+    headPitch: -0.26,
+    headYaw: 0.12,
+    lShX: -0.54,
+    lShY: 0,
+    lShZ: 0.42,
+    lElX: -0.96,
+    rShX: -0.58,
+    rShY: 0,
+    rShZ: -0.28,
+    rElX: -1.04,
+    rElY: 0.18,
+    rWristX: 0.14,
+    rWristY: 0,
+    rWristZ: 0.12,
+    // Video-accurate low-center wide athletic squat: knees flexed ~100°, feet planted wide beyond shoulders
+    lHipX: -0.58,
+    lHipZ: 0.24,
+    lKneeX: 1.02,
+    lAnkleX: -0.44,
+    lAnkleZ: -0.14,
+    rHipX: -0.44,
+    rHipZ: -0.24,
+    rKneeX: 0.90,
+    rAnkleX: -0.42,
+    rAnkleZ: 0.14,
+  };
+}
+
+let sharedToonGradient: THREE.DataTexture | null = null;
+function getToonGradientMap(): THREE.DataTexture {
+  if (sharedToonGradient) return sharedToonGradient;
+  const colors = new Uint8Array([92, 158, 222, 255]);
+  const tex = new THREE.DataTexture(colors, colors.length, 1, THREE.RedFormat);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  sharedToonGradient = tex;
+  return tex;
+}
+
+function createCelMat(color: number, emissive = 0x000000): THREE.MeshToonMaterial {
+  return new THREE.MeshToonMaterial({
+    color,
+    emissive,
+    gradientMap: getToonGradientMap(),
+  });
+}
+
+/**
+ * High-Detail Cel-Shaded 3D Badminton Athlete:
+ * - Articulated ankles (heel-strike -> flat-plant -> toe-off, deep lunge heel-plant + inner-toe rear drag!)
+ * - Distance-locked stride running (zero treadmill foot-sliding!) with spinal hip/shoulder counter-rotation
+ * - Dynamic acceleration forward lean, sharp braking lean, lateral chasse, backward crossover, recovery back-pedal
+ * - Multi-stage kinetic-chain racket swings (back-scratch coil, high elbow lead, forearm pronation/supination,
+ *   explosive wrist snap, sweeping diagonal follow-through, and smooth 26-segment curved swing trail!)
+ */
+export class ProceduralCharacter {
+  public readonly id: string;
+  public readonly team: TeamSide;
+  public readonly slotIndex: 0 | 1;
+  public readonly palette: CharacterPalette;
+  public readonly root = new THREE.Group();
+
+  // Live physics & locomotion state
+  public pos = new THREE.Vector3();
+  public vel = new THREE.Vector3();
+  private prevVel = new THREE.Vector3();
+  private smoothedAccel = new THREE.Vector2();
+  public facingYaw = 0;
+  public stamina = 100;
+  public isHumanControlled = false;
+  public splitStepBoostTimer = 0;
+  public diveCooldown = 0;
+  public hitCooldown = 0;
+
+  // Animation state
+  public animState: AnimState = 'idle';
+  public animTimer = 0;
+  public animDuration = 0.5;
+  private runCycle = 0;
+  private prevStepPhase = 0;
+  private breathCycle = 0;
+  private diveDirX = 0;
+  private diveDirZ = 0;
+  private pantTimer = 0;
+  private lungeSide = 1;
+  private strokeAimYawRad = 0;
+  private strokeFacePitchRad = 0;
+  private pendingDust: FootDustType = 'none';
+  private brakeHoldTimer = 0;
+
+  // Contact-frame IK target
+  private ikTargetWorld = new THREE.Vector3();
+  private ikTimer = 0;
+  private readonly ikMaxDuration = 0.14;
+  private collapsedFromDive = false;
+  private recentDiveTimer = 0;
+
+  private currentPose: JointPose;
+
+  // Rig joints (+Z = forward, +X = character LEFT, -X = character RIGHT racket arm)
+  private bodyPivot = new THREE.Group();
+  private torso = new THREE.Group();
+  private headGroup = new THREE.Group();
+  private ponytailPivot: THREE.Group | null = null;
+  private skirtGroup: THREE.Group | null = null;
+  private leftShoulder = new THREE.Group();
+  private leftElbow = new THREE.Group();
+  private rightShoulder = new THREE.Group();
+  private rightElbow = new THREE.Group();
+  private rightWrist = new THREE.Group();
+  private racketGroup = new THREE.Group();
+  private racketTipMarker = new THREE.Object3D();
+  private racketBaseMarker = new THREE.Object3D();
+  private racketCenterMarker = new THREE.Object3D();
+  private leftHip = new THREE.Group();
+  private leftKnee = new THREE.Group();
+  private leftAnkle = new THREE.Group();
+  private leftSoleMarker = new THREE.Object3D();
+  private rightHip = new THREE.Group();
+  private rightKnee = new THREE.Group();
+  private rightAnkle = new THREE.Group();
+  private rightSoleMarker = new THREE.Object3D();
+  private selectionRing: THREE.Mesh;
+
+  // High-resolution 26-segment curved 3D Racket Swing Arc Trail (clean subtle air-streak)
+  public readonly swingTrailMesh: THREE.Mesh;
+  private swingTrailGeo: THREE.BufferGeometry;
+  private swingSamples: Array<{ tip: THREE.Vector3; base: THREE.Vector3; alpha: number }> = [];
+  private readonly maxSwingSamples = 26;
+  private swingTrailColor = new THREE.Color(0xffffff);
+  private swingTrailActive = false;
+
+  private readonly heightScale: number;
+
+  constructor(id: string, team: TeamSide, slotIndex: 0 | 1, palette: CharacterPalette) {
+    this.id = id;
+    this.team = team;
+    this.slotIndex = slotIndex;
+    this.palette = palette;
+    this.heightScale = palette.gender === 'M' ? 1.07 : 0.98;
+    this.facingYaw = team === 'near' ? Math.PI : 0;
+    this.currentPose = createNeutralPose(this.heightScale);
+
+    const ringGeo = new THREE.RingGeometry(0.36, 0.43, 36);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.62,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.selectionRing = new THREE.Mesh(ringGeo, ringMat);
+    this.selectionRing.position.y = 0.015;
+    this.selectionRing.visible = false;
+    this.root.add(this.selectionRing);
+
+    this.swingTrailGeo = new THREE.BufferGeometry();
+    const positions = new Float32Array(this.maxSwingSamples * 2 * 3);
+    const colors = new Float32Array(this.maxSwingSamples * 2 * 3);
+    const indices: number[] = [];
+    for (let i = 0; i < this.maxSwingSamples - 1; i++) {
+      const a = i * 2;
+      const b = a + 1;
+      const c = a + 2;
+      const d = a + 3;
+      indices.push(a, b, c, b, d, c);
+    }
+    this.swingTrailGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    this.swingTrailGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    this.swingTrailGeo.setIndex(indices);
+    this.swingTrailMesh = new THREE.Mesh(
+      this.swingTrailGeo,
+      new THREE.MeshBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.42,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+    );
+    this.swingTrailMesh.frustumCulled = false;
+    this.swingTrailMesh.visible = false;
+
+    this.buildRig();
+    this.bodyPivot.scale.setScalar(this.heightScale);
+    this.root.add(this.bodyPivot);
+    this.applyPoseToJoints(this.currentPose);
+  }
+
+  private buildRig(): void {
+    const p = this.palette;
+    const skinMat = createCelMat(p.skin);
+    const hairMat = createCelMat(p.hair);
+    const jerseyMat = createCelMat(p.jersey);
+    const trimMat = createCelMat(p.jerseyTrim);
+    const bottomMat = createCelMat(p.bottom);
+    const bottomTrimMat = createCelMat(p.bottomTrim);
+    const sockMat = createCelMat(0xf8fafc);
+    const shoeMat = createCelMat(p.shoes);
+    const gumSoleMat = createCelMat(0xd99b52);
+    const eyeMat = new THREE.MeshBasicMaterial({ color: 0x111827 });
+    const highlightMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+
+    this.bodyPivot.position.y = 0.82;
+
+    this.torso.position.y = 0.02;
+    this.bodyPivot.add(this.torso);
+
+    const chestW = p.gender === 'M' ? 0.34 : 0.28;
+    const waistW = p.gender === 'M' ? 0.26 : 0.20;
+
+    const upperChest = new THREE.Mesh(
+      new THREE.CylinderGeometry(chestW * 0.55, waistW * 0.54, 0.43, 18),
+      jerseyMat
+    );
+    upperChest.position.y = 0.22;
+    upperChest.scale.set(1.0, 1.0, 0.72);
+    upperChest.castShadow = true;
+    this.torso.add(upperChest);
+
+    const chestCap = new THREE.Mesh(new THREE.SphereGeometry(chestW * 0.52, 16, 10), jerseyMat);
+    chestCap.position.set(0, 0.40, 0);
+    chestCap.scale.set(1.04, 0.34, 0.70);
+    chestCap.castShadow = true;
+    this.torso.add(chestCap);
+
+    const collar = new THREE.Mesh(new THREE.TorusGeometry(0.084, 0.015, 10, 20), trimMat);
+    collar.rotation.x = Math.PI / 2 + 0.1;
+    collar.position.set(0, 0.435, 0.012);
+    this.torso.add(collar);
+
+    const stripeGeo = new THREE.BoxGeometry(0.024, 0.35, 0.14);
+    const stripeL = new THREE.Mesh(stripeGeo, trimMat);
+    stripeL.position.set(chestW * 0.46, 0.21, 0);
+    const stripeR = new THREE.Mesh(stripeGeo, trimMat);
+    stripeR.position.set(-chestW * 0.46, 0.21, 0);
+    this.torso.add(stripeL, stripeR);
+
+    if (p.isSkirt) {
+      this.skirtGroup = new THREE.Group();
+      this.skirtGroup.position.y = -0.055;
+      this.torso.add(this.skirtGroup);
+
+      const baseSkirt = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.124, 0.232, 0.275, 24),
+        bottomMat
+      );
+      baseSkirt.scale.set(1.0, 1.0, 0.86);
+      baseSkirt.castShadow = true;
+      this.skirtGroup.add(baseSkirt);
+
+      const pleatCount = 14;
+      const pleatGeo = new THREE.BoxGeometry(0.045, 0.27, 0.028);
+      for (let i = 0; i < pleatCount; i++) {
+        const ang = (i / pleatCount) * Math.PI * 2;
+        const pleat = new THREE.Mesh(pleatGeo, bottomMat);
+        const rx = Math.sin(ang) * 0.178;
+        const rz = Math.cos(ang) * 0.178 * 0.86;
+        pleat.position.set(rx, 0, rz);
+        pleat.rotation.y = ang;
+        pleat.rotation.x = 0.32;
+        pleat.castShadow = true;
+        this.skirtGroup.add(pleat);
+      }
+
+      const hem = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.232, 0.246, 0.030, 24),
+        bottomTrimMat
+      );
+      hem.position.y = -0.130;
+      hem.scale.set(1.02, 1.0, 0.88);
+      this.skirtGroup.add(hem);
+    } else {
+      const pelvisMesh = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.145, 0.16, 0.19, 16),
+        bottomMat
+      );
+      pelvisMesh.position.y = -0.045;
+      pelvisMesh.scale.set(1.05, 1.0, 0.8);
+      pelvisMesh.castShadow = true;
+      this.torso.add(pelvisMesh);
+    }
+
+    // Neck & Head
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.043, 0.049, 0.10, 12), skinMat);
+    neck.position.y = 0.47;
+    this.torso.add(neck);
+
+    this.headGroup.position.set(0, 0.615, 0);
+    this.torso.add(this.headGroup);
+
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.126, 20, 18), skinMat);
+    head.scale.set(0.95, 1.04, 0.97);
+    head.castShadow = true;
+    this.headGroup.add(head);
+
+    const eyeGeo = new THREE.SphereGeometry(0.017, 10, 10);
+    const hlGeo = new THREE.SphereGeometry(0.006, 6, 6);
+    for (const sx of [-1, 1]) {
+      const eye = new THREE.Mesh(eyeGeo, eyeMat);
+      eye.scale.set(0.85, 1.25, 0.6);
+      eye.position.set(sx * 0.043, 0.006, 0.115);
+      const hl = new THREE.Mesh(hlGeo, highlightMat);
+      hl.position.set(sx * 0.043 + 0.005, 0.013, 0.122);
+      this.headGroup.add(eye, hl);
+    }
+
+    const hairCrown = new THREE.Mesh(
+      new THREE.SphereGeometry(0.136, 20, 16, 0, Math.PI * 2, 0, Math.PI * 0.66),
+      hairMat
+    );
+    hairCrown.position.set(0, 0.016, -0.008);
+    hairCrown.castShadow = true;
+    this.headGroup.add(hairCrown);
+
+    const hairBack = new THREE.Mesh(new THREE.SphereGeometry(0.133, 16, 14), hairMat);
+    hairBack.position.set(0, -0.014, -0.032);
+    hairBack.scale.set(0.98, 1.02, 0.85);
+    this.headGroup.add(hairBack);
+
+    for (let b = -2; b <= 2; b++) {
+      const bang = new THREE.Mesh(new THREE.ConeGeometry(0.027, 0.082, 8), hairMat);
+      bang.rotation.x = Math.PI - 0.25;
+      bang.rotation.z = b * 0.12;
+      bang.position.set(b * 0.027, 0.055, 0.113 - Math.abs(b) * 0.008);
+      this.headGroup.add(bang);
+    }
+
+    if (p.hairStyle === 'ponytail') {
+      this.ponytailPivot = new THREE.Group();
+      this.ponytailPivot.position.set(0, 0.035, -0.128);
+      const tie = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 8), trimMat);
+      const tailUpper = new THREE.Mesh(new THREE.CapsuleGeometry(0.040, 0.12, 8, 12), hairMat);
+      tailUpper.rotation.x = 0.65;
+      tailUpper.position.set(0, -0.06, -0.055);
+      tailUpper.castShadow = true;
+      const tailTip = new THREE.Mesh(new THREE.ConeGeometry(0.040, 0.16, 10), hairMat);
+      tailTip.rotation.x = -2.55;
+      tailTip.position.set(0, -0.16, -0.11);
+      tailTip.castShadow = true;
+      this.ponytailPivot.add(tie, tailUpper, tailTip);
+      this.headGroup.add(this.ponytailPivot);
+    } else if (p.hairStyle === 'bob') {
+      for (const sx of [-1, 1]) {
+        const sideBob = new THREE.Mesh(new THREE.CapsuleGeometry(0.033, 0.11, 8, 12), hairMat);
+        sideBob.position.set(sx * 0.104, -0.04, 0.005);
+        sideBob.rotation.z = sx * 0.12;
+        sideBob.castShadow = true;
+        this.headGroup.add(sideBob);
+      }
+      const backBob = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.126, 0.136, 0.15, 16, 1, false, Math.PI * 0.65, Math.PI * 0.7),
+        hairMat
+      );
+      backBob.position.set(0, -0.045, -0.01);
+      this.headGroup.add(backBob);
+    } else if (p.hairStyle === 'spiky') {
+      for (let i = -2; i <= 2; i++) {
+        const spike = new THREE.Mesh(new THREE.ConeGeometry(0.032, 0.095, 7), hairMat);
+        spike.position.set(i * 0.036, 0.138, 0.025 - Math.abs(i) * 0.02);
+        spike.rotation.z = -i * 0.26;
+        spike.rotation.x = 0.22;
+        this.headGroup.add(spike);
+      }
+    }
+
+    if (p.headband !== undefined) {
+      const band = new THREE.Mesh(
+        new THREE.TorusGeometry(0.132, 0.016, 10, 24),
+        createCelMat(p.headband)
+      );
+      band.rotation.x = Math.PI / 2 - 0.16;
+      band.position.set(0, 0.066, 0.002);
+      this.headGroup.add(band);
+    }
+
+    // Arms
+    const shoulderX = chestW * 0.56 + 0.024;
+    this.leftShoulder.position.set(shoulderX, 0.39, 0);
+    this.rightShoulder.position.set(-shoulderX, 0.39, 0);
+    this.torso.add(this.leftShoulder, this.rightShoulder);
+
+    const buildArm = (shoulder: THREE.Group, elbow: THREE.Group, isRight: boolean) => {
+      const sleeveCap = new THREE.Mesh(new THREE.SphereGeometry(0.050, 12, 10), jerseyMat);
+      sleeveCap.position.y = -0.01;
+      shoulder.add(sleeveCap);
+
+      const sleeve = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.042, 0.11, 14), jerseyMat);
+      sleeve.position.y = -0.055;
+      sleeve.castShadow = true;
+      shoulder.add(sleeve);
+
+      const sleeveTrim = new THREE.Mesh(new THREE.TorusGeometry(0.042, 0.007, 8, 16), trimMat);
+      sleeveTrim.rotation.x = Math.PI / 2;
+      sleeveTrim.position.y = -0.11;
+      shoulder.add(sleeveTrim);
+
+      const upperArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.031, 0.18, 8, 12), skinMat);
+      upperArm.position.y = -0.165;
+      upperArm.castShadow = true;
+      shoulder.add(upperArm);
+
+      elbow.position.set(0, -0.27, 0);
+      shoulder.add(elbow);
+
+      const forearm = new THREE.Mesh(new THREE.CapsuleGeometry(0.026, 0.19, 8, 12), skinMat);
+      forearm.position.y = -0.12;
+      forearm.castShadow = true;
+      elbow.add(forearm);
+
+      if (isRight) {
+        const wristband = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.029, 0.028, 0.045, 12),
+          trimMat
+        );
+        wristband.position.y = -0.21;
+        elbow.add(wristband);
+      }
+
+      const hand = new THREE.Mesh(new THREE.SphereGeometry(0.032, 12, 10), skinMat);
+      hand.position.y = -0.25;
+      elbow.add(hand);
+
+      if (isRight) {
+        this.rightWrist.position.set(0, -0.255, 0);
+        elbow.add(this.rightWrist);
+        this.buildRacket();
+        this.rightWrist.add(this.racketGroup);
+      }
+    };
+
+    buildArm(this.leftShoulder, this.leftElbow, false);
+    buildArm(this.rightShoulder, this.rightElbow, true);
+
+    // Legs with articulated Hip -> Knee -> Ankle -> Court Sneaker!
+    const hipX = 0.094;
+    this.leftHip.position.set(hipX, -0.04, 0);
+    this.rightHip.position.set(-hipX, -0.04, 0);
+    this.bodyPivot.add(this.leftHip, this.rightHip);
+
+    const buildLeg = (
+      hip: THREE.Group,
+      knee: THREE.Group,
+      ankle: THREE.Group,
+      soleMarker: THREE.Object3D
+    ) => {
+      if (!p.isSkirt) {
+        const shortLeg = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.072, 0.066, 0.22, 14),
+          bottomMat
+        );
+        shortLeg.position.y = -0.11;
+        shortLeg.castShadow = true;
+        hip.add(shortLeg);
+      }
+
+      const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.049, 0.33, 8, 14), skinMat);
+      thigh.position.y = -0.21;
+      thigh.castShadow = true;
+      hip.add(thigh);
+
+      knee.position.set(0, -0.41, 0);
+      hip.add(knee);
+
+      const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.036, 0.27, 8, 14), skinMat);
+      shin.position.y = -0.165;
+      shin.castShadow = true;
+      knee.add(shin);
+
+      const sock = new THREE.Mesh(new THREE.CylinderGeometry(0.036, 0.033, 0.135, 12), sockMat);
+      sock.position.y = -0.34;
+      knee.add(sock);
+
+      // Articulated Ankle Pivot for heel-strike, toe-off, and rear lunge foot drag!
+      ankle.position.set(0, -0.41, 0);
+      knee.add(ankle);
+
+      const ankleJoint = new THREE.Mesh(new THREE.SphereGeometry(0.032, 10, 8), sockMat);
+      ankle.add(ankleJoint);
+
+      const shoeGroup = new THREE.Group();
+      shoeGroup.position.set(0, -0.025, 0.048);
+
+      const shoeUpper = new THREE.Mesh(new THREE.CapsuleGeometry(0.039, 0.125, 8, 12), shoeMat);
+      shoeUpper.rotation.x = Math.PI / 2;
+      shoeUpper.scale.set(1.05, 1.0, 0.76);
+      shoeUpper.castShadow = true;
+
+      const outsole = new THREE.Mesh(new THREE.BoxGeometry(0.086, 0.022, 0.215), gumSoleMat);
+      outsole.position.set(0, -0.024, 0.005);
+      outsole.castShadow = true;
+
+      const heelStripe = new THREE.Mesh(new THREE.BoxGeometry(0.088, 0.024, 0.06), jerseyMat);
+      heelStripe.position.set(0, 0.005, -0.06);
+
+      shoeGroup.add(shoeUpper, outsole, heelStripe);
+      ankle.add(shoeGroup);
+
+      soleMarker.position.set(0, -0.056, 0.055);
+      ankle.add(soleMarker);
+    };
+
+    buildLeg(this.leftHip, this.leftKnee, this.leftAnkle, this.leftSoleMarker);
+    buildLeg(this.rightHip, this.rightKnee, this.rightAnkle, this.rightSoleMarker);
+  }
+
+  private buildRacket(): void {
+    const gripMat = createCelMat(0xf8fafc);
+    const coneMat = createCelMat(this.palette.jersey);
+    const shaftMat = new THREE.MeshStandardMaterial({
+      color: 0x334155,
+      metalness: 0.6,
+      roughness: 0.3,
+    });
+    const frameMat = createCelMat(this.palette.racketFrame);
+
+    const holder = new THREE.Group();
+    holder.rotation.x = -0.35;
+
+    const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.017, 0.17, 10), gripMat);
+    grip.position.y = -0.05;
+    holder.add(grip);
+
+    const taperCone = new THREE.Mesh(new THREE.ConeGeometry(0.016, 0.045, 10), coneMat);
+    taperCone.position.y = -0.15;
+    holder.add(taperCone);
+
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.0055, 0.0055, 0.27, 8), shaftMat);
+    shaft.position.y = -0.28;
+    shaft.castShadow = true;
+    holder.add(shaft);
+
+    const headFrame = new THREE.Mesh(new THREE.TorusGeometry(0.134, 0.0108, 10, 26), frameMat);
+    headFrame.scale.set(0.84, 1.16, 0.65);
+    headFrame.position.y = -0.555;
+    headFrame.castShadow = true;
+    holder.add(headFrame);
+
+    const strings = new THREE.Mesh(
+      new THREE.CircleGeometry(0.127, 22),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.32,
+        side: THREE.DoubleSide,
+      })
+    );
+    strings.scale.set(0.84, 1.16, 1);
+    strings.position.y = -0.555;
+    holder.add(strings);
+
+    this.racketBaseMarker.position.set(0, -0.39, 0);
+    this.racketCenterMarker.position.set(0, -0.555, 0);
+    this.racketTipMarker.position.set(0, -0.72, 0);
+    holder.add(this.racketBaseMarker, this.racketCenterMarker, this.racketTipMarker);
+
+    this.racketGroup.add(holder);
+  }
+
+  public setSelectionVisible(visible: boolean, color = 0x38bdf8): void {
+    this.selectionRing.visible = visible;
+    (this.selectionRing.material as THREE.MeshBasicMaterial).color.setHex(color);
+  }
+
+  public getSpeedMultiplier(): number {
+    const staminaFactor = 0.78 + 0.22 * Math.min(1, this.stamina / 65);
+    const splitBonus = this.splitStepBoostTimer > 0 ? 1.25 : 1.0;
+    return staminaFactor * splitBonus;
+  }
+
+  public getPowerMultiplier(): number {
+    return 0.84 + 0.16 * Math.min(1, this.stamina / 60);
+  }
+
+  public drainStamina(amount: number): void {
+    this.stamina = Math.max(0, this.stamina - amount);
+  }
+
+  public recoverStamina(amount: number): void {
+    this.stamina = Math.min(100, this.stamina + amount);
+  }
+
+  private isInStrokeAnimation(): boolean {
+    return (
+      this.animState === 'swing_overhead' ||
+      this.animState === 'swing_smash' ||
+      this.animState === 'swing_forehand' ||
+      this.animState === 'swing_backhand' ||
+      this.animState === 'swing_underhand_lunge' ||
+      this.animState === 'swing_net_touch' ||
+      this.animState === 'swing_serve' ||
+      this.animState === 'jump_smash' ||
+      this.animState === 'dive' ||
+      this.animState === 'celebrate' ||
+      this.animState === 'dejected'
+    );
+  }
+
+  /** Unlocks late follow-through (>=72%) on normal strokes so players flow straight into recovery footwork & split-steps! */
+  public isLockedInStroke(): boolean {
+    if (!this.isInStrokeAnimation()) return false;
+    if (
+      this.animState === 'dive' ||
+      this.animState === 'celebrate' ||
+      this.animState === 'dejected'
+    ) {
+      return true;
+    }
+    return this.animTimer < this.animDuration * 0.72;
+  }
+
+  public setApproachPrep(prep: 'none' | 'overhead' | 'backhand' | 'lunge', sideSign = 1): void {
+    if (this.isLockedInStroke() || this.animState === 'split_step') return;
+    this.lungeSide = sideSign;
+    if (prep === 'none') {
+      if (
+        this.animState === 'prep_overhead' ||
+        this.animState === 'prep_backhand' ||
+        this.animState === 'prep_lunge'
+      ) {
+        this.animState = Math.hypot(this.vel.x, this.vel.z) > 0.35 ? 'run' : 'idle';
+      }
+      return;
+    }
+    const target: AnimState =
+      prep === 'overhead' ? 'prep_overhead' : prep === 'backhand' ? 'prep_backhand' : 'prep_lunge';
+    if (this.animState !== target) {
+      this.animState = target;
+      this.animTimer = 0;
+    }
+  }
+
+  public triggerSplitStep(drain = true): boolean {
+    if (this.isLockedInStroke() || this.splitStepBoostTimer > 0.1) return false;
+    this.splitStepBoostTimer = 0.42;
+    if (drain) this.drainStamina(2.5);
+    this.animState = 'split_step';
+    this.animTimer = 0;
+    this.animDuration = 0.24;
+    this.pendingDust = 'step';
+    return true;
+  }
+
+  public triggerSwing(
+    shotType: ShotType,
+    isBackhand: boolean,
+    isJumpSmash: boolean,
+    contactY = 1.6,
+    faceContact?: RacketFaceContact,
+    contactWorldPos?: THREE.Vector3,
+    isBlackFlash = false
+  ): void {
+    this.hitCooldown = 0.25;
+    this.lungeSide = isBackhand ? -1 : 1;
+    this.swingSamples.length = 0;
+    this.swingTrailActive = true;
+
+    if (contactWorldPos) {
+      this.ikTargetWorld.copy(contactWorldPos);
+      this.ikTimer = this.ikMaxDuration;
+    }
+
+    this.strokeAimYawRad = faceContact
+      ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(faceContact.yawDeg), -0.85, 0.85)
+      : 0;
+    this.strokeFacePitchRad = faceContact
+      ? THREE.MathUtils.clamp(THREE.MathUtils.degToRad(faceContact.pitchDeg), -0.45, 1.05)
+      : 0;
+
+    const isUnderhand = faceContact ? faceContact.isUnderhand : contactY < 1.28;
+
+    if (isJumpSmash && !isUnderhand) {
+      this.animState = 'jump_smash';
+      this.animDuration = 0.64;
+      this.animTimer = this.animDuration * 0.28;
+      this.swingTrailColor.setHex(isBlackFlash ? 0xf43f5e : 0xfef9c3);
+      this.pendingDust = 'jump';
+      return;
+    }
+
+    if (shotType === 'serve') {
+      this.animState = 'swing_serve';
+      this.animDuration = 0.46;
+      this.animTimer = this.animDuration * 0.22;
+      this.swingTrailColor.setHex(0xffffff);
+      return;
+    }
+
+    if (isUnderhand) {
+      this.pendingDust = 'lunge';
+      if (shotType === 'net' || shotType === 'drop') {
+        this.animState = 'swing_net_touch';
+        this.animDuration = 0.54;
+        this.animTimer = this.animDuration * 0.20;
+        // Clean translucent white air-streak matching the Threads broadcast aesthetic
+        this.swingTrailColor.setHex(0xf8fafc);
+      } else {
+        this.animState = 'swing_underhand_lunge';
+        this.animDuration = 0.58;
+        this.animTimer = this.animDuration * 0.20;
+        this.swingTrailColor.setHex(0xffffff);
+      }
+      return;
+    }
+
+    switch (shotType) {
+      case 'smash':
+        this.animState = 'swing_smash';
+        this.animDuration = 0.54;
+        this.animTimer = this.animDuration * 0.26;
+        this.swingTrailColor.setHex(isBlackFlash ? 0xf43f5e : 0xffffff);
+        this.pendingDust = 'jump';
+        break;
+      case 'clear':
+      case 'drop':
+        this.animState = isBackhand ? 'swing_backhand' : 'swing_overhead';
+        this.animDuration = 0.54;
+        this.animTimer = this.animDuration * 0.25;
+        this.swingTrailColor.setHex(0xffffff);
+        break;
+      default:
+        this.animState = isBackhand ? 'swing_backhand' : 'swing_forehand';
+        this.animDuration = 0.46;
+        this.animTimer = this.animDuration * 0.22;
+        this.swingTrailColor.setHex(0xffffff);
+        this.pendingDust = 'brake';
+        break;
+    }
+  }
+
+  public triggerDive(
+    dirX: number,
+    dirZ: number,
+    contactWorldPos?: THREE.Vector3,
+    stayCollapsed = false
+  ): void {
+    const len = Math.max(0.01, Math.hypot(dirX, dirZ));
+    this.diveDirX = dirX / len;
+    this.diveDirZ = dirZ / len;
+    this.animState = 'dive';
+    this.animDuration = 0.92;
+    this.animTimer = contactWorldPos ? this.animDuration * 0.14 : 0;
+    this.diveCooldown = 1.05;
+    this.recentDiveTimer = 1.35;
+    this.collapsedFromDive = stayCollapsed;
+    this.hitCooldown = 0.36;
+    this.drainStamina(15);
+    this.swingSamples.length = 0;
+    this.swingTrailActive = true;
+    this.swingTrailColor.setHex(0xffffff);
+    this.pendingDust = 'lunge';
+    if (contactWorldPos) {
+      this.ikTargetWorld.copy(contactWorldPos);
+      this.ikTimer = 0.16;
+    }
+  }
+
+  public triggerCelebration(won: boolean): void {
+    // If loser just dove for the final shot, stay collapsed flat on the green mat like the video!
+    this.collapsedFromDive = !won && (this.animState === 'dive' || this.recentDiveTimer > 0);
+    this.animState = won ? 'celebrate' : 'dejected';
+    this.animTimer = 0;
+    this.animDuration = 2.4;
+    this.swingTrailActive = false;
+    this.ikTimer = 0;
+  }
+
+  public resetPose(x: number, z: number): void {
+    this.pos.set(x, 0, z);
+    this.vel.set(0, 0, 0);
+    this.prevVel.set(0, 0, 0);
+    this.smoothedAccel.set(0, 0);
+    this.facingYaw = this.team === 'near' ? Math.PI : 0;
+    this.animState = 'idle';
+    this.animTimer = 0;
+    this.hitCooldown = 0;
+    this.diveCooldown = 0;
+    this.recentDiveTimer = 0;
+    this.collapsedFromDive = false;
+    this.splitStepBoostTimer = 0;
+    this.ikTimer = 0;
+    this.brakeHoldTimer = 0;
+    this.pendingDust = 'none';
+    this.swingSamples.length = 0;
+    this.swingTrailActive = false;
+    this.swingTrailMesh.visible = false;
+    this.currentPose = createNeutralPose(this.heightScale);
+    this.applyPoseToJoints(this.currentPose);
+    this.syncTransform();
+  }
+
+  public getRacketHitOrigin(shotHeight: number): THREE.Vector3 {
+    const forward = new THREE.Vector3(Math.sin(this.facingYaw), 0, Math.cos(this.facingYaw));
+    const charRight = new THREE.Vector3(-Math.cos(this.facingYaw), 0, Math.sin(this.facingYaw));
+    const h = Math.max(0.42, Math.min(2.65, shotHeight));
+    return new THREE.Vector3(
+      this.pos.x + forward.x * 0.46 + charRight.x * 0.28,
+      h,
+      this.pos.z + forward.z * 0.46 + charRight.z * 0.28
+    );
+  }
+
+  /**
+   * Advance distance-locked running, articulated ankles, kinetic-chain swings, IK, and dust cues.
+   */
+  public update(
+    dt: number,
+    isRallyActive: boolean
+  ): { shouldPant: boolean; steppedFoot: boolean; dustType: FootDustType } {
+    if (this.hitCooldown > 0) this.hitCooldown = Math.max(0, this.hitCooldown - dt);
+    if (this.diveCooldown > 0) this.diveCooldown = Math.max(0, this.diveCooldown - dt);
+    if (this.recentDiveTimer > 0) this.recentDiveTimer = Math.max(0, this.recentDiveTimer - dt);
+    if (this.splitStepBoostTimer > 0) {
+      this.splitStepBoostTimer = Math.max(0, this.splitStepBoostTimer - dt);
+    }
+    if (this.ikTimer > 0) this.ikTimer = Math.max(0, this.ikTimer - dt);
+    if (this.brakeHoldTimer > 0) this.brakeHoldTimer = Math.max(0, this.brakeHoldTimer - dt);
+
+    const horizSpeed = Math.hypot(this.vel.x, this.vel.z);
+    const prevSpeed = Math.hypot(this.prevVel.x, this.prevVel.z);
+
+    // Track smoothed horizontal acceleration for realistic takeoff lean & braking plant!
+    const rawAx = (this.vel.x - this.prevVel.x) / Math.max(0.005, dt);
+    const rawAz = (this.vel.z - this.prevVel.z) / Math.max(0.005, dt);
+    const accSmooth = 1 - Math.exp(-dt * 12);
+    this.smoothedAccel.x += (THREE.MathUtils.clamp(rawAx, -22, 22) - this.smoothedAccel.x) * accSmooth;
+    this.smoothedAccel.y += (THREE.MathUtils.clamp(rawAz, -22, 22) - this.smoothedAccel.y) * accSmooth;
+
+    // Detect sharp braking or sudden direction cut -> hold authentic braking plant briefly + dust puff!
+    const velDot = this.vel.x * this.prevVel.x + this.vel.z * this.prevVel.z;
+    const sharpDecel = prevSpeed > 2.4 && (horizSpeed < prevSpeed - 0.35 || velDot < -1.5);
+    if (sharpDecel && !this.isLockedInStroke() && this.brakeHoldTimer <= 0) {
+      this.brakeHoldTimer = 0.14;
+      this.pendingDust = 'brake';
+    }
+    this.prevVel.copy(this.vel);
+
+    if (isRallyActive) {
+      if (horizSpeed > 3.6) this.drainStamina(dt * (horizSpeed * 0.92));
+      else if (horizSpeed < 1.0) this.recoverStamina(dt * 4.4);
+      else this.recoverStamina(dt * 1.2);
+    } else {
+      this.recoverStamina(dt * 12.0);
+    }
+
+    let shouldPant = false;
+    if (this.stamina < 40) {
+      this.pantTimer -= dt;
+      if (this.pantTimer <= 0) {
+        shouldPant = true;
+        this.pantTimer = 0.65 + (this.stamina / 40) * 0.85;
+      }
+    } else {
+      this.pantTimer = 0.35;
+    }
+
+    this.animTimer += dt;
+    const inStroke = this.isInStrokeAnimation();
+    if (
+      (inStroke || this.animState === 'split_step') &&
+      this.animState !== 'celebrate' &&
+      this.animState !== 'dejected' &&
+      (this.animTimer >= this.animDuration ||
+        (inStroke && !this.isLockedInStroke() && horizSpeed > 1.35))
+    ) {
+      if (this.animState === 'dive' && this.collapsedFromDive) {
+        this.animState = 'dejected';
+      } else {
+        this.animState = horizSpeed > 0.32 ? 'run' : 'idle';
+      }
+      this.animTimer = 0;
+      this.swingTrailActive = false;
+    } else if (this.animState === 'idle' && horizSpeed > 0.35) {
+      this.animState = 'run';
+    } else if (this.animState === 'run' && horizSpeed <= 0.22 && this.brakeHoldTimer <= 0) {
+      this.animState = 'idle';
+    }
+
+    if (this.animState === 'dive') {
+      const p = Math.min(1, this.animTimer / this.animDuration);
+      const slideSpeed = p < 0.44 ? 6.9 * (1 - p * 1.42) : 0;
+      this.pos.x += this.diveDirX * slideSpeed * dt;
+      this.pos.z += this.diveDirZ * slideSpeed * dt;
+    }
+
+    // Authentic badminton net-oriented facing
+    const baseYaw = this.team === 'near' ? Math.PI : 0;
+    let targetYaw = baseYaw;
+    if (this.animState === 'dive' || (this.animState === 'dejected' && this.collapsedFromDive)) {
+      targetYaw = Math.atan2(this.diveDirX, this.diveDirZ);
+    } else if (horizSpeed > 0.6 && (this.animState === 'run' || this.animState === 'prep_lunge')) {
+      const moveYaw = Math.atan2(this.vel.x, this.vel.z);
+      const diff = Math.atan2(Math.sin(moveYaw - baseYaw), Math.cos(moveYaw - baseYaw));
+      targetYaw = baseYaw + THREE.MathUtils.clamp(diff * 0.28, -0.40, 0.40);
+    }
+    const yawDiff = Math.atan2(
+      Math.sin(targetYaw - this.facingYaw),
+      Math.cos(targetYaw - this.facingYaw)
+    );
+    this.facingYaw += yawDiff * Math.min(1, dt * 14);
+
+    // Compute pose & blend
+    const prevCyclePhase = Math.floor(this.runCycle / Math.PI);
+    const targetPose = this.computeTargetPose(dt, horizSpeed);
+    const blendRate = this.ikTimer > 0 ? 50 : this.isLockedInStroke() ? 32 : 18;
+    const alpha = 1 - Math.exp(-dt * blendRate);
+    this.blendIntoCurrentPose(targetPose, alpha);
+    this.applyPoseToJoints(this.currentPose);
+    this.syncTransform();
+
+    // Footstep strike detection synced to distance-locked stride!
+    let steppedFoot = false;
+    if (this.animState === 'run' && horizSpeed > 0.85) {
+      const newPhase = Math.floor(this.runCycle / Math.PI);
+      if (newPhase !== prevCyclePhase && newPhase !== this.prevStepPhase) {
+        this.prevStepPhase = newPhase;
+        steppedFoot = true;
+      }
+    }
+
+    if (this.ikTimer > 0) {
+      this.applyRacketContactIK(this.ikTimer / this.ikMaxDuration);
+    }
+
+    if (
+      this.animState !== 'jump_smash' &&
+      this.animState !== 'split_step' &&
+      this.animState !== 'dive' &&
+      !(this.animState === 'dejected' && this.collapsedFromDive)
+    ) {
+      this.clampFeetToFloor();
+    }
+
+    // Secondary motion: ponytail & pleated skirt
+    if (this.ponytailPivot) {
+      const swingKick = this.isLockedInStroke() ? Math.sin(this.animTimer * 19) * 0.45 : 0;
+      const sway = Math.sin(this.runCycle * 1.1) * Math.min(0.45, horizSpeed * 0.08) + swingKick;
+      this.ponytailPivot.rotation.z = sway;
+      this.ponytailPivot.rotation.x =
+        -Math.min(0.62, horizSpeed * 0.11) - (this.animState === 'jump_smash' ? 0.55 : 0);
+    }
+    if (this.skirtGroup) {
+      const flare =
+        1 + Math.min(0.18, horizSpeed * 0.028 + (this.animState === 'jump_smash' ? 0.14 : 0));
+      this.skirtGroup.scale.set(flare, 1, flare);
+    }
+
+    this.updateSwingTrail(dt);
+
+    const dustType = this.pendingDust;
+    this.pendingDust = 'none';
+    return { shouldPant, steppedFoot, dustType };
+  }
+
+  private applyRacketContactIK(weight: number): void {
+    this.root.updateMatrixWorld(true);
+    const shWorld = new THREE.Vector3();
+    this.rightShoulder.getWorldPosition(shWorld);
+
+    const toBallWorld = new THREE.Vector3().subVectors(this.ikTargetWorld, shWorld);
+    const dist = toBallWorld.length();
+    if (dist < 0.15) return;
+
+    const torsoInv = new THREE.Matrix4().copy(this.torso.matrixWorld).invert();
+    const localTarget = this.ikTargetWorld.clone().applyMatrix4(torsoInv);
+    const shLocal = this.rightShoulder.position;
+    const dirLocal = new THREE.Vector3().subVectors(localTarget, shLocal).normalize();
+
+    const ikShZ = THREE.MathUtils.clamp(
+      Math.asin(THREE.MathUtils.clamp(dirLocal.x, -0.95, 0.95)),
+      -1.35,
+      1.35
+    );
+    const ikShX = -Math.atan2(dirLocal.z, -dirLocal.y);
+
+    const reachRatio = THREE.MathUtils.clamp(dist / 1.05, 0.35, 1.0);
+    const ikElX = -1.15 * (1 - reachRatio) - 0.08;
+
+    const w = THREE.MathUtils.clamp(weight * 0.84, 0, 0.84);
+    this.rightShoulder.rotation.x = THREE.MathUtils.lerp(this.rightShoulder.rotation.x, ikShX, w);
+    this.rightShoulder.rotation.z = THREE.MathUtils.lerp(this.rightShoulder.rotation.z, ikShZ, w);
+    this.rightElbow.rotation.x = THREE.MathUtils.lerp(this.rightElbow.rotation.x, ikElX, w);
+    this.root.updateMatrixWorld(true);
+  }
+
+  private clampFeetToFloor(): void {
+    this.root.updateMatrixWorld(true);
+    const lPos = new THREE.Vector3();
+    const rPos = new THREE.Vector3();
+    this.leftSoleMarker.getWorldPosition(lPos);
+    this.rightSoleMarker.getWorldPosition(rPos);
+    const minSoleY = Math.min(lPos.y, rPos.y);
+    const correction = 0.008 - minSoleY;
+    if (Math.abs(correction) > 0.002 && Math.abs(correction) < 0.35) {
+      this.bodyPivot.position.y += correction;
+      this.currentPose.bodyY = this.bodyPivot.position.y;
+    }
+  }
+
+  private computeTargetPose(dt: number, horizSpeed: number): JointPose {
+    const pose = createNeutralPose(this.heightScale);
+    const tiredRatio = Math.max(0, 1 - this.stamina / 45);
+    this.breathCycle += dt * (3.4 + tiredRatio * 4.8);
+    const p = Math.min(1, this.animTimer / Math.max(0.01, this.animDuration));
+
+    switch (this.animState) {
+      case 'idle': {
+        const bob = Math.sin(this.breathCycle) * (0.018 + tiredRatio * 0.02);
+        pose.bodyY += bob;
+        pose.torsoPitch += tiredRatio * 0.24 + Math.sin(this.breathCycle) * (0.02 + tiredRatio * 0.045);
+        // Subtle weight shift on balls of feet (real badminton active ready bounce!)
+        const weightShift = Math.sin(this.breathCycle * 0.5) * 0.045;
+        pose.bodyRoll = weightShift;
+        // Waist/chest-height poised ready racket matching Threads video
+        pose.rShX = -0.58 + Math.sin(this.breathCycle) * 0.04;
+        pose.rElX = -1.04;
+        pose.rWristX = 0.14;
+        break;
+      }
+
+      case 'split_step': {
+        // Video-accurate wide outward defensive squat (110° knee bend, hips dropped, toes angled slightly out)
+        const hop = Math.sin(p * Math.PI);
+        pose.bodyY += hop * 0.17 - (1 - hop) * 0.16;
+        pose.bodyPitch = 0.30;
+        pose.lHipX = -0.72;
+        pose.rHipX = -0.72;
+        pose.lHipZ = 0.44;
+        pose.rHipZ = -0.44;
+        pose.lKneeX = 1.24;
+        pose.rKneeX = 1.24;
+        // Forefoot spring landing (heels slightly lifted!)
+        pose.lAnkleX = hop > 0.35 ? 0.30 : -0.44;
+        pose.rAnkleX = hop > 0.35 ? 0.30 : -0.44;
+        pose.lAnkleZ = -0.26;
+        pose.rAnkleZ = 0.26;
+        pose.lShX = -0.48;
+        pose.lShZ = 0.62;
+        pose.rShX = -0.66;
+        pose.rShZ = -0.44;
+        pose.rElX = -1.02;
+        pose.rWristX = 0.18;
+        break;
+      }
+
+      case 'run': {
+        // Decompose velocity & acceleration into character-local frame (+Z = toward net, +X = left, -X = right)
+        const cosY = Math.cos(this.facingYaw);
+        const sinY = Math.sin(this.facingYaw);
+        const localVx = this.vel.x * cosY - this.vel.z * sinY;
+        const localVz = this.vel.x * sinY + this.vel.z * cosY;
+        const localAx = this.smoothedAccel.x * cosY - this.smoothedAccel.y * sinY;
+        const localAz = this.smoothedAccel.x * sinY + this.smoothedAccel.y * cosY;
+
+        const isChasse = Math.abs(localVx) > Math.abs(localVz) * 1.08;
+        const isRetreat = !isChasse && localVz < -0.45;
+        const isRecoveryJog = horizSpeed < 2.35;
+
+        // DISTANCE-LOCKED STRIDE CYCLE (advances strictly by meters traveled -> ZERO treadmill sliding!)
+        const strideLength = isChasse ? 0.60 : isRecoveryJog ? 0.64 : 0.82;
+        this.runCycle += (horizSpeed * dt) * (Math.PI / strideLength);
+
+        const s = Math.sin(this.runCycle);
+        const c = Math.cos(this.runCycle);
+        const speedNorm = THREE.MathUtils.clamp(horizSpeed / 5.2, 0.28, 1.0);
+
+        if (this.brakeHoldTimer > 0) {
+          // Sharp Braking Deceleration Plant (低重心急停煞車跨步，前腳跟制動、後腳繃直蹬地!)
+          pose.bodyY -= 0.16;
+          pose.bodyPitch = 0.30 - THREE.MathUtils.clamp(localAz * 0.014, -0.16, 0.16);
+          pose.bodyRoll = THREE.MathUtils.clamp(localAx * 0.022, -0.26, 0.26);
+          pose.rHipX = -1.04;
+          pose.rHipZ = -0.26;
+          pose.rKneeX = 1.24;
+          pose.rAnkleX = -0.46; // Heel-first braking plant!
+          pose.lHipX = 0.44;
+          pose.lKneeX = 0.48;
+          pose.lAnkleX = 0.42;
+          pose.rShX = -0.76;
+          pose.rElX = -0.88;
+          pose.rWristX = 0.24;
+          pose.lShX = 0.36;
+          pose.lShZ = 0.72;
+        } else if (isChasse) {
+          // Video-accurate Low-Center Lateral Chasse Shuffle (低重心橫向側併步)
+          const glideHop = Math.abs(s);
+          const dirSign = Math.sign(localVx) || 1;
+          pose.bodyY += glideHop * 0.085 * speedNorm - 0.10;
+          pose.bodyPitch = 0.30;
+          pose.bodyRoll = THREE.MathUtils.clamp(-localVx * 0.055 + localAx * 0.012, -0.26, 0.26);
+
+          const spread = 0.20 + glideHop * 0.34 * speedNorm;
+          pose.lHipZ = spread;
+          pose.rHipZ = -spread;
+          pose.lHipX = -0.64 + s * 0.16 * speedNorm;
+          pose.rHipX = -0.64 - s * 0.16 * speedNorm;
+          pose.lKneeX = 1.10 - glideHop * 0.24 * speedNorm;
+          pose.rKneeX = 1.10 - glideHop * 0.24 * speedNorm;
+          pose.lAnkleX = dirSign < 0 ? 0.32 * glideHop - 0.32 : -0.40;
+          pose.rAnkleX = dirSign > 0 ? 0.32 * glideHop - 0.32 : -0.40;
+          pose.lAnkleZ = -spread * 0.62;
+          pose.rAnkleZ = spread * 0.62;
+
+          pose.torsoYaw = -0.18 + dirSign * 0.16;
+          pose.rShX = -0.72;
+          pose.rShZ = -0.34;
+          pose.rElX = -0.96;
+          pose.rWristX = 0.18;
+          pose.lShX = -0.46;
+          pose.lShZ = 0.58;
+        } else if (isRetreat) {
+          // Backward Sideways Crossover Retreat with early bow-and-arrow racket prep!
+          pose.bodyY += Math.abs(c) * 0.075 * speedNorm - 0.06;
+          pose.bodyYaw = -0.98;
+          pose.torsoYaw = -0.26 + s * 0.12;
+          pose.headYaw = 1.08;
+          pose.bodyPitch = 0.14 + THREE.MathUtils.clamp(localAz * 0.012, -0.14, 0.14);
+
+          const strideAmp = 0.88 * speedNorm;
+          pose.lHipX = s * strideAmp - 0.32;
+          pose.rHipX = -s * strideAmp - 0.32;
+          pose.lHipZ = 0.16 - s * 0.14;
+          pose.rHipZ = -0.16 - s * 0.14;
+          pose.lKneeX = Math.max(0.42, -s * 0.82 * speedNorm + 0.78);
+          pose.rKneeX = Math.max(0.42, s * 0.82 * speedNorm + 0.78);
+          pose.lAnkleX = s > 0 ? -0.38 : 0.40 * speedNorm;
+          pose.rAnkleX = s < 0 ? -0.38 : 0.40 * speedNorm;
+
+          // Early bow-and-arrow prep while moving back!
+          pose.rShX = -1.92 + s * 0.14;
+          pose.rShZ = -0.76;
+          pose.rElX = -1.58;
+          pose.lShX = -1.86 - s * 0.12;
+          pose.lShZ = 0.24;
+        } else {
+          // Video-accurate Low-Center Forward Sprint & Recovery Stride (低重心前傾跨步、拍置腰前準備!)
+          const strideAmp = (isRecoveryJog ? 0.56 : 0.98) * speedNorm;
+          const accelLean = THREE.MathUtils.clamp(localAz * 0.018, -0.14, 0.22);
+          pose.bodyY += Math.abs(c) * 0.065 * speedNorm - 0.08;
+          pose.bodyPitch = (isRecoveryJog ? 0.28 : 0.38) + accelLean;
+          pose.bodyRoll = THREE.MathUtils.clamp(-localVx * 0.044, -0.22, 0.22) + s * 0.045;
+
+          pose.bodyYaw = s * 0.16 * speedNorm;
+          pose.torsoYaw = -s * 0.24 * speedNorm - 0.12;
+          pose.headYaw = s * 0.08 * speedNorm;
+
+          pose.lHipX = s * strideAmp - 0.38;
+          pose.rHipX = -s * strideAmp - 0.38;
+          pose.lKneeX = s > 0 ? 0.58 + (1 - s) * 0.55 : 0.72 + Math.abs(s) * 0.84 * speedNorm;
+          pose.rKneeX = s < 0 ? 0.58 + (1 + s) * 0.55 : 0.72 + Math.abs(s) * 0.84 * speedNorm;
+
+          // Articulated heel-strike -> flat-plant -> toe-off ankle roll!
+          pose.lAnkleX = s > 0 ? -0.38 - c * 0.18 : 0.48 * Math.abs(s) * speedNorm;
+          pose.rAnkleX = s < 0 ? -0.38 + c * 0.18 : 0.48 * Math.abs(s) * speedNorm;
+
+          // Left balance arm pumps smoothly opposite leg
+          pose.lShX = -s * 0.72 * speedNorm - 0.18;
+          pose.lElX = -1.04 + s * 0.24;
+          // Racket poised low-forward at waist/hip height matching video forward dash!
+          pose.rShX = -0.74 + s * 0.20 * speedNorm;
+          pose.rShZ = -0.28;
+          pose.rElX = -0.92;
+          pose.rWristX = 0.24;
+        }
+        break;
+      }
+
+      case 'prep_overhead': {
+        // Video-accurate 90° Sideways Trophy / Bow-and-Arrow Coil (側身90°、左手高舉指球、右肘後引蓄力)!
+        pose.bodyY -= 0.09;
+        pose.bodyYaw = -1.24;
+        pose.torsoYaw = -0.40;
+        pose.torsoPitch = -0.20;
+        pose.headYaw = 1.28;
+        pose.headPitch = -0.44;
+        // Non-racket left arm raised straight high pointing at the falling shuttlecock!
+        pose.lShX = -2.56;
+        pose.lShZ = 0.26;
+        pose.lElX = -0.18;
+        // Racket elbow cocked cleanly behind head/shoulder (trophy coil!)
+        pose.rShX = -2.18;
+        pose.rShZ = -0.96;
+        pose.rElX = -1.86;
+        pose.rWristX = 0.62;
+        pose.lHipX = -0.62;
+        pose.lKneeX = 0.88;
+        pose.lAnkleX = -0.34;
+        pose.rHipX = 0.42;
+        pose.rKneeX = 0.96;
+        pose.rAnkleX = 0.30; // Rear heel lifted, spring-loaded to explode!
+        break;
+      }
+
+      case 'prep_backhand': {
+        pose.bodyY -= 0.12;
+        pose.bodyYaw = 1.66;
+        pose.torsoYaw = 0.50;
+        pose.torsoPitch = 0.18;
+        pose.headYaw = -1.52;
+        pose.lShX = -0.42;
+        pose.lShZ = 0.72;
+        pose.rShX = -1.78;
+        pose.rShZ = 0.84;
+        pose.rElX = -1.82;
+        pose.rWristX = 0.64;
+        pose.rHipX = -0.68;
+        pose.rKneeX = 1.02;
+        pose.rAnkleX = -0.38;
+        pose.lHipX = 0.42;
+        pose.lKneeX = 0.56;
+        pose.lAnkleX = 0.36;
+        break;
+      }
+
+      case 'prep_lunge': {
+        // Video-accurate Textbook Net Lunge (前腳深跨屈膝 >95°、後腳伸直內側拖地、左手後展平衡)!
+        pose.bodyY -= 0.26;
+        pose.bodyPitch = 0.44;
+        pose.torsoYaw = this.lungeSide > 0 ? -0.36 : 0.46;
+        pose.rHipX = -1.24;
+        pose.rKneeX = 1.34;
+        pose.rAnkleX = -0.46; // Lead foot planted low & flat
+        pose.lHipX = 0.86;
+        pose.lKneeX = 0.24; // Trailing leg stretched straight behind!
+        pose.lAnkleX = 0.74; // Inner shoe edge skimming court mat!
+        pose.lAnkleZ = -0.44;
+        pose.lShX = 1.26;
+        pose.lShZ = 0.64;
+        pose.lElX = -0.18;
+        pose.rShX = -0.84;
+        pose.rShZ = this.lungeSide > 0 ? -0.24 : 0.38;
+        pose.rElX = -0.22;
+        pose.rWristX = 0.84;
+        pose.rWristY = this.lungeSide > 0 ? -0.15 : 0.25;
+        break;
+      }
+
+      case 'swing_overhead':
+      case 'swing_smash': {
+        // Authentic 3-Phase Kinetic-Chain Overhead Whip (背弓藏拍 → 頂肘展臂內旋甩腕＋剪刀腳 → 大幅斜揮收拍)!
+        const isSmash = this.animState === 'swing_smash';
+        const faceYaw = -this.strokeAimYawRad * 0.95;
+        const pitchBias = this.strokeFacePitchRad * 0.44;
+
+        if (p < 0.22) {
+          const w = easeOutCubic(p / 0.22);
+          pose.bodyY -= 0.09 * w;
+          pose.bodyYaw = -1.08;
+          pose.torsoYaw = -0.42;
+          pose.torsoPitch = -0.32 * w;
+          pose.headYaw = 1.15;
+          pose.headPitch = -0.38;
+          pose.lShX = -2.42;
+          pose.lElX = -0.20;
+          // Deep back-scratch elbow lead!
+          pose.rShX = -2.42;
+          pose.rShZ = -0.95;
+          pose.rElX = -1.98;
+          pose.rElY = -0.42;
+          pose.rWristX = 0.68;
+          pose.rWristY = faceYaw * 0.4;
+          pose.rHipX = 0.38;
+          pose.rKneeX = 0.88;
+          pose.rAnkleX = 0.26;
+          pose.lHipX = -0.54;
+          pose.lKneeX = 0.72;
+          pose.lAnkleX = -0.28;
+        } else if (p < 0.58) {
+          const rawS = (p - 0.22) / 0.36;
+          const s = easeWhip(rawS); // Exponential acceleration through contact!
+          const hop = Math.sin(rawS * Math.PI);
+          pose.bodyY += hop * (isSmash ? 0.30 : 0.16);
+          pose.bodyYaw = THREE.MathUtils.lerp(-1.08, 0.42 + faceYaw * 0.24, s);
+          pose.torsoYaw = THREE.MathUtils.lerp(-0.42, 0.68 + faceYaw * 0.25, s);
+          pose.torsoPitch = THREE.MathUtils.lerp(-0.32, isSmash ? 0.48 : 0.22, s);
+          pose.headYaw = THREE.MathUtils.lerp(1.15, -0.42, s);
+          // Non-racket left arm pulls sharply down into waist to drive torso torque!
+          pose.lShX = THREE.MathUtils.lerp(-2.42, 0.42, s);
+          pose.lShZ = 0.42;
+          pose.lElX = -1.42;
+          // High full extension -> explosive forearm pronation -> sweeping cross-body follow-through!
+          pose.rShX = THREE.MathUtils.lerp(-3.08, isSmash ? -0.58 : -0.98, s);
+          pose.rShZ = THREE.MathUtils.lerp(-0.32, 0.74 + faceYaw * 0.22, s);
+          pose.rElX = THREE.MathUtils.lerp(-0.08, -0.82, s);
+          pose.rElY = THREE.MathUtils.lerp(-0.42, 1.18, s); // Pronation snap!
+          pose.rWristX = THREE.MathUtils.lerp(0.62, (isSmash ? -1.20 : -0.62) + pitchBias, s);
+          pose.rWristY = faceYaw;
+          // Scissor-kick foot swap + pointed midair toes!
+          pose.rHipX = THREE.MathUtils.lerp(0.38, -0.88, s);
+          pose.lHipX = THREE.MathUtils.lerp(-0.54, 0.64, s);
+          pose.rKneeX = 0.62;
+          pose.lKneeX = 0.78;
+          pose.rAnkleX = THREE.MathUtils.lerp(0.32, -0.30, s);
+          pose.lAnkleX = THREE.MathUtils.lerp(-0.25, 0.48, s);
+        } else {
+          const f = easeOutCubic((p - 0.58) / 0.42);
+          pose.bodyYaw = THREE.MathUtils.lerp(0.42, 0, f);
+          pose.torsoYaw = THREE.MathUtils.lerp(0.68, -0.14, f);
+          pose.torsoPitch = THREE.MathUtils.lerp(isSmash ? 0.48 : 0.22, 0.12, f);
+          pose.rShX = THREE.MathUtils.lerp(-0.58, -0.84, f);
+          pose.rShZ = THREE.MathUtils.lerp(0.74, -0.26, f);
+          pose.rElX = THREE.MathUtils.lerp(-0.82, -1.25, f);
+          pose.rElY = THREE.MathUtils.lerp(1.18, 0.2, f);
+          pose.rWristX = THREE.MathUtils.lerp(-0.92, -0.35, f);
+          pose.rWristY = THREE.MathUtils.lerp(faceYaw, 0, f);
+          pose.rHipX = THREE.MathUtils.lerp(-0.82, -0.28, f);
+          pose.lHipX = THREE.MathUtils.lerp(0.54, -0.44, f);
+          pose.rAnkleX = -0.32;
+          pose.lAnkleX = -0.34;
+        }
+        break;
+      }
+
+      case 'jump_smash': {
+        const air = Math.sin(Math.min(1, p / 0.88) * Math.PI);
+        pose.bodyY += p < 0.12 ? -0.18 * (p / 0.12) : air * 0.80;
+        const strike = easeWhip(THREE.MathUtils.clamp((p - 0.26) / 0.34, 0, 1));
+        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.62) / 0.38, 0, 1));
+        const faceYaw = -this.strokeAimYawRad * 0.95;
+
+        pose.bodyYaw = THREE.MathUtils.lerp(-1.18, 0.46 + faceYaw * 0.25, strike) * (1 - recov);
+        pose.torsoYaw = THREE.MathUtils.lerp(-0.48, 0.82 + faceYaw * 0.25, strike) * (1 - recov);
+        pose.torsoPitch = THREE.MathUtils.lerp(-0.50, 0.56, strike) * (1 - recov) + 0.18 * recov;
+        pose.headYaw = THREE.MathUtils.lerp(1.18, -0.35, strike) * (1 - recov);
+
+        pose.lShX = THREE.MathUtils.lerp(-2.60, 0.52, strike);
+        pose.lElX = -1.15;
+        pose.rShX = THREE.MathUtils.lerp(-3.08, -0.48, strike);
+        pose.rShZ = THREE.MathUtils.lerp(-0.55, 0.78 + faceYaw * 0.22, strike);
+        pose.rElX = THREE.MathUtils.lerp(-1.45, -0.12, Math.min(1, strike * 1.45));
+        pose.rElY = THREE.MathUtils.lerp(-0.42, 1.24, strike); // Full pronation!
+        pose.rWristX = THREE.MathUtils.lerp(0.68, -1.28 + this.strokeFacePitchRad * 0.35, strike);
+        pose.rWristY = faceYaw * (1 - recov);
+
+        // Mid-air arched tuck -> dramatic scissor-kick -> cushioned forefoot landing!
+        pose.lHipX = THREE.MathUtils.lerp(-0.68, 0.86, strike) * (1 - recov) - 0.44 * recov;
+        pose.rHipX = THREE.MathUtils.lerp(0.64, -0.92, strike) * (1 - recov) - 0.28 * recov;
+        pose.lKneeX = THREE.MathUtils.lerp(1.60, 0.88, strike);
+        pose.rKneeX = THREE.MathUtils.lerp(1.50, 0.78, strike);
+        pose.lAnkleX = THREE.MathUtils.lerp(0.55, -0.32, recov);
+        pose.rAnkleX = THREE.MathUtils.lerp(0.55, -0.34, recov);
+        break;
+      }
+
+      case 'swing_forehand': {
+        const s = easeWhip(THREE.MathUtils.clamp(p / 0.56, 0, 1));
+        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.56) / 0.44, 0, 1));
+        const faceYaw = -this.strokeAimYawRad * 0.9;
+        pose.bodyY -= 0.16 * (1 - recov);
+        pose.bodyYaw = THREE.MathUtils.lerp(-0.90, 0.56 + faceYaw * 0.2, s) * (1 - recov);
+        pose.torsoYaw = THREE.MathUtils.lerp(-0.38, 0.62, s) * (1 - recov);
+        pose.rShX = -1.48;
+        pose.rShZ =
+          THREE.MathUtils.lerp(-1.42, 0.88 + faceYaw * 0.2, s) * (1 - recov) - 0.26 * recov;
+        pose.rElX = THREE.MathUtils.lerp(-0.88, -0.18, s);
+        pose.rElY = THREE.MathUtils.lerp(-0.35, 0.85, s);
+        pose.rWristX = THREE.MathUtils.lerp(0.58, -0.88 + this.strokeFacePitchRad * 0.45, s);
+        pose.rWristY = faceYaw * (1 - recov);
+        pose.lShX = 0.28;
+        pose.lShZ = 0.74;
+        pose.rHipX = -0.92 * (1 - recov) - 0.28 * recov;
+        pose.rHipZ = -0.48 * (1 - recov) - 0.16 * recov;
+        pose.rKneeX = 1.08 * (1 - recov) + 0.64 * recov;
+        pose.rAnkleX = -0.38 * (1 - recov) - 0.32 * recov;
+        pose.lHipX = 0.38 * (1 - recov) - 0.44 * recov;
+        pose.lAnkleX = 0.48 * (1 - recov) - 0.34 * recov;
+        break;
+      }
+
+      case 'swing_backhand': {
+        // Authentic Badminton Backhand Whip: Back-to-net -> High Elbow Lead -> Explosive Supination Snap + Rebound Brake!
+        const rawS = THREE.MathUtils.clamp(p / 0.52, 0, 1);
+        const s = easeWhip(rawS);
+        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.56) / 0.44, 0, 1));
+        const faceYaw = -this.strokeAimYawRad * 0.85;
+        pose.bodyY -= 0.14 * (1 - recov);
+        pose.bodyYaw = THREE.MathUtils.lerp(1.78, 0.12, s) * (1 - recov);
+        pose.torsoYaw = THREE.MathUtils.lerp(0.62, -0.64, s) * (1 - recov);
+        pose.headYaw = THREE.MathUtils.lerp(-1.62, 0, s) * (1 - recov);
+        pose.rShX =
+          THREE.MathUtils.lerp(-1.75, -2.55, Math.sin(rawS * Math.PI)) * (1 - recov) - 0.84 * recov;
+        pose.rShZ = THREE.MathUtils.lerp(0.92, -1.36, s) * (1 - recov) - 0.26 * recov;
+        pose.rElX = THREE.MathUtils.lerp(-1.82, -0.10, s) * (1 - recov) - 1.25 * recov;
+        pose.rElY = THREE.MathUtils.lerp(0.65, -0.95, s) * (1 - recov) + 0.2 * recov; // Forearm supination!
+        pose.rWristX = THREE.MathUtils.lerp(0.70, -1.02 + this.strokeFacePitchRad * 0.45, s);
+        pose.rWristY = faceYaw * (1 - recov);
+        pose.lShX = 0.42;
+        pose.lShZ = 0.78;
+        pose.rHipX = -0.92 * (1 - recov) - 0.28 * recov;
+        pose.rKneeX = 1.10 * (1 - recov) + 0.64 * recov;
+        pose.rAnkleX = -0.40 * (1 - recov) - 0.32 * recov;
+        pose.lHipX = 0.46 * (1 - recov) - 0.44 * recov;
+        pose.lAnkleX = 0.55 * (1 - recov) - 0.34 * recov;
+        break;
+      }
+
+      case 'swing_underhand_lunge':
+      case 'swing_net_touch': {
+        // Video-accurate Textbook Net Lunge: Deep >95° lead knee + straight trailing leg skimming mat + back counterbalance arm!
+        const isNet = this.animState === 'swing_net_touch';
+        const lungePeak = p < 0.66 ? easeOutCubic(Math.min(1, p / 0.16)) : 1 - easeOutCubic((p - 0.66) / 0.34);
+        const flick = easeWhip(THREE.MathUtils.clamp((p - 0.08) / 0.38, 0, 1));
+        const faceYaw = -this.strokeAimYawRad * 1.18;
+
+        pose.bodyY -= (isNet ? 0.28 : 0.32) * lungePeak;
+        pose.bodyPitch = 0.48 * lungePeak + 0.24 * (1 - lungePeak);
+        pose.torsoYaw = ((this.lungeSide > 0 ? -0.34 : 0.46) + faceYaw * 0.28) * lungePeak;
+
+        // Deep lead-leg lunge with vertical shin + completely straight trailing leg dragging inner toe!
+        pose.rHipX = -1.32 * lungePeak - 0.44 * (1 - lungePeak);
+        pose.rKneeX = 1.44 * lungePeak + 0.90 * (1 - lungePeak);
+        pose.rAnkleX = -0.50 * lungePeak - 0.42 * (1 - lungePeak);
+        pose.lHipX = 0.96 * lungePeak - 0.58 * (1 - lungePeak);
+        pose.lKneeX = 0.18 * lungePeak + 1.02 * (1 - lungePeak);
+        pose.lAnkleX = 0.78 * lungePeak - 0.44 * (1 - lungePeak);
+        pose.lAnkleZ = -0.46 * lungePeak - 0.14 * (1 - lungePeak);
+
+        // Counterweight left arm swept straight far behind
+        pose.lShX = 1.36 * lungePeak - 0.54 * (1 - lungePeak);
+        pose.lShZ = 0.66 * lungePeak + 0.42 * (1 - lungePeak);
+        pose.lElX = -0.16 * lungePeak - 0.96 * (1 - lungePeak);
+
+        // True underhand scoop / delicate cross-net slice right above floor level!
+        const sweepStart = isNet ? -0.72 : -0.28;
+        const sweepEnd = isNet ? -1.18 : -1.78;
+        pose.rShX =
+          THREE.MathUtils.lerp(sweepStart, sweepEnd, flick) * lungePeak - 0.58 * (1 - lungePeak);
+        pose.rShZ =
+          ((this.lungeSide > 0 ? -0.20 : 0.38) + faceYaw * 0.34) * lungePeak -
+          0.28 * (1 - lungePeak);
+        pose.rElX =
+          THREE.MathUtils.lerp(-0.40, -0.10, flick) * lungePeak - 1.04 * (1 - lungePeak);
+        pose.rElY = THREE.MathUtils.lerp(-0.2, 0.45 * Math.sign(faceYaw || 1), flick) * lungePeak;
+        const openPitch = THREE.MathUtils.clamp(0.32 + this.strokeFacePitchRad * 0.55, 0.15, 0.95);
+        pose.rWristX =
+          THREE.MathUtils.lerp(1.04, isNet ? openPitch : openPitch - 0.52, flick) * lungePeak +
+          0.14 * (1 - lungePeak);
+        pose.rWristY = faceYaw * lungePeak;
+        break;
+      }
+
+      case 'swing_serve': {
+        const s = easeWhip(THREE.MathUtils.clamp(p / 0.54, 0, 1));
+        const recov = easeOutCubic(THREE.MathUtils.clamp((p - 0.54) / 0.46, 0, 1));
+        const faceYaw = -this.strokeAimYawRad * 0.85;
+        pose.bodyPitch = 0.24;
+        pose.torsoYaw = THREE.MathUtils.lerp(-0.26, 0.20, s) * (1 - recov);
+        pose.lShX = THREE.MathUtils.lerp(-1.28, -0.55, s);
+        pose.lShZ = -0.15;
+        pose.lElX = -0.65;
+        pose.rShX = THREE.MathUtils.lerp(-0.28, -1.56, s) * (1 - recov) - 0.58 * recov;
+        pose.rShZ = THREE.MathUtils.lerp(0.28, -0.28, s);
+        pose.rElX = THREE.MathUtils.lerp(-1.12, -0.32, s);
+        pose.rWristX = THREE.MathUtils.lerp(0.58, 0.12 + this.strokeFacePitchRad * 0.35, s);
+        pose.rWristY = faceYaw * (1 - recov);
+        pose.rHipX = -0.54;
+        pose.rKneeX = 0.76;
+        pose.rAnkleX = -0.32;
+        pose.lHipX = 0.26;
+        pose.lKneeX = 0.46;
+        pose.lAnkleX = 0.24;
+        break;
+      }
+
+      case 'dive': {
+        const downPhase =
+          p < 0.14
+            ? easeOutCubic(p / 0.14)
+            : this.collapsedFromDive || p < 0.74
+              ? 1.0
+              : 1 - easeOutCubic((p - 0.74) / 0.26);
+        pose.bodyY = THREE.MathUtils.lerp(0.72 * this.heightScale, 0.20, downPhase);
+        pose.bodyPitch = 1.48 * downPhase;
+        pose.torsoPitch = 0.14 * downPhase;
+        pose.headPitch = -0.88 * downPhase;
+        pose.rShX = -3.08 * downPhase - 0.58 * (1 - downPhase);
+        pose.rShZ = -0.12;
+        pose.rElX = -0.05 * downPhase - 1.04 * (1 - downPhase);
+        pose.rWristX = 0.38 * downPhase;
+        pose.rWristY = -this.strokeAimYawRad * 0.6 * downPhase;
+        pose.lShX = -1.36 * downPhase - 0.54 * (1 - downPhase);
+        pose.lShZ = 0.96 * downPhase + 0.42 * (1 - downPhase);
+        pose.lElX = -0.50;
+        pose.lHipX = 0.24 * downPhase - 0.58 * (1 - downPhase);
+        pose.rHipX = -0.22 * downPhase - 0.44 * (1 - downPhase);
+        pose.lKneeX = 0.36 * downPhase + 1.02 * (1 - downPhase);
+        pose.rKneeX = 0.58 * downPhase + 0.90 * (1 - downPhase);
+        pose.lAnkleX = 0.72 * downPhase - 0.44 * (1 - downPhase);
+        pose.rAnkleX = 0.72 * downPhase - 0.42 * (1 - downPhase);
+        break;
+      }
+
+      case 'celebrate': {
+        const pump = Math.sin(this.animTimer * 8.2);
+        pose.bodyY = 0.86 * this.heightScale + Math.max(0, pump) * 0.09;
+        pose.bodyPitch = 0.04;
+        pose.torsoPitch = -0.12;
+        pose.torsoYaw = 0.28;
+        pose.lShX = -2.92 + pump * 0.22;
+        pose.lShZ = 0.24;
+        pose.lElX = -0.42;
+        pose.rShX = -0.25;
+        pose.rShZ = -0.42;
+        pose.rElX = -0.68;
+        pose.lHipX = -0.18;
+        pose.rHipX = 0.14;
+        pose.lKneeX = 0.28;
+        pose.rKneeX = 0.26;
+        pose.lAnkleX = -0.10;
+        pose.rAnkleX = -0.10;
+        break;
+      }
+
+      case 'dejected': {
+        if (this.collapsedFromDive) {
+          // Stay collapsed flat on the emerald court mat after a missed diving save (matching video finale!)
+          pose.bodyY = 0.19;
+          pose.bodyPitch = 1.48;
+          pose.torsoPitch = 0.10;
+          pose.headPitch = -0.45;
+          pose.rShX = -2.85;
+          pose.rShZ = -0.18;
+          pose.rElX = -0.22;
+          pose.lShX = -1.15;
+          pose.lShZ = 0.88;
+          pose.lElX = -0.78;
+          pose.lHipX = 0.18;
+          pose.rHipX = -0.12;
+          pose.lKneeX = 0.34;
+          pose.rKneeX = 0.48;
+          pose.lAnkleX = 0.65;
+          pose.rAnkleX = 0.65;
+        } else {
+          pose.bodyY = 0.68 * this.heightScale;
+          pose.bodyPitch = 0.50;
+          pose.torsoPitch = 0.26;
+          pose.headPitch = 0.35;
+          pose.lShX = -0.75;
+          pose.rShX = -0.65;
+          pose.lElX = -0.45;
+          pose.rElX = -0.55;
+          pose.lKneeX = 0.84;
+          pose.rKneeX = 0.84;
+          pose.lAnkleX = -0.34;
+          pose.rAnkleX = -0.34;
+        }
+        break;
+      }
+    }
+
+    return pose;
+  }
+
+  private blendIntoCurrentPose(target: JointPose, alpha: number): void {
+    const c = this.currentPose;
+    (Object.keys(c) as Array<keyof JointPose>).forEach((k) => {
+      c[k] += (target[k] - c[k]) * alpha;
+    });
+  }
+
+  private applyPoseToJoints(p: JointPose): void {
+    this.bodyPivot.position.y = p.bodyY;
+    this.bodyPivot.rotation.set(p.bodyPitch, p.bodyYaw, p.bodyRoll);
+    this.torso.rotation.set(p.torsoPitch, p.torsoYaw, p.torsoRoll);
+    this.headGroup.rotation.set(p.headPitch, p.headYaw, 0);
+
+    this.leftShoulder.rotation.set(p.lShX, p.lShY, p.lShZ);
+    this.leftElbow.rotation.set(p.lElX, 0, 0);
+
+    this.rightShoulder.rotation.set(p.rShX, p.rShY, p.rShZ);
+    this.rightElbow.rotation.set(p.rElX, p.rElY, 0);
+    this.rightWrist.rotation.set(p.rWristX, p.rWristY, p.rWristZ);
+
+    this.leftHip.rotation.set(p.lHipX, 0, p.lHipZ);
+    this.leftKnee.rotation.set(p.lKneeX, 0, 0);
+    this.leftAnkle.rotation.set(p.lAnkleX, 0, p.lAnkleZ);
+
+    this.rightHip.rotation.set(p.rHipX, 0, p.rHipZ);
+    this.rightKnee.rotation.set(p.rKneeX, 0, 0);
+    this.rightAnkle.rotation.set(p.rAnkleX, 0, p.rAnkleZ);
+  }
+
+  private updateSwingTrail(dt: number): void {
+    const p = this.animTimer / Math.max(0.01, this.animDuration);
+    const inActiveArc = this.swingTrailActive && p >= 0.16 && p <= 0.62;
+
+    if (inActiveArc) {
+      this.root.updateMatrixWorld(true);
+      const tip = new THREE.Vector3();
+      const base = new THREE.Vector3();
+      this.racketTipMarker.getWorldPosition(tip);
+      this.racketBaseMarker.getWorldPosition(base);
+
+      // Sub-sample midpoint when racket whips super fast so the arc stays silky-smooth!
+      if (this.swingSamples.length > 0) {
+        const last = this.swingSamples[this.swingSamples.length - 1];
+        if (last.tip.distanceTo(tip) > 0.22) {
+          this.swingSamples.push({
+            tip: last.tip.clone().lerp(tip, 0.5),
+            base: last.base.clone().lerp(base, 0.5),
+            alpha: 0.94,
+          });
+        }
+      }
+      this.swingSamples.push({ tip, base, alpha: 1.0 });
+      while (this.swingSamples.length > this.maxSwingSamples) {
+        this.swingSamples.shift();
+      }
+    }
+
+    for (let i = this.swingSamples.length - 1; i >= 0; i--) {
+      this.swingSamples[i].alpha -= dt * 7.2;
+      if (this.swingSamples[i].alpha <= 0) {
+        this.swingSamples.splice(i, 1);
+      }
+    }
+
+    if (this.swingSamples.length < 2) {
+      this.swingTrailMesh.visible = false;
+      return;
+    }
+
+    this.swingTrailMesh.visible = true;
+    const posAttr = this.swingTrailGeo.getAttribute('position') as THREE.BufferAttribute;
+    const colAttr = this.swingTrailGeo.getAttribute('color') as THREE.BufferAttribute;
+    const n = this.swingSamples.length;
+
+    for (let i = 0; i < this.maxSwingSamples; i++) {
+      const idx = Math.min(n - 1, Math.floor((i / (this.maxSwingSamples - 1)) * (n - 1)));
+      const s = this.swingSamples[idx];
+      const vIdx = i * 2;
+      posAttr.setXYZ(vIdx, s.base.x, s.base.y, s.base.z);
+      posAttr.setXYZ(vIdx + 1, s.tip.x, s.tip.y, s.tip.z);
+
+      const t = i / (this.maxSwingSamples - 1);
+      const intensity = Math.max(0, s.alpha) * t * t;
+      colAttr.setXYZ(
+        vIdx,
+        this.swingTrailColor.r * intensity * 0.30,
+        this.swingTrailColor.g * intensity * 0.30,
+        this.swingTrailColor.b * intensity * 0.30
+      );
+      colAttr.setXYZ(
+        vIdx + 1,
+        this.swingTrailColor.r * intensity,
+        this.swingTrailColor.g * intensity,
+        this.swingTrailColor.b * intensity
+      );
+    }
+    posAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+  }
+
+  private syncTransform(): void {
+    this.root.position.set(this.pos.x, 0, this.pos.z);
+    this.root.rotation.y = this.facingYaw;
+  }
+}

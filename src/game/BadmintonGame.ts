@@ -1,0 +1,1432 @@
+import * as THREE from 'three';
+import {
+  CameraMode,
+  ControlMode,
+  Difficulty,
+  Discipline,
+  HitQuality,
+  MatchConfig,
+  MatchPhase,
+  PointEndInfo,
+  ShotEvent,
+  ShotType,
+  TeamSide,
+  VenueId,
+} from '../types';
+import { COURT, getServePosition } from '../engine/CourtConstants';
+import { ShuttlePhysics, solveShotWithRacketFace } from '../engine/ShuttlePhysics';
+import { ShuttleVisuals } from '../engine/ShuttleVisuals';
+import { AudioEngine } from '../engine/AudioEngine';
+import { RulesEngine, ScoreSnapshot } from './RulesEngine';
+import { ProceduralCharacter } from '../characters/ProceduralCharacter';
+import { getRosterForDiscipline, DisciplineRoster } from '../characters/RosterPresets';
+import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
+import { VenueManager } from '../scenes/VenueManager';
+import { DynamicCamera } from '../camera/DynamicCamera';
+import { InputManager } from '../input/InputManager';
+
+export interface GameUIState {
+  phase: MatchPhase;
+  config: MatchConfig;
+  score: ScoreSnapshot;
+  nearTeamLabel: string;
+  farTeamLabel: string;
+  playerStamina: number;
+  partnerStamina: number | null;
+  controlledPlayerName: string;
+  lastBannerText: string;
+  lastBannerAccent: 'gold' | 'emerald' | 'crimson' | 'sky';
+  lastShotInfo: { label: string; speedKmh: number; quality: HitQuality; angleBadge: string } | null;
+  canHumanServe: boolean;
+  isPaused: boolean;
+  lastPointInfo: PointEndInfo | null;
+}
+
+const DEFAULT_CONFIG: MatchConfig = {
+  discipline: 'WS',
+  venue: 'japan-open',
+  controlMode: 'hybrid',
+  cameraMode: 'dynamic',
+  difficulty: 'club',
+  pointsToWin: 11,
+  setsToWin: 2,
+  cinematicHud: false,
+  showcase45: false,
+  soundEnabled: true,
+};
+
+const SHOT_LABELS: Record<ShotType, string> = {
+  serve: 'SERVE 發球',
+  clear: 'CLEAR 高遠球',
+  drop: 'DROP 切球',
+  smash: 'SMASH 殺球',
+  drive: 'DRIVE 平抽',
+  net: 'NET 網前小球',
+  lift: 'LIFT 挑球',
+};
+
+export class BadmintonGame {
+  public config: MatchConfig = { ...DEFAULT_CONFIG };
+  public phase: MatchPhase = 'menu';
+  public isPaused = false;
+
+  private container: HTMLElement;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private dynamicCam: DynamicCamera;
+  private venueManager: VenueManager;
+  private shuttlePhysics = new ShuttlePhysics();
+  private shuttleVisuals = new ShuttleVisuals();
+  private rules: RulesEngine;
+  private ai = new BadmintonAI();
+  private audio = new AudioEngine();
+  private input: InputManager;
+
+  private playersGroup = new THREE.Group();
+  private nearPlayers: ProceduralCharacter[] = [];
+  private farPlayers: ProceduralCharacter[] = [];
+  private controlledNearIndex: 0 | 1 = 0;
+  private roster: DisciplineRoster;
+
+  private shotSequence = 0;
+  private elapsed = 0;
+  private phaseTimer = 0;
+  private aiServeDelay = 0.7;
+  private netFaultPending = false;
+  private lastBannerText = '';
+  private lastBannerAccent: GameUIState['lastBannerAccent'] = 'sky';
+  private bannerTimer = 0;
+  private lastShotInfo: GameUIState['lastShotInfo'] = null;
+  private lastPointInfo: PointEndInfo | null = null;
+  private squeakCooldown = 0;
+  private footstepCooldown = 0;
+  private hitStopTimer = 0;
+  private lastOpponentHitTime = -99;
+  private preSplitTriggeredSeq = -1;
+  private lastHumanControlMode: Exclude<ControlMode, 'ai_vs_ai'> = 'hybrid';
+  private autoRematchTimer = 0;
+
+  private rafId = 0;
+  private lastFrameMs = 0;
+  private uiCallback: (state: GameUIState) => void;
+  private uiEmitAccum = 0;
+
+  constructor(container: HTMLElement, onStateUpdate: (state: GameUIState) => void) {
+    this.container = container;
+    this.uiCallback = onStateUpdate;
+
+    // Renderer
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.06;
+    container.appendChild(this.renderer.domElement);
+
+    // Scene & Camera
+    this.scene = new THREE.Scene();
+    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    this.dynamicCam = new DynamicCamera(aspect);
+
+    // Subsystems
+    this.venueManager = new VenueManager(this.scene);
+    this.scene.add(this.venueManager.root);
+    this.shuttleVisuals.bindNetMesh(this.venueManager.netMesh);
+    this.scene.add(this.shuttleVisuals.group);
+    this.scene.add(this.playersGroup);
+
+    this.rules = new RulesEngine(this.config);
+    this.roster = getRosterForDiscipline(this.config.discipline);
+    this.input = new InputManager(this.dynamicCam.camera, this.renderer.domElement);
+
+    // Bind hotkeys
+    this.input.onAnyInteract = () => this.audio.unlock();
+    this.input.onToggleCamera = () => this.cycleCameraMode();
+    this.input.onCycleVenue = () => this.cycleVenue();
+    this.input.onToggleCinematic = () => this.setCinematicHud(!this.config.cinematicHud);
+    this.input.onToggleShowcase45 = () => this.setShowcase45(!this.config.showcase45);
+    this.input.onToggleAiVsAi = () => this.toggleAiVsAi();
+    this.input.onTogglePause = () => {
+      if (this.phase !== 'menu' && this.phase !== 'match_over') {
+        this.isPaused = !this.isPaused;
+        this.emitUIState();
+      }
+    };
+
+    window.addEventListener('resize', this.handleResize);
+
+    // Spawn initial roster and start lively background demo rally behind title screen
+    this.rebuildPlayers();
+    this.prepareServe(true);
+    this.emitUIState();
+
+    this.lastFrameMs = performance.now();
+    this.loop(this.lastFrameMs);
+  }
+
+  private handleResize = (): void => {
+    const fullW = window.innerWidth;
+    const fullH = Math.max(1, window.innerHeight);
+    if (this.config.showcase45) {
+      // Exact 4:5 portrait framing matching the Threads post video!
+      const targetH = fullH;
+      const targetW = Math.min(fullW, Math.round(targetH * 0.8));
+      this.container.style.width = `${targetW}px`;
+      this.container.style.height = `${targetH}px`;
+      this.container.style.left = `${Math.round((fullW - targetW) * 0.5)}px`;
+      this.renderer.setSize(targetW, targetH);
+      this.dynamicCam.resize(targetW / targetH);
+    } else {
+      this.container.style.width = '100%';
+      this.container.style.height = '100%';
+      this.container.style.left = '0px';
+      this.renderer.setSize(fullW, fullH);
+      this.dynamicCam.resize(fullW / fullH);
+    }
+  };
+
+  // --- Public UI Controls ---
+  public startMatch(partial?: Partial<MatchConfig>): void {
+    this.audio.unlock();
+    if (partial) {
+      const venueChanged = partial.venue && partial.venue !== this.config.venue;
+      this.config = { ...this.config, ...partial };
+      if (venueChanged) this.applyVenue(this.config.venue);
+    }
+    this.input.controlMode = this.config.controlMode;
+    this.dynamicCam.mode = this.config.cameraMode;
+    this.audio.enabled = this.config.soundEnabled;
+
+    this.rules.resetMatch(this.config);
+    this.rebuildPlayers();
+    this.isPaused = false;
+    this.lastPointInfo = null;
+    this.lastShotInfo = null;
+    this.phase = 'serve_ready';
+    this.venueManager.updateScoreboards(0, 0, 0, 0);
+    this.prepareServe(false);
+    this.showBanner(`${this.config.discipline} MATCH START`, 'emerald', 1.6);
+    this.emitUIState();
+  }
+
+  public returnToMenu(): void {
+    this.isPaused = false;
+    this.phase = 'menu';
+    this.rules.resetMatch(this.config);
+    this.rebuildPlayers();
+    this.prepareServe(true);
+    this.emitUIState();
+  }
+
+  public resumeMatch(): void {
+    this.isPaused = false;
+    this.emitUIState();
+  }
+
+  public setDisciplinePreview(discipline: Discipline): void {
+    if (this.config.discipline === discipline) return;
+    this.config.discipline = discipline;
+    this.rules.resetMatch(this.config);
+    this.rebuildPlayers();
+    if (this.phase === 'menu') {
+      this.prepareServe(true);
+    }
+    this.emitUIState();
+  }
+
+  public setVenue(venue: VenueId): void {
+    this.config.venue = venue;
+    this.applyVenue(venue);
+    this.emitUIState();
+  }
+
+  private applyVenue(venue: VenueId): void {
+    this.venueManager.loadVenue(venue);
+    this.shuttleVisuals.bindNetMesh(this.venueManager.netMesh);
+    const snap = this.rules.getSnapshot();
+    this.venueManager.updateScoreboards(snap.nearPoints, snap.farPoints, snap.nearSets, snap.farSets);
+  }
+
+  public cycleVenue(): void {
+    const order: VenueId[] = ['japan-open', 'finals-night', 'school-gym', 'sakura-seaside'];
+    const next = order[(order.indexOf(this.config.venue) + 1) % order.length];
+    this.setVenue(next);
+    const names: Record<VenueId, string> = {
+      'japan-open': 'ISLAND OPEN 主場館',
+      'finals-night': 'FINALS NIGHT 聚光燈主場',
+      'school-gym': '日系學園體育館',
+      'sakura-seaside': '櫻花海風露天球場',
+    };
+    this.showBanner(names[next], 'sky', 1.5);
+  }
+
+  public setControlMode(mode: ControlMode): void {
+    if (mode !== 'ai_vs_ai') {
+      this.lastHumanControlMode = mode;
+    }
+    this.config.controlMode = mode;
+    this.input.controlMode = mode;
+    this.updateSelectionRings();
+    if (mode === 'ai_vs_ai' && this.phase === 'serve_ready') {
+      this.aiServeDelay = Math.min(this.aiServeDelay, 0.55);
+    }
+    this.emitUIState();
+  }
+
+  public toggleAiVsAi(): void {
+    if (this.config.controlMode === 'ai_vs_ai') {
+      this.setControlMode(this.lastHumanControlMode);
+      if (this.phase !== 'menu') {
+        this.showBanner('PLAYER CONTROL · 玩家接手操控', 'sky', 1.4);
+      }
+    } else {
+      this.setControlMode('ai_vs_ai');
+      if (this.phase !== 'menu') {
+        this.showBanner('AI VS AI · 雙 AI 自動對戰', 'gold', 1.5);
+      }
+    }
+  }
+
+  public setCameraMode(mode: CameraMode): void {
+    this.config.cameraMode = mode;
+    this.dynamicCam.mode = mode;
+    this.emitUIState();
+  }
+
+  public cycleCameraMode(): void {
+    const order: CameraMode[] = ['dynamic', 'broadcast', 'isometric'];
+    const next = order[(order.indexOf(this.config.cameraMode) + 1) % order.length];
+    this.setCameraMode(next);
+  }
+
+  public setDifficulty(diff: Difficulty): void {
+    this.config.difficulty = diff;
+    this.emitUIState();
+  }
+
+  public setPointsToWin(pts: 7 | 11 | 21): void {
+    this.config.pointsToWin = pts;
+    this.emitUIState();
+  }
+
+  public setCinematicHud(on: boolean): void {
+    this.config.cinematicHud = on;
+    if (!on && this.config.showcase45) {
+      this.config.showcase45 = false;
+      this.handleResize();
+    }
+    this.updateSelectionRings();
+    this.emitUIState();
+  }
+
+  /** One-click Threads 4:5 Showcase Portrait Mode (4:5 aspect ratio + diegetic HUD-free view!) */
+  public setShowcase45(on: boolean): void {
+    this.config.showcase45 = on;
+    this.config.cinematicHud = on;
+    this.handleResize();
+    this.updateSelectionRings();
+    this.emitUIState();
+  }
+
+  public setSoundEnabled(on: boolean): void {
+    this.config.soundEnabled = on;
+    this.audio.enabled = on;
+    if (on) this.audio.unlock();
+    this.emitUIState();
+  }
+
+  // --- Player & Serve Setup ---
+  private rebuildPlayers(): void {
+    while (this.playersGroup.children.length > 0) {
+      this.playersGroup.remove(this.playersGroup.children[0]);
+    }
+    this.nearPlayers = [];
+    this.farPlayers = [];
+    this.roster = getRosterForDiscipline(this.config.discipline);
+    this.controlledNearIndex = 0;
+
+    const humanActive = this.phase !== 'menu' && this.config.controlMode !== 'ai_vs_ai';
+    this.roster.near.forEach((pal, idx) => {
+      const p = new ProceduralCharacter(`near-${idx}`, 'near', idx as 0 | 1, pal);
+      p.isHumanControlled = humanActive && idx === 0;
+      this.nearPlayers.push(p);
+      this.playersGroup.add(p.root, p.swingTrailMesh);
+    });
+
+    this.roster.far.forEach((pal, idx) => {
+      const p = new ProceduralCharacter(`far-${idx}`, 'far', idx as 0 | 1, pal);
+      p.isHumanControlled = false;
+      this.farPlayers.push(p);
+      this.playersGroup.add(p.root, p.swingTrailMesh);
+    });
+
+    this.updateSelectionRings();
+  }
+
+  private updateSelectionRings(): void {
+    const humanActive = this.phase !== 'menu' && this.config.controlMode !== 'ai_vs_ai';
+    const showRing = humanActive && !this.config.cinematicHud;
+    this.nearPlayers.forEach((p, idx) => {
+      p.isHumanControlled = humanActive && idx === this.controlledNearIndex;
+      p.setSelectionVisible(showRing && p.isHumanControlled, 0x38bdf8);
+    });
+    this.farPlayers.forEach((p) => p.setSelectionVisible(false));
+  }
+
+  private prepareServe(isMenuDemo: boolean): void {
+    const doubles = this.rules.isDoubles();
+    const box = this.rules.getServiceBox();
+    const servingTeam = this.rules.servingTeam;
+    const serverSlot = this.rules.getServerSlotIndex();
+
+    // Ensure human controls the server when near team serves in Doubles (feels super natural!)
+    if (!isMenuDemo && doubles && servingTeam === 'near') {
+      this.controlledNearIndex = serverSlot;
+    }
+    this.updateSelectionRings();
+
+    const nearSrvPos = getServePosition('near', box, doubles);
+    const farSrvPos = getServePosition('far', box, doubles);
+
+    if (!doubles) {
+      this.nearPlayers[0].resetPose(nearSrvPos.x, servingTeam === 'near' ? nearSrvPos.z : 3.45);
+      this.farPlayers[0].resetPose(farSrvPos.x, servingTeam === 'far' ? farSrvPos.z : -3.45);
+    } else {
+      const nearRight = this.rules.nearRightSlotIndex;
+      const farRight = this.rules.farRightSlotIndex;
+      const nearLeft = nearRight === 0 ? 1 : 0;
+      const farLeft = farRight === 0 ? 1 : 0;
+
+      if (servingTeam === 'near') {
+        const srv = this.nearPlayers[serverSlot];
+        const mate = this.nearPlayers[serverSlot === 0 ? 1 : 0];
+        srv.resetPose(nearSrvPos.x, nearSrvPos.z);
+        mate.resetPose(-nearSrvPos.x * 0.55, 4.55);
+
+        // Receivers diagonal
+        const recvSlot = box === 'right' ? farRight : farLeft;
+        const recvMate = recvSlot === 0 ? 1 : 0;
+        this.farPlayers[recvSlot].resetPose(farSrvPos.x, -3.15);
+        this.farPlayers[recvMate].resetPose(-farSrvPos.x * 0.8, -4.5);
+      } else {
+        const srv = this.farPlayers[serverSlot];
+        const mate = this.farPlayers[serverSlot === 0 ? 1 : 0];
+        srv.resetPose(farSrvPos.x, farSrvPos.z);
+        mate.resetPose(-farSrvPos.x * 0.55, -4.55);
+
+        const recvSlot = box === 'right' ? nearRight : nearLeft;
+        const recvMate = recvSlot === 0 ? 1 : 0;
+        this.nearPlayers[recvSlot].resetPose(nearSrvPos.x, 3.15);
+        this.nearPlayers[recvMate].resetPose(-nearSrvPos.x * 0.8, 4.5);
+      }
+    }
+
+    // Place shuttle at server's hand
+    const serverActor =
+      servingTeam === 'near' ? this.nearPlayers[serverSlot] : this.farPlayers[serverSlot];
+    const holdPos = serverActor.getRacketHitOrigin(1.08);
+    this.shuttlePhysics.resetAt(holdPos.x, holdPos.y, holdPos.z, servingTeam);
+    this.netFaultPending = false;
+    this.aiServeDelay = isMenuDemo ? 0.55 : 0.85;
+    this.ai.reset();
+    this.input.consumeShot();
+  }
+
+  private executeServe(server: ProceduralCharacter, isShortLowServe: boolean): void {
+    const doubles = this.rules.isDoubles();
+    const box = this.rules.getServiceBox();
+    const oppSide: TeamSide = server.team === 'near' ? 'far' : 'near';
+    const oppSignZ = oppSide === 'far' ? -1 : 1;
+    // Diagonal target box X sign
+    const rightSign = oppSide === 'far' ? -1 : 1;
+    const xSign = box === 'right' ? rightSign : -rightSign;
+
+    const targetX = xSign * (0.95 + Math.random() * 0.75);
+    const targetZ = oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65);
+
+    const origin = server.getRacketHitOrigin(1.08);
+    const { velocity: vel, faceContact } = solveShotWithRacketFace({
+      origin,
+      actorPos: server.pos,
+      hitterTeam: server.team,
+      targetX,
+      targetZ,
+      shotType: isShortLowServe ? 'drop' : 'serve',
+      quality: 'good',
+      powerScale: this.roster.powerScale,
+    });
+
+    server.triggerSwing('serve', false, false, origin.y, faceContact, origin);
+    this.shuttlePhysics.launch(origin, vel, server.team, 'serve', faceContact.sliceFactor, isShortLowServe);
+    this.shuttleVisuals.spawnHitShockwave(origin, vel, 'serve', 'good', true, faceContact.faceNormal);
+    this.audio.playHit('serve', 'good', false);
+
+    // Receiving team executes rhythmic badminton split-step on serve contact
+    const receivers = server.team === 'near' ? this.farPlayers : this.nearPlayers;
+    receivers.forEach((p) => p.triggerSplitStep(false));
+
+    this.rules.isServeShotInFlight = true;
+    this.rules.rallyCount = 1;
+    this.shotSequence += 1;
+    this.ai.notifyNewShot(
+      this.shotSequence,
+      this.config.difficulty,
+      [...this.nearPlayers, ...this.farPlayers].map((p) => p.id),
+      'serve'
+    );
+    if (server.team === 'far') {
+      this.lastOpponentHitTime = this.elapsed;
+    }
+
+    if (this.phase !== 'menu') {
+      this.phase = 'rally';
+    }
+    this.emitUIState();
+  }
+
+  private executeShot(params: {
+    actor: ProceduralCharacter;
+    shotType: ShotType;
+    targetX: number;
+    targetZ: number;
+    isJumpSmash: boolean;
+    isDive: boolean;
+  }): void {
+    const { actor, shotType, targetX, targetZ, isJumpSmash, isDive } = params;
+    const quality = getHitQuality(actor, this.shuttlePhysics.pos, isDive);
+
+    const hitHeight = isJumpSmash
+      ? Math.max(2.35, this.shuttlePhysics.pos.y + 0.35)
+      : this.shuttlePhysics.pos.y;
+    const origin = this.shuttlePhysics.pos.clone();
+    origin.y = THREE.MathUtils.clamp(hitHeight, 0.35, 2.85);
+
+    // Rare ultra-sweet-spot "Black Flash" (黑閃) when nailing exact apex timing on a jump smash!
+    const horizContactDist = Math.hypot(origin.x - actor.pos.x, origin.z - actor.pos.z);
+    const isBlackFlash =
+      !isDive &&
+      isJumpSmash &&
+      quality === 'perfect' &&
+      ((horizContactDist < 0.46 && origin.y >= 2.28) || Math.random() < 0.14);
+
+    const aiDiffPower = !actor.isHumanControlled ? this.ai.getPowerMultiplier(this.config.difficulty) : 1.0;
+    const powerScale =
+      this.roster.powerScale *
+      actor.getPowerMultiplier() *
+      aiDiffPower *
+      (isBlackFlash ? 1.24 : isJumpSmash ? 1.14 : 1.0) *
+      (quality === 'perfect' ? 1.05 : quality === 'late' ? 0.92 : 1.0);
+
+    const { velocity: vel, faceContact } = solveShotWithRacketFace({
+      origin,
+      actorPos: actor.pos,
+      hitterTeam: actor.team,
+      targetX,
+      targetZ,
+      shotType,
+      quality,
+      powerScale,
+      allowRiskyNetCord: true,
+    });
+
+    // Determine backhand vs forehand side relative to right-handed actor facing net
+    const relX = (origin.x - actor.pos.x) * (actor.team === 'near' ? 1 : -1);
+    const isBackhand = relX < -0.18;
+
+    if (isDive) {
+      actor.triggerDive(origin.x - actor.pos.x, origin.z - actor.pos.z, origin);
+    } else {
+      actor.triggerSwing(shotType, isBackhand, isJumpSmash, origin.y, faceContact, origin, isBlackFlash);
+    }
+
+    // Sweet-spot tactile Hit-Stop + Camera FOV Pulse matching the Threads rally rhythm!
+    if (this.phase !== 'menu') {
+      if (isBlackFlash) {
+        this.hitStopTimer = 0.042;
+        this.dynamicCam.addFovPulse(-2.2);
+        this.dynamicCam.addShake(0.24, 0.24);
+      } else if (isJumpSmash) {
+        this.hitStopTimer = 0.030;
+        this.dynamicCam.addFovPulse(-1.35);
+      } else if (isDive) {
+        this.hitStopTimer = 0.020;
+        this.dynamicCam.addFovPulse(-1.05);
+      } else if (shotType === 'smash') {
+        this.hitStopTimer = quality === 'perfect' ? 0.024 : 0.015;
+        if (quality === 'perfect') this.dynamicCam.addFovPulse(-0.75);
+      } else if (quality === 'perfect' && (shotType === 'drive' || shotType === 'clear')) {
+        this.hitStopTimer = 0.011;
+      }
+    }
+
+    // Stamina cost by shot intensity
+    const drain =
+      isJumpSmash ? 11 : shotType === 'smash' ? 7.5 : shotType === 'clear' || shotType === 'lift' ? 4.5 : 2.5;
+    actor.drainStamina(drain);
+
+    const isTumblingNet = faceContact.isUnderhand && (shotType === 'net' || shotType === 'drop');
+    this.shuttlePhysics.launch(origin, vel, actor.team, shotType, faceContact.sliceFactor, isTumblingNet);
+    this.shuttleVisuals.spawnHitShockwave(
+      origin,
+      vel,
+      shotType,
+      quality,
+      faceContact.isUnderhand,
+      faceContact.faceNormal,
+      isBlackFlash
+    );
+    this.audio.playHit(shotType, quality, isJumpSmash, isBlackFlash);
+
+    if (this.phase !== 'menu') {
+      if (isJumpSmash || isDive || (shotType === 'smash' && quality === 'perfect')) {
+        this.audio.playExertion(isJumpSmash || isDive);
+      }
+      if (isDive) {
+        this.audio.playCrowdGasp();
+      }
+    }
+
+    if (actor.team === 'far') {
+      this.lastOpponentHitTime = this.elapsed;
+    }
+
+    // Receiving team lands their rhythmic split-step right on contact beat!
+    const defenders = actor.team === 'near' ? this.farPlayers : this.nearPlayers;
+    let triggeredAnySplit = false;
+    defenders.forEach((p) => {
+      if (!p.isLockedInStroke() && p.animState !== 'split_step') {
+        if (p.triggerSplitStep(false)) {
+          triggeredAnySplit = true;
+        }
+      }
+    });
+    if (triggeredAnySplit && this.phase !== 'menu') {
+      this.audio.playSplitStep(false);
+    }
+
+    if (isJumpSmash || (shotType === 'smash' && quality === 'perfect')) {
+      this.dynamicCam.addShake(isJumpSmash ? 0.16 : 0.09, 0.18);
+    }
+
+    this.rules.isServeShotInFlight = false;
+    this.rules.rallyCount += 1;
+    this.shotSequence += 1;
+    this.ai.notifyNewShot(
+      this.shotSequence,
+      this.config.difficulty,
+      [...this.nearPlayers, ...this.farPlayers].map((p) => p.id),
+      shotType
+    );
+
+    const speedKmh = Math.round(
+      vel.length() * 6.8 + (isBlackFlash ? 65 : isJumpSmash ? 40 : shotType === 'smash' ? 24 : 0)
+    );
+    const event: ShotEvent = {
+      hitterId: actor.id,
+      team: actor.team,
+      shotType,
+      quality,
+      origin,
+      velocity: vel,
+      targetX,
+      targetZ,
+      isJumpSmash,
+      isDive,
+      speedKmh,
+      faceContact,
+    };
+
+    if (this.phase !== 'menu') {
+      const underhandLabel =
+        faceContact.isUnderhand && (shotType === 'net' || shotType === 'drop')
+          ? Math.abs(faceContact.yawDeg) > 16
+            ? '下手勾對角'
+            : '下手放網'
+          : faceContact.isUnderhand && (shotType === 'lift' || shotType === 'clear')
+            ? '下手挑球'
+            : SHOT_LABELS[event.shotType];
+
+      this.lastShotInfo = {
+        label: isBlackFlash
+          ? 'BLACK FLASH 黑閃!!'
+          : isDive
+            ? 'DIVE SAVE 飛撲救球'
+            : isJumpSmash
+              ? 'JUMP SMASH 跳殺'
+              : underhandLabel,
+        speedKmh: event.speedKmh,
+        quality: event.quality,
+        angleBadge: faceContact.angleBadge,
+      };
+      if (isBlackFlash) {
+        this.showBanner(`BLACK FLASH 黑閃!! · ${speedKmh} km/h`, 'crimson', 1.15);
+      } else if (isDive) {
+        this.showBanner('DIVE SAVE! 飛撲救球', 'sky', 1.0);
+      } else if (isJumpSmash) {
+        this.showBanner(`JUMP SMASH · ${speedKmh} km/h`, 'gold', 0.95);
+      }
+      this.emitUIState();
+    }
+  }
+
+  // --- Main Frame Loop ---
+  private loop = (nowMs: number): void => {
+    this.rafId = requestAnimationFrame(this.loop);
+    const dt = Math.min(0.04, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));
+    this.lastFrameMs = nowMs;
+
+    if (!this.isPaused) {
+      if (this.hitStopTimer > 0) {
+        // Tactile sweet-spot hit-stop: freeze shuttle & player rig right at contact while shockwave & camera pulse!
+        this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
+        const focusPlayer = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
+        this.dynamicCam.update({
+          dt: dt * 0.35,
+          phase: this.phase,
+          rallyCount: this.rules.rallyCount,
+          shuttlePos: this.shuttlePhysics.pos,
+          focusPlayerPos: focusPlayer.pos,
+          elapsed: this.elapsed,
+          isPortrait45: this.config.showcase45,
+        });
+      } else {
+        this.elapsed += dt;
+        this.updateSimulation(dt);
+      }
+    }
+
+    this.renderer.render(this.scene, this.dynamicCam.camera);
+  };
+
+  private updateSimulation(dt: number): void {
+    if (this.bannerTimer > 0) {
+      this.bannerTimer = Math.max(0, this.bannerTimer - dt);
+      if (this.bannerTimer === 0) {
+        this.lastBannerText = '';
+      }
+    }
+    if (this.squeakCooldown > 0) this.squeakCooldown = Math.max(0, this.squeakCooldown - dt);
+    if (this.footstepCooldown > 0) this.footstepCooldown = Math.max(0, this.footstepCooldown - dt);
+
+    const isMenuDemo = this.phase === 'menu';
+    const isAiVsAi = this.config.controlMode === 'ai_vs_ai';
+    const isRallyLive = this.phase === 'rally' || (isMenuDemo && this.shuttlePhysics.active);
+
+    // Handle Doubles partner manual swap (Tab) when human is playing
+    if (!isMenuDemo && !isAiVsAi && this.rules.isDoubles() && this.input.consumePartnerSwap()) {
+      this.controlledNearIndex = this.controlledNearIndex === 0 ? 1 : 0;
+      this.updateSelectionRings();
+      this.emitUIState();
+    }
+
+    // Continuous exhibition auto-rematch when watching AI vs AI
+    if (this.phase === 'match_over' && isAiVsAi && this.autoRematchTimer > 0) {
+      this.autoRematchTimer -= dt;
+      if (this.autoRematchTimer <= 0) {
+        this.startMatch();
+        return;
+      }
+    }
+
+    // 1. Phase state handling
+    if (this.phase === 'serve_ready' || (isMenuDemo && !this.shuttlePhysics.active)) {
+      const serverSlot = this.rules.getServerSlotIndex();
+      const server =
+        this.rules.servingTeam === 'near'
+          ? this.nearPlayers[serverSlot]
+          : this.farPlayers[serverSlot];
+      const hold = server.getRacketHitOrigin(1.08);
+      this.shuttlePhysics.pos.copy(hold);
+
+      if (!isMenuDemo && !isAiVsAi && this.rules.servingTeam === 'near') {
+        const queued = this.input.peekFreshShot();
+        const splitPressed = this.input.consumeSplitOrDive();
+        if (queued || splitPressed) {
+          this.input.consumeShot();
+          const shortServe = queued?.shotType === 'auto_soft' || queued?.shotType === 'drop';
+          this.executeServe(server, shortServe);
+        }
+      } else {
+        this.aiServeDelay -= dt;
+        if (this.aiServeDelay <= 0) {
+          const shortServe = this.rules.isDoubles()
+            ? Math.random() < 0.75
+            : Math.random() < 0.42;
+          this.executeServe(server, shortServe);
+        }
+      }
+    } else if (this.phase === 'point_celebration') {
+      this.phaseTimer -= dt;
+      if (this.phaseTimer <= 0) {
+        if (this.lastPointInfo?.matchWonBy) {
+          this.phase = 'match_over';
+          this.autoRematchTimer = isAiVsAi ? 4.5 : 0;
+          this.emitUIState();
+        } else if (this.lastPointInfo?.setWonBy) {
+          this.rules.startNextSet();
+          this.phase = 'serve_ready';
+          this.prepareServe(false);
+          this.showBanner(`SET ${this.rules.currentSet} START`, 'gold', 1.6);
+          this.emitUIState();
+        } else {
+          this.phase = 'serve_ready';
+          this.prepareServe(false);
+          this.emitUIState();
+        }
+      }
+    }
+
+    // 2. Step shuttle physics during live flight
+    if (this.shuttlePhysics.active) {
+      const res = this.shuttlePhysics.step(dt);
+      if (res.netCollision) {
+        this.shuttleVisuals.triggerNetRipple();
+        this.venueManager.triggerNetWave(res.netContactPos?.x ?? 0);
+        this.audio.playNetCord(res.netCollision === 'over_cord');
+        if (res.netCollision === 'over_cord') {
+          if (!isMenuDemo) {
+            this.audio.playCrowdGasp();
+            this.showBanner('NET CORD! 擦網滾過！', 'gold', 1.25);
+          }
+        } else {
+          this.netFaultPending = true;
+        }
+      }
+
+      if (res.hitFloor && res.floorPos) {
+        if (isMenuDemo) {
+          // Seamless attract loop
+          this.rules.servingTeam = this.rules.servingTeam === 'near' ? 'far' : 'near';
+          this.prepareServe(true);
+        } else {
+          this.handlePointEnd(res.floorPos.x, res.floorPos.z);
+        }
+      }
+    }
+
+    // 3. Update Players (Human + Partner AI + Opponent AI)
+    const baseMoveSpeed = 5.45 * this.roster.speedScale;
+    const allPlayers = [...this.nearPlayers, ...this.farPlayers];
+
+    // Anticipatory Split-Step Rhythm Beat: as the striker is about to contact (0.06–0.15s out),
+    // the waiting team hops into their wide low split-step so they land right on racket contact!
+    const livePred = this.shuttlePhysics.prediction;
+    if (
+      isRallyLive &&
+      this.shuttlePhysics.active &&
+      livePred &&
+      !livePred.willHitNet &&
+      this.preSplitTriggeredSeq !== this.shotSequence
+    ) {
+      const timeToContact = livePred.interceptTime - this.shuttlePhysics.flightTime;
+      if (timeToContact > 0.04 && timeToContact <= 0.14) {
+        this.preSplitTriggeredSeq = this.shotSequence;
+        const waitingTeam =
+          this.shuttlePhysics.lastHitterTeam === 'near' ? this.nearPlayers : this.farPlayers;
+        waitingTeam.forEach((p) => {
+          if (!p.isLockedInStroke() && !p.isHumanControlled) {
+            p.triggerSplitStep(false);
+          }
+        });
+      }
+    }
+
+    for (const actor of allPlayers) {
+      const teammate =
+        actor.team === 'near'
+          ? this.nearPlayers.find((p) => p !== actor) ?? null
+          : this.farPlayers.find((p) => p !== actor) ?? null;
+      const opponents = actor.team === 'near' ? this.farPlayers : this.nearPlayers;
+
+      if (actor.isHumanControlled && !isMenuDemo && this.phase === 'rally') {
+        this.updateHumanPlayer(actor, baseMoveSpeed, dt);
+      } else if (isRallyLive) {
+        this.updateAIPlayer(actor, teammate, opponents, baseMoveSpeed, dt);
+      } else {
+        actor.vel.multiplyScalar(Math.max(0, 1 - dt * 10));
+      }
+
+      // Clamp player within legal half-court apron
+      const maxW = COURT.HALF_DOUBLES_WIDTH + 1.15;
+      actor.pos.x = THREE.MathUtils.clamp(actor.pos.x, -maxW, maxW);
+      if (actor.team === 'near') {
+        actor.pos.z = THREE.MathUtils.clamp(actor.pos.z, 0.38, COURT.HALF_LENGTH + 1.25);
+      } else {
+        actor.pos.z = THREE.MathUtils.clamp(actor.pos.z, -(COURT.HALF_LENGTH + 1.25), -0.38);
+      }
+
+      // Video-accurate early pre-swing wind-up (0.88s bow-and-arrow trophy coil / backhand turn / deep lunge)!
+      const predInfo = this.shuttlePhysics.prediction;
+      if (
+        isRallyLive &&
+        this.shuttlePhysics.active &&
+        this.shuttlePhysics.lastHitterTeam !== actor.team &&
+        predInfo &&
+        !predInfo.willHitNet
+      ) {
+        const timeLeft = predInfo.interceptTime - this.shuttlePhysics.flightTime;
+        const distToIntercept = Math.hypot(
+          predInfo.interceptPoint.x - actor.pos.x,
+          predInfo.interceptPoint.z - actor.pos.z
+        );
+        if (timeLeft > -0.05 && timeLeft < 0.68 && distToIntercept < 2.75) {
+          const relX = (predInfo.interceptPoint.x - actor.pos.x) * (actor.team === 'near' ? 1 : -1);
+          const isFrontCourt = Math.abs(predInfo.interceptPoint.z) < 2.98;
+          // Front court is predominantly underhand lunge unless ball pops high above net (>= 1.82m)!
+          if (isFrontCourt && predInfo.interceptPoint.y < 1.82) {
+            actor.setApproachPrep('lunge', relX < -0.2 ? -1 : 1);
+          } else if (predInfo.interceptPoint.y >= 1.50 || (!isFrontCourt && predInfo.peakY > 3.0)) {
+            if (relX < -0.35) {
+              actor.setApproachPrep('backhand', -1);
+            } else {
+              actor.setApproachPrep('overhead', 1);
+            }
+          } else {
+            actor.setApproachPrep('lunge', relX < -0.2 ? -1 : 1);
+          }
+        } else {
+          actor.setApproachPrep('none');
+        }
+      } else {
+        actor.setApproachPrep('none');
+      }
+
+      const { shouldPant, steppedFoot, dustType } = actor.update(dt, isRallyLive);
+      if (steppedFoot && !isMenuDemo && this.footstepCooldown <= 0) {
+        this.audio.playFootstep(actor.team === 'near');
+        this.footstepCooldown = 0.09;
+      }
+      if (dustType !== 'none') {
+        this.shuttleVisuals.spawnFootDust(
+          actor.pos.x,
+          actor.pos.z,
+          dustType,
+          actor.vel.x,
+          actor.vel.z
+        );
+        if (
+          (dustType === 'brake' || dustType === 'lunge') &&
+          !isMenuDemo &&
+          this.squeakCooldown <= 0
+        ) {
+          this.audio.playShoeSqueak();
+          this.squeakCooldown = 0.34;
+        }
+      }
+      if (
+        shouldPant &&
+        !isMenuDemo &&
+        (actor.isHumanControlled || (isAiVsAi && actor.team === 'near' && actor.slotIndex === 0))
+      ) {
+        const intensity = Math.max(0, 1 - actor.stamina / 40);
+        this.audio.playPant(intensity);
+      }
+    }
+
+    // 4. Update Venue, Camera, and Shuttle Visuals
+    this.venueManager.update(dt, this.elapsed, this.shuttlePhysics.pos);
+
+    const focusPlayer = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
+    this.dynamicCam.update({
+      dt,
+      phase: this.phase,
+      rallyCount: this.rules.rallyCount,
+      shuttlePos: this.shuttlePhysics.pos,
+      focusPlayerPos: focusPlayer.pos,
+      elapsed: this.elapsed,
+      isPortrait45: this.config.showcase45,
+    });
+
+    const pred = this.shuttlePhysics.prediction;
+    const showLanding =
+      !isMenuDemo &&
+      !isAiVsAi &&
+      !this.config.cinematicHud &&
+      this.shuttlePhysics.active &&
+      this.shuttlePhysics.lastHitterTeam === 'far' &&
+      pred !== null &&
+      !pred.willHitNet;
+
+    const showAim =
+      !isMenuDemo &&
+      !isAiVsAi &&
+      !this.config.cinematicHud &&
+      (this.phase === 'rally' || this.phase === 'serve_ready') &&
+      this.config.controlMode !== 'keyboard' &&
+      this.input.hasPointerMoved;
+
+    this.shuttleVisuals.update({
+      dt,
+      pos: this.shuttlePhysics.pos,
+      vel: this.shuttlePhysics.vel,
+      trail: this.shuttlePhysics.trail,
+      active: this.shuttlePhysics.active,
+      isTumbling: this.shuttlePhysics.isTumbling,
+      lastShotType: this.shuttlePhysics.lastShotType,
+      showLandingRing: showLanding,
+      landX: pred ? pred.interceptPoint.x : 0,
+      landZ: pred ? pred.interceptPoint.z : 3.5,
+      timeToLand: pred ? Math.max(0, pred.interceptTime - this.shuttlePhysics.flightTime) : 0.5,
+      showAimReticle: showAim,
+      aimX: this.input.mouseAimWorld.x,
+      aimZ: this.input.mouseAimWorld.z,
+      cameraPos: this.dynamicCam.camera.position,
+    });
+
+    // Periodic UI sync for smooth stamina bar
+    this.uiEmitAccum += dt;
+    if (this.uiEmitAccum >= 0.08) {
+      this.uiEmitAccum = 0;
+      this.emitUIState();
+    }
+  }
+
+  private updateHumanPlayer(actor: ProceduralCharacter, baseMoveSpeed: number, dt: number): void {
+    const moveVec = this.input.getMoveVector();
+    let desiredVx = 0;
+    let desiredVz = 0;
+    const maxSpeed = baseMoveSpeed * actor.getSpeedMultiplier();
+
+    if (this.config.controlMode === 'mouse' && moveVec.x === 0 && moveVec.z === 0) {
+      // Pure mouse auto-footwork: guides character smoothly toward shuttle intercept or base recovery!
+      let targetX = 0;
+      let targetZ = 3.85;
+      const pred = this.shuttlePhysics.prediction;
+      if (this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === 'far' && pred && !pred.willHitNet) {
+        targetX = pred.interceptPoint.x;
+        targetZ = Math.max(0.45, pred.interceptPoint.z);
+      } else if (this.input.mouseCourtRaw.z > 0.3) {
+        targetX = THREE.MathUtils.clamp(this.input.mouseCourtRaw.x, -3.2, 3.2);
+        targetZ = THREE.MathUtils.clamp(this.input.mouseCourtRaw.z, 0.5, 6.6);
+      }
+      const dx = targetX - actor.pos.x;
+      const dz = targetZ - actor.pos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 0.14) {
+        const sp = Math.min(maxSpeed, dist * 5.2);
+        desiredVx = (dx / dist) * sp;
+        desiredVz = (dz / dist) * sp;
+      }
+    } else {
+      desiredVx = moveVec.x * maxSpeed;
+      desiredVz = moveVec.z * maxSpeed;
+    }
+
+    // Play sharp court squeak on rapid direction reversal
+    if (
+      this.squeakCooldown <= 0 &&
+      actor.vel.lengthSq() > 6 &&
+      desiredVx * actor.vel.x + desiredVz * actor.vel.z < -4
+    ) {
+      this.audio.playShoeSqueak();
+      this.squeakCooldown = 0.45;
+    }
+
+    if (actor.animState !== 'dive') {
+      const accel = 1 - Math.exp(-dt * 14);
+      actor.vel.x += (desiredVx - actor.vel.x) * accel;
+      actor.vel.z += (desiredVz - actor.vel.z) * accel;
+      actor.pos.x += actor.vel.x * dt;
+      actor.pos.z += actor.vel.z * dt;
+    }
+
+    // Evaluate Split-Step / Dive Save / Shot Input
+    const shuttleIncoming = this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === 'far';
+    const distXZ = Math.hypot(
+      this.shuttlePhysics.pos.x - actor.pos.x,
+      this.shuttlePhysics.pos.z - actor.pos.z
+    );
+    const shuttleY = this.shuttlePhysics.pos.y;
+    const shuttleOnNearSide = this.shuttlePhysics.pos.z > -0.15;
+
+    const splitOrDive = this.input.consumeSplitOrDive();
+    if (splitOrDive) {
+      // If shuttle is dropping out of normal reach -> full-body Diving Save!
+      if (
+        shuttleIncoming &&
+        shuttleOnNearSide &&
+        actor.diveCooldown <= 0 &&
+        actor.hitCooldown <= 0 &&
+        distXZ > 1.25 &&
+        distXZ <= 2.65 &&
+        shuttleY >= 0.22 &&
+        shuttleY <= 1.55
+      ) {
+        const aim = this.computeHumanAimTarget(actor, 'lift', moveVec);
+        this.executeShot({
+          actor,
+          shotType: actor.pos.z < 2.6 ? 'net' : 'lift',
+          targetX: aim.x,
+          targetZ: actor.pos.z < 2.6 ? -1.15 : -5.6,
+          isJumpSmash: false,
+          isDive: true,
+        });
+        return;
+      }
+      // If shuttle is high overhead & close -> Jump Smash!
+      if (
+        shuttleIncoming &&
+        shuttleOnNearSide &&
+        actor.hitCooldown <= 0 &&
+        distXZ <= 1.55 &&
+        shuttleY >= 1.78
+      ) {
+        const aim = this.computeHumanAimTarget(actor, 'smash', moveVec);
+        this.executeShot({
+          actor,
+          shotType: 'smash',
+          targetX: aim.x,
+          targetZ: aim.z,
+          isJumpSmash: true,
+          isDive: false,
+        });
+        return;
+      }
+      // Otherwise -> Rhythmic Split-Step footwork burst!
+      // Nailing Space/Shift within ±0.26s of opponent contact triggers PERFECT SPLIT-STEP!
+      const pred = this.shuttlePhysics.prediction;
+      const preBeat =
+        this.shuttlePhysics.active &&
+        this.shuttlePhysics.lastHitterTeam === 'near' &&
+        pred !== null &&
+        pred.interceptTime - this.shuttlePhysics.flightTime < 0.24;
+      const postBeat = this.elapsed - this.lastOpponentHitTime <= 0.26;
+      const isPerfectBeat = preBeat || postBeat;
+
+      if (actor.triggerSplitStep()) {
+        if (isPerfectBeat) {
+          actor.splitStepBoostTimer = 0.52;
+          this.audio.playSplitStep(true);
+          this.shuttleVisuals.spawnSplitPulse(actor.pos.x, actor.pos.z, true);
+          this.showBanner('PERFECT SPLIT-STEP! 節奏啟動', 'emerald', 0.75);
+        } else {
+          this.audio.playSplitStep(false);
+          this.audio.playShoeSqueak();
+          this.shuttleVisuals.spawnSplitPulse(actor.pos.x, actor.pos.z, false);
+        }
+      }
+    }
+
+    // Check buffered shot commands (Left/Right Click or J/K/L/U)
+    const queued = this.input.peekFreshShot();
+    if (queued && shuttleIncoming && shuttleOnNearSide && actor.hitCooldown <= 0) {
+      if (distXZ <= 1.58 && shuttleY >= 0.22 && shuttleY <= 2.95) {
+        this.input.consumeShot();
+        const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, shuttleY);
+        const aim = this.computeHumanAimTarget(actor, resolved.shotType, moveVec);
+        this.executeShot({
+          actor,
+          shotType: resolved.shotType,
+          targetX: aim.x,
+          targetZ: aim.z,
+          isJumpSmash: resolved.isJumpSmash,
+          isDive: false,
+        });
+      } else if (
+        actor.diveCooldown <= 0 &&
+        distXZ > 1.58 &&
+        distXZ <= 2.45 &&
+        shuttleY >= 0.20 &&
+        shuttleY <= 1.38
+      ) {
+        // Automatic dramatic diving save when reaching desperately for a low drop/smash!
+        this.input.consumeShot();
+        const aim = this.computeHumanAimTarget(actor, 'lift', moveVec);
+        this.executeShot({
+          actor,
+          shotType: actor.pos.z < 2.6 ? 'net' : 'lift',
+          targetX: aim.x,
+          targetZ: actor.pos.z < 2.6 ? -1.15 : -5.6,
+          isJumpSmash: false,
+          isDive: true,
+        });
+      }
+    }
+  }
+
+  private resolveHumanShotType(
+    actor: ProceduralCharacter,
+    cmd: ShotType | 'auto_attack' | 'auto_soft',
+    wantsJump: boolean,
+    shuttleY: number
+  ): { shotType: ShotType; isJumpSmash: boolean } {
+    const isFrontCourt = actor.pos.z < 2.98;
+
+    // Front court below net-kill height is authentically underhand (下手放網 / 勾對角 / 下手挑球 / 推後場)!
+    if (isFrontCourt && shuttleY < 1.85) {
+      if (cmd === 'auto_soft' || cmd === 'drop' || cmd === 'net') {
+        return { shotType: 'net', isJumpSmash: false };
+      }
+      if (cmd === 'auto_attack') {
+        const aimDepth = Math.abs(this.input.mouseAimWorld.z);
+        if (aimDepth < 2.3) return { shotType: 'net', isJumpSmash: false };
+        if (aimDepth < 4.7 && shuttleY >= 1.2) return { shotType: 'drive', isJumpSmash: false };
+        return { shotType: 'lift', isJumpSmash: false };
+      }
+      if (cmd === 'smash') {
+        return { shotType: shuttleY >= 1.45 ? 'drive' : 'lift', isJumpSmash: false };
+      }
+      if (cmd === 'clear') {
+        return { shotType: 'lift', isJumpSmash: false };
+      }
+      return { shotType: cmd, isJumpSmash: false };
+    }
+
+    if (cmd === 'auto_attack') {
+      const aimDepth = Math.abs(this.input.mouseAimWorld.z);
+      if (shuttleY >= 1.82 && aimDepth < 5.15 && actor.pos.z < 5.5) {
+        return { shotType: 'smash', isJumpSmash: wantsJump || (shuttleY >= 2.18 && actor.stamina > 35) };
+      }
+      if (shuttleY >= 1.55 && aimDepth >= 5.15) {
+        return { shotType: 'clear', isJumpSmash: false };
+      }
+      if (shuttleY >= 1.15 && shuttleY < 1.82) {
+        return { shotType: aimDepth < 4.7 ? 'drive' : 'clear', isJumpSmash: false };
+      }
+      return { shotType: 'lift', isJumpSmash: false };
+    }
+
+    if (cmd === 'auto_soft') {
+      if (actor.pos.z < 2.98 && shuttleY < 1.85) {
+        return { shotType: 'net', isJumpSmash: false };
+      }
+      return { shotType: 'drop', isJumpSmash: false };
+    }
+
+    // Explicit Keyboard Shot Keys (J/K/L/U)
+    if (cmd === 'smash') {
+      if (shuttleY < 1.45) {
+        return { shotType: 'drive', isJumpSmash: false };
+      }
+      return { shotType: 'smash', isJumpSmash: wantsJump || (shuttleY >= 2.1 && actor.stamina > 35) };
+    }
+    if (cmd === 'drop' && actor.pos.z < 2.98 && shuttleY < 1.85) {
+      return { shotType: 'net', isJumpSmash: false };
+    }
+    return { shotType: cmd, isJumpSmash: false };
+  }
+
+  private computeHumanAimTarget(
+    actor: ProceduralCharacter,
+    shotType: ShotType,
+    moveVec: { x: number; z: number }
+  ): { x: number; z: number } {
+    const doubles = this.rules.isDoubles();
+    const halfW = doubles ? COURT.HALF_DOUBLES_WIDTH - 0.24 : COURT.HALF_SINGLES_WIDTH - 0.22;
+
+    if (this.config.controlMode !== 'keyboard' && this.input.hasPointerMoved) {
+      const x = THREE.MathUtils.clamp(this.input.mouseAimWorld.x, -halfW, halfW);
+      let z = this.input.mouseAimWorld.z;
+      // Keep shot depths physically sensible for each shot type
+      if (shotType === 'net') z = THREE.MathUtils.clamp(z, -1.65, -0.62);
+      else if (shotType === 'drop') z = THREE.MathUtils.clamp(z, -2.55, -1.05);
+      else if (shotType === 'smash') z = THREE.MathUtils.clamp(z, -5.2, -2.25);
+      else if (shotType === 'clear' || shotType === 'lift') z = THREE.MathUtils.clamp(z, -6.35, -4.95);
+      else if (shotType === 'drive') z = THREE.MathUtils.clamp(z, -5.5, -3.1);
+      return { x, z };
+    }
+
+    // Pure keyboard directional aiming
+    const aimX = THREE.MathUtils.clamp(
+      moveVec.x !== 0 ? moveVec.x * halfW * 0.86 : -actor.pos.x * 0.35 + (Math.random() - 0.5) * 0.8,
+      -halfW,
+      halfW
+    );
+    let aimZ = -5.65;
+    switch (shotType) {
+      case 'net':
+        aimZ = -0.95;
+        break;
+      case 'drop':
+        aimZ = -1.65;
+        break;
+      case 'smash':
+        aimZ = moveVec.z < 0 ? -3.2 : -4.3;
+        break;
+      case 'drive':
+        aimZ = -4.4;
+        break;
+      case 'clear':
+      case 'lift':
+        aimZ = -5.95;
+        break;
+    }
+    return { x: aimX, z: aimZ };
+  }
+
+  private updateAIPlayer(
+    actor: ProceduralCharacter,
+    teammate: ProceduralCharacter | null,
+    opponents: ProceduralCharacter[],
+    baseMoveSpeed: number,
+    dt: number
+  ): void {
+    const decision = this.ai.computeDecision({
+      actor,
+      teammate,
+      opponents,
+      shuttle: this.shuttlePhysics,
+      isDoubles: this.rules.isDoubles(),
+      difficulty: this.config.difficulty,
+      baseSpeed: baseMoveSpeed,
+      dt,
+    });
+
+    const aiSpeed =
+      baseMoveSpeed *
+      actor.getSpeedMultiplier() *
+      this.ai.getSpeedMultiplier(
+        this.config.difficulty,
+        actor.team === 'near' && Boolean(teammate?.isHumanControlled)
+      );
+
+    if (actor.animState !== 'dive') {
+      const dx = decision.moveTargetX - actor.pos.x;
+      const dz = decision.moveTargetZ - actor.pos.z;
+      const dist = Math.hypot(dx, dz);
+      const desiredVx = dist > 0.12 ? (dx / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
+      const desiredVz = dist > 0.12 ? (dz / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
+
+      const accel = 1 - Math.exp(-dt * 11.5);
+      actor.vel.x += (desiredVx - actor.vel.x) * accel;
+      actor.vel.z += (desiredVz - actor.vel.z) * accel;
+      actor.pos.x += actor.vel.x * dt;
+      actor.pos.z += actor.vel.z * dt;
+    }
+
+    if (decision.wantsShot) {
+      this.executeShot({
+        actor,
+        shotType: decision.shotType,
+        targetX: decision.aimX,
+        targetZ: decision.aimZ,
+        isJumpSmash: decision.isJumpSmash,
+        isDive: decision.wantsDive,
+      });
+    }
+  }
+
+  private handlePointEnd(landX: number, landZ: number): void {
+    const info = this.rules.evaluateLanding(
+      landX,
+      landZ,
+      this.shuttlePhysics.lastHitterTeam,
+      this.netFaultPending,
+      this.shuttlePhysics.netCordTouched
+    );
+    this.lastPointInfo = info;
+
+    const snap = this.rules.getSnapshot();
+    this.venueManager.updateScoreboards(snap.nearPoints, snap.farPoints, snap.nearSets, snap.farSets);
+
+    // Trigger winner fist-pump, beaten defender dive-miss or dejected pose, coach celebration, & crowd wave!
+    const winners = info.winner === 'near' ? this.nearPlayers : this.farPlayers;
+    const losers = info.winner === 'near' ? this.farPlayers : this.nearPlayers;
+    winners.forEach((p) => p.triggerCelebration(true));
+    losers.forEach((p) => {
+      const dist = Math.hypot(landX - p.pos.x, landZ - p.pos.z);
+      if (info.reason === 'in' && dist > 0.7 && dist < 3.1 && p.animState !== 'dive') {
+        p.triggerDive(landX - p.pos.x, landZ - p.pos.z, undefined, true);
+      } else {
+        p.triggerCelebration(false);
+      }
+    });
+    this.venueManager.triggerCelebration(info.winner);
+
+    this.audio.playPointChime(info.winner === 'near');
+    this.audio.playCrowdCheer(info.rallyLength >= 6 || info.isMatchPoint || info.wasNetCord);
+
+    const isAiVsAi = this.config.controlMode === 'ai_vs_ai';
+    const winnerName =
+      info.winner === 'near' ? this.roster.nearTeamLabel : this.roster.farTeamLabel;
+
+    // Broadcast callout banner
+    const reasonText =
+      info.reason === 'out'
+        ? 'OUT 界外'
+        : info.reason === 'net'
+          ? 'NET 掛網'
+          : info.reason === 'service_fault'
+            ? 'FAULT 發球失誤'
+            : info.wasNetCord
+              ? 'NET CORD WINNER!'
+              : 'POINT 得分';
+
+    if (info.matchWonBy) {
+      this.showBanner(
+        isAiVsAi
+          ? `CHAMPION · ${winnerName} 奪冠！`
+          : info.matchWonBy === 'near'
+            ? 'CHAMPION! 贏得比賽！'
+            : 'MATCH OVER 對手獲勝',
+        info.matchWonBy === 'near' ? 'gold' : isAiVsAi ? 'sky' : 'crimson',
+        3.2
+      );
+    } else if (info.setWonBy) {
+      this.showBanner(
+        isAiVsAi
+          ? `SET WON · ${winnerName} 拿下本局`
+          : info.setWonBy === 'near'
+            ? 'SET WON 拿下本局！'
+            : 'SET LOST 失掉本局',
+        info.setWonBy === 'near' ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
+        2.4
+      );
+    } else {
+      const prefix = isAiVsAi
+        ? `${winnerName} · `
+        : info.winner === 'near'
+          ? 'YOU · '
+          : 'OPP · ';
+      const gp = info.isMatchPoint ? ' — MATCH POINT!' : info.isGamePoint ? ' — GAME POINT!' : '';
+      this.showBanner(
+        `${prefix}${reasonText}${gp}`,
+        info.winner === 'near' ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
+        2.0
+      );
+    }
+
+    this.phase = 'point_celebration';
+    this.phaseTimer = info.setWonBy ? 2.5 : 1.95;
+    this.emitUIState();
+  }
+
+  private showBanner(text: string, accent: GameUIState['lastBannerAccent'], duration: number): void {
+    this.lastBannerText = text;
+    this.lastBannerAccent = accent;
+    this.bannerTimer = duration;
+  }
+
+  private emitUIState(): void {
+    const controlled = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
+    const partner = this.nearPlayers.length > 1 ? this.nearPlayers[this.controlledNearIndex === 0 ? 1 : 0] : null;
+    this.uiCallback({
+      phase: this.phase,
+      config: { ...this.config },
+      score: this.rules.getSnapshot(),
+      nearTeamLabel: this.roster.nearTeamLabel,
+      farTeamLabel: this.roster.farTeamLabel,
+      playerStamina: controlled ? controlled.stamina : 100,
+      partnerStamina: partner ? partner.stamina : null,
+      controlledPlayerName: controlled ? controlled.palette.name : '',
+      lastBannerText: this.lastBannerText,
+      lastBannerAccent: this.lastBannerAccent,
+      lastShotInfo: this.lastShotInfo,
+      canHumanServe:
+        this.phase === 'serve_ready' &&
+        this.rules.servingTeam === 'near' &&
+        this.config.controlMode !== 'ai_vs_ai',
+      isPaused: this.isPaused,
+      lastPointInfo: this.lastPointInfo,
+    });
+  }
+
+  public destroy(): void {
+    cancelAnimationFrame(this.rafId);
+    window.removeEventListener('resize', this.handleResize);
+    this.input.dispose();
+    this.renderer.dispose();
+  }
+}
