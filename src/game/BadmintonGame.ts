@@ -27,6 +27,12 @@ import { DynamicCamera } from '../camera/DynamicCamera';
 import { InputManager } from '../input/InputManager';
 import { RealismStats } from '../debug/RealismStats';
 import { DEFAULT_REALISM, getBaseStrokeSpeed } from '../engine/RealismProfile';
+import {
+  LUNGE_RECOIL_SPEED,
+  approachSpeed,
+  getMoveLimits,
+  stepVelocity,
+} from '../engine/MovementModel';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -120,7 +126,6 @@ export class BadmintonGame {
   private footstepCooldown = 0;
   private hitStopTimer = 0;
   private lastOpponentHitTime = -99;
-  private preSplitTriggeredSeq = -1;
   private lastShotWasBlackFlash = false;
   private lastHumanControlMode: Exclude<ControlMode, 'ai_vs_ai'> = 'hybrid';
   private autoRematchTimer = 0;
@@ -654,9 +659,12 @@ export class BadmintonGame {
     // Receiving team lands their rhythmic split-step right on contact beat!
     const defenders = actor.team === 'near' ? this.farPlayers : this.nearPlayers;
     let triggeredAnySplit = false;
+    const ip = this.shuttlePhysics.prediction?.interceptPoint;
     defenders.forEach((p) => {
       if (!p.isLockedInStroke() && p.animState !== 'split_step') {
-        if (p.triggerSplitStep(false)) {
+        const dx = ip ? ip.x - p.pos.x : 0;
+        const dz = ip ? ip.z - p.pos.z : 0;
+        if (p.triggerSplitStep(false, dx, dz)) {
           triggeredAnySplit = true;
         }
       }
@@ -919,33 +927,8 @@ export class BadmintonGame {
     const baseMoveSpeed = 5.45 * this.roster.speedScale;
     const allPlayers = [...this.nearPlayers, ...this.farPlayers];
 
-    // Anticipatory Split-Step Rhythm Beat: as the striker is about to contact (0.06–0.15s out),
-    // the waiting team hops into their wide low split-step so they land right on racket contact!
-    const livePred = this.shuttlePhysics.prediction;
-    if (
-      isRallyLive &&
-      this.shuttlePhysics.active &&
-      livePred &&
-      !livePred.willHitNet &&
-      this.preSplitTriggeredSeq !== this.shotSequence
-    ) {
-      // Use the receiver's scheduled contact if one exists (that is when the racket really meets the shuttle)
-      let contactT = livePred.interceptTime;
-      for (const [id, sh] of this.scheduledHits) {
-        if (sh.seq === this.shotSequence && !id.startsWith(this.shuttlePhysics.lastHitterTeam)) contactT = sh.contactT;
-      }
-      const timeToContact = contactT - this.shuttlePhysics.flightTime;
-      if (timeToContact > 0.04 && timeToContact <= 0.14) {
-        this.preSplitTriggeredSeq = this.shotSequence;
-        const waitingTeam =
-          this.shuttlePhysics.lastHitterTeam === 'near' ? this.nearPlayers : this.farPlayers;
-        waitingTeam.forEach((p) => {
-          if (!p.isLockedInStroke() && !p.isHumanControlled) {
-            p.triggerSplitStep(false);
-          }
-        });
-      }
-    }
+    // Split steps are triggered on the opponent's racket contact (executeShot / executeServe): elite players
+    // leave the ground ~15-35 ms after the opponent's contact and land with the direction already read.
 
     for (const actor of allPlayers) {
       const teammate =
@@ -1102,7 +1085,9 @@ export class BadmintonGame {
     const moveVec = this.input.getMoveVector();
     let desiredVx = 0;
     let desiredVz = 0;
-    const maxSpeed = baseMoveSpeed * actor.getSpeedMultiplier();
+    void baseMoveSpeed;
+    const limits = getMoveLimits(actor, this.config.realism ?? DEFAULT_REALISM, this.roster.speedScale);
+    const maxSpeed = limits.vmax;
 
     if (this.config.controlMode === 'mouse' && moveVec.x === 0 && moveVec.z === 0) {
       // Pure mouse auto-footwork: guides character smoothly toward shuttle intercept or base recovery!
@@ -1120,7 +1105,7 @@ export class BadmintonGame {
       const dz = targetZ - actor.pos.z;
       const dist = Math.hypot(dx, dz);
       if (dist > 0.14) {
-        const sp = Math.min(maxSpeed, dist * 5.2);
+        const sp = approachSpeed(dist, limits);
         desiredVx = (dx / dist) * sp;
         desiredVz = (dz / dist) * sp;
       }
@@ -1142,13 +1127,10 @@ export class BadmintonGame {
     if (actor.animState !== 'dive') {
       // Assist human player with crisp backward push-off recoil hop out of a front-court lunge unless holding forward!
       if (actor.lungeRecoilTimer > 0 && moveVec.z >= -0.15) {
-        const recoilSpeed = baseMoveSpeed * 1.15;
-        desiredVx = actor.lungeRecoilDir.x * recoilSpeed * 0.7 + desiredVx * 0.35;
-        desiredVz = actor.lungeRecoilDir.y * recoilSpeed;
+        desiredVx = actor.lungeRecoilDir.x * LUNGE_RECOIL_SPEED * 0.7 + desiredVx * 0.35;
+        desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
       }
-      const accel = 1 - Math.exp(-dt * (actor.lungeRecoilTimer > 0 ? 18 : 14));
-      actor.vel.x += (desiredVx - actor.vel.x) * accel;
-      actor.vel.z += (desiredVz - actor.vel.z) * accel;
+      stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
     }
@@ -1494,6 +1476,16 @@ export class BadmintonGame {
     baseMoveSpeed: number,
     dt: number
   ): void {
+    void baseMoveSpeed;
+    const limits = getMoveLimits(
+      actor,
+      this.config.realism ?? DEFAULT_REALISM,
+      this.roster.speedScale *
+        this.ai.getSpeedMultiplier(
+          this.config.difficulty,
+          actor.team === 'near' && Boolean(teammate?.isHumanControlled)
+        )
+    );
     const decision = this.ai.computeDecision({
       actor,
       teammate,
@@ -1501,35 +1493,25 @@ export class BadmintonGame {
       shuttle: this.shuttlePhysics,
       isDoubles: this.rules.isDoubles(),
       difficulty: this.config.difficulty,
-      baseSpeed: baseMoveSpeed,
+      moveLimits: limits,
       dt,
     });
-
-    const aiSpeed =
-      baseMoveSpeed *
-      actor.getSpeedMultiplier() *
-      this.ai.getSpeedMultiplier(
-        this.config.difficulty,
-        actor.team === 'near' && Boolean(teammate?.isHumanControlled)
-      );
 
     if (actor.animState !== 'dive') {
       const dx = decision.moveTargetX - actor.pos.x;
       const dz = decision.moveTargetZ - actor.pos.z;
       const dist = Math.hypot(dx, dz);
-      let desiredVx = dist > 0.12 ? (dx / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
-      let desiredVz = dist > 0.12 ? (dz / dist) * Math.min(aiSpeed, dist * 5.4) : 0;
+      const sp = dist > 0.08 ? approachSpeed(dist, limits) : 0;
+      let desiredVx = dist > 0.08 ? (dx / dist) * sp : 0;
+      let desiredVz = dist > 0.08 ? (dz / dist) * sp : 0;
 
-      // Explosive backward push-off recoil hop out of a deep front-court lunge (~1.0m single bounce back to center!)
+      // Push back out of a deep front-court lunge (~2.3 m/s), then the normal recovery steps take over
       if (actor.lungeRecoilTimer > 0) {
-        const recoilSpeed = baseMoveSpeed * 1.22;
-        desiredVx = actor.lungeRecoilDir.x * recoilSpeed;
-        desiredVz = actor.lungeRecoilDir.y * recoilSpeed;
+        desiredVx = actor.lungeRecoilDir.x * LUNGE_RECOIL_SPEED;
+        desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
       }
 
-      const accel = 1 - Math.exp(-dt * (actor.lungeRecoilTimer > 0 ? 18 : 12.5));
-      actor.vel.x += (desiredVx - actor.vel.x) * accel;
-      actor.vel.z += (desiredVz - actor.vel.z) * accel;
+      stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
     }

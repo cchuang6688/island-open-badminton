@@ -3,8 +3,7 @@ import { Difficulty, HitQuality, ShotType, TeamSide } from '../types';
 import { COURT } from '../engine/CourtConstants';
 import { ShuttlePhysics } from '../engine/ShuttlePhysics';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
-import { getMoveLimits } from '../engine/MovementModel';
-import { timeToCover } from '../engine/MovementModel';
+import { MoveLimits, timeToCover } from '../engine/MovementModel';
 
 /** A stroke the AI commits to ahead of contact (the swing starts `lead` seconds before contactT) */
 export interface PlannedStroke {
@@ -52,24 +51,24 @@ interface DifficultyProfile {
 
 const DIFFICULTY_PROFILES: Record<Difficulty, DifficultyProfile> = {
   rookie: {
-    speedMult: 0.78,
-    reactionDelay: 0.24,
+    speedMult: 0.82,
+    reactionDelay: 0.17,
     aimError: 0.55,
     smashChance: 0.22,
     diveChance: 0.18,
     tacticalSmartness: 0.4,
   },
   club: {
-    speedMult: 0.94,
-    reactionDelay: 0.13,
+    speedMult: 0.95,
+    reactionDelay: 0.09,
     aimError: 0.26,
     smashChance: 0.52,
     diveChance: 0.45,
     tacticalSmartness: 0.74,
   },
   open: {
-    speedMult: 1.07,
-    reactionDelay: 0.055,
+    speedMult: 1.04,
+    reactionDelay: 0.05,
     aimError: 0.11,
     smashChance: 0.74,
     diveChance: 0.72,
@@ -131,12 +130,13 @@ export class BadmintonAI {
       }
     }
 
-    // Slightly tighter reaction on fast flat exchanges / net duels so rhythm stays snappy!
-    const rhythmScale =
-      shotType === 'drive' ? 0.62 : shotType === 'net' ? 0.78 : shotType === 'smash' ? 0.72 : 1.0;
-    const baseDelay = DIFFICULTY_PROFILES[difficulty].reactionDelay * rhythmScale;
+    // First step after the opponent's contact = split-step landing (~0.15 s) + a skill-dependent read time.
+    // Elite players leave the ground for the first step ~0.25 s after the opponent's contact.
+    // Fast flat shots are read a little quicker (they are anticipated from the racket preparation).
+    const rhythmScale = shotType === 'drive' || shotType === 'smash' ? 0.75 : 1.0;
+    const readTime = DIFFICULTY_PROFILES[difficulty].reactionDelay * rhythmScale;
     for (const id of playerIds) {
-      this.reactionTimers.set(id, baseDelay * (0.72 + Math.random() * 0.45));
+      this.reactionTimers.set(id, 0.15 + readTime * (0.72 + Math.random() * 0.45));
     }
   }
 
@@ -147,10 +147,11 @@ export class BadmintonAI {
     shuttle: ShuttlePhysics;
     isDoubles: boolean;
     difficulty: Difficulty;
-    baseSpeed: number;
+    /** Current movement limits (already include skill, discipline and stamina scaling) */
+    moveLimits: MoveLimits;
     dt: number;
   }): AIDecision {
-    const { actor, teammate, opponents, shuttle, isDoubles, difficulty, dt, baseSpeed } = params;
+    const { actor, teammate, opponents, shuttle, isDoubles, difficulty, dt, moveLimits } = params;
     const isAssistingHuman = actor.team === 'near' && Boolean(teammate?.isHumanControlled);
     const effectiveDiff: Difficulty =
       isAssistingHuman && difficulty === 'rookie' ? 'club' : difficulty;
@@ -266,8 +267,7 @@ export class BadmintonAI {
 
     // Contact-timed stroke planning: pick the contact point on the predicted trajectory, run there,
     // and commit to the swing `lead` seconds ahead so the racket meets the shuttle on the beat.
-    const moveSpeed = baseSpeed * actor.getSpeedMultiplier() * profile.speedMult;
-    const plan = this.updateContactPlan(actor, shuttle, moveSpeed, signZ, homeX, homeZ);
+    const plan = this.updateContactPlan(actor, shuttle, moveLimits, signZ, homeX, homeZ);
     if (plan) {
       const ttc = plan.t - shuttle.flightTime;
       let beginStroke: PlannedStroke | undefined;
@@ -425,7 +425,7 @@ export class BadmintonAI {
   private updateContactPlan(
     actor: ProceduralCharacter,
     shuttle: ShuttlePhysics,
-    moveSpeed: number,
+    limits: MoveLimits,
     signZ: number,
     homeX: number,
     homeZ: number
@@ -440,8 +440,7 @@ export class BadmintonAI {
     const canJump = actor.stamina > 34;
     const capY = existing && existing.seq === this.lastShotSeq ? existing.maxY : 99;
     const topReach = Math.min(capY, standReach + (canJump ? actor.getJumpHeight() : 0));
-    const limits = { ...getMoveLimits(actor), vmax: Math.min(getMoveLimits(actor).vmax, moveSpeed) };
-    const startDelay = 0.06; // first-step latency left after the split-step / reaction gate
+    const startDelay = 0.04; // residual first-step latency after the split-step landing / reaction gate
 
     let chosen: { t: number; x: number; y: number; z: number } | null = null;
     let bestScore = -Infinity;

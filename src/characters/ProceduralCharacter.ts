@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
+import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
 
 export type AnimState =
   | 'idle'
@@ -198,6 +199,7 @@ export class ProceduralCharacter {
   public stamina = 100;
   public isHumanControlled = false;
   public splitStepBoostTimer = 0;
+  private splitCooldown = 0;
   public diveCooldown = 0;
   public hitCooldown = 0;
 
@@ -727,10 +729,9 @@ export class ProceduralCharacter {
     (this.selectionRing.material as THREE.MeshBasicMaterial).color.setHex(color);
   }
 
+  /** Top-speed factor from fatigue only (split timing now sharpens the first step instead of top speed) */
   public getSpeedMultiplier(): number {
-    const staminaFactor = 0.78 + 0.22 * Math.min(1, this.stamina / 65);
-    const splitBonus = this.splitStepBoostTimer > 0 ? 1.25 : 1.0;
-    return staminaFactor * splitBonus * this.getStepImpulseMultiplier();
+    return 0.78 + 0.22 * Math.min(1, this.stamina / 65);
   }
 
   /**
@@ -867,30 +868,52 @@ export class ProceduralCharacter {
     }
   }
 
-  public triggerSplitStep(drain = true): boolean {
-    if (this.isLockedInStroke() || this.splitStepBoostTimer > 0.1) return false;
-    this.splitStepBoostTimer = 0.42;
+  /**
+   * Split step: hop right on the opponent's contact (~130 ms in the air) and land wide (~0.5 x stature).
+   * When the shuttle's direction is already known, land asymmetrically: the foot AWAY from the
+   * movement direction lands first and loads (it pushes), the other foot lands a beat later,
+   * already turned/shifted toward the target (Hsueh; PLoS ONE split-step study).
+   */
+  public triggerSplitStep(drain = true, moveDirX = 0, moveDirZ = 0): boolean {
+    if (this.isLockedInStroke() || this.splitCooldown > 0) return false;
+    this.splitCooldown = 0.3;
+    this.splitStepBoostTimer = 0.45; // first-step acceleration window after landing
     if (drain) this.drainStamina(2.5);
     this.animState = 'split_step';
     this.animTimer = 0;
-    this.animDuration = 0.24;
+    this.animDuration = 0.2;
     this.pendingDust = 'step';
 
-    // Synchronized two-foot outward hop landing wide beyond shoulder width!
     const baseYaw = this.team === 'near' ? Math.PI : 0;
     const charLeftX = Math.cos(baseYaw);
     const charLeftZ = -Math.sin(baseYaw);
+    const halfWidth = this.getStature() * 0.25;
+    const dirLen = Math.hypot(moveDirX, moveDirZ);
+    // +1 = moving toward the character's left, -1 = toward the right, 0 = unknown
+    const lateral = dirLen > 0.2 ? (moveDirX * charLeftX + moveDirZ * charLeftZ) / dirLen : 0;
+    const shiftX = dirLen > 0.2 ? (moveDirX / dirLen) * 0.12 : 0;
+    const shiftZ = dirLen > 0.2 ? (moveDirZ / dirLen) * 0.12 : 0;
+    const leftLoads = lateral < -0.3; // moving right -> left foot pushes
+    const rightLoads = lateral > 0.3;
     this.startFootStep(
       this.leftFoot,
-      new THREE.Vector3(this.pos.x + charLeftX * 0.36, 0, this.pos.z + charLeftZ * 0.36),
-      0.19,
-      0.14
+      new THREE.Vector3(
+        this.pos.x + charLeftX * halfWidth + (leftLoads ? 0 : shiftX),
+        0,
+        this.pos.z + charLeftZ * halfWidth + (leftLoads ? 0 : shiftZ)
+      ),
+      leftLoads ? 0.15 : rightLoads ? 0.19 : 0.17,
+      0.12
     );
     this.startFootStep(
       this.rightFoot,
-      new THREE.Vector3(this.pos.x - charLeftX * 0.36, 0, this.pos.z - charLeftZ * 0.36),
-      0.19,
-      0.14
+      new THREE.Vector3(
+        this.pos.x - charLeftX * halfWidth + (rightLoads ? 0 : shiftX),
+        0,
+        this.pos.z - charLeftZ * halfWidth + (rightLoads ? 0 : shiftZ)
+      ),
+      rightLoads ? 0.15 : leftLoads ? 0.19 : 0.17,
+      0.12
     );
     return true;
   }
@@ -1083,6 +1106,7 @@ export class ProceduralCharacter {
     this.recentDiveTimer = 0;
     this.collapsedFromDive = false;
     this.splitStepBoostTimer = 0;
+    this.splitCooldown = 0;
     this.lungeRecoilTimer = 0;
     this.lungeRecoilFired = false;
     this.scissorSwapFired = false;
@@ -1149,11 +1173,11 @@ export class ProceduralCharacter {
     const leftX = Math.cos(this.facingYaw);
     const leftZ = -Math.sin(this.facingYaw);
 
-    let lat = isLeft ? 0.22 : -0.22;
+    let lat = isLeft ? 0.3 : -0.3;
     let fore = isLeft ? 0.08 : -0.08;
 
     if (this.animState === 'split_step') {
-      lat = isLeft ? 0.36 : -0.36;
+      lat = (isLeft ? 1 : -1) * this.getStature() * 0.25;
       fore = 0;
     } else if (
       this.animState === 'prep_lunge' ||
@@ -1207,6 +1231,7 @@ export class ProceduralCharacter {
     if (this.splitStepBoostTimer > 0) {
       this.splitStepBoostTimer = Math.max(0, this.splitStepBoostTimer - dt);
     }
+    if (this.splitCooldown > 0) this.splitCooldown = Math.max(0, this.splitCooldown - dt);
     if (this.lungeRecoilTimer > 0) {
       this.lungeRecoilTimer = Math.max(0, this.lungeRecoilTimer - dt);
     }
@@ -1225,7 +1250,9 @@ export class ProceduralCharacter {
 
     // Detect sharp braking or sudden direction cut -> hold authentic braking plant briefly + dust puff!
     const velDot = this.vel.x * this.prevVel.x + this.vel.z * this.prevVel.z;
-    const sharpDecel = prevSpeed > 2.4 && (horizSpeed < prevSpeed - 0.35 || velDot < -1.5);
+    // Bounded braking (~15 m/s^2) shows up as a sustained deceleration rate, not a one-frame drop
+    const decelRate = (prevSpeed - horizSpeed) / Math.max(0.005, dt);
+    const sharpDecel = prevSpeed > 2.2 && (decelRate > 9 || velDot < -1.0);
     if (sharpDecel && !this.isLockedInStroke() && this.brakeHoldTimer <= 0) {
       this.brakeHoldTimer = 0.14;
       this.pendingDust = 'brake';
@@ -1233,7 +1260,7 @@ export class ProceduralCharacter {
     this.prevVel.copy(this.vel);
 
     if (isRallyActive) {
-      if (horizSpeed > 3.6) this.drainStamina(dt * (horizSpeed * 0.92));
+      if (horizSpeed > 3.0) this.drainStamina(dt * (horizSpeed * 1.05));
       else if (horizSpeed < 1.0) this.recoverStamina(dt * 4.4);
       else this.recoverStamina(dt * 1.2);
     } else {
@@ -1264,7 +1291,7 @@ export class ProceduralCharacter {
       const distC = Math.hypot(toCenterX, toCenterZ);
       if (distC > 0.85 && isRallyActive) {
         this.lungeRecoilDir.set(toCenterX / distC, toCenterZ / distC);
-        this.lungeRecoilTimer = 0.24;
+        this.lungeRecoilTimer = LUNGE_RECOIL_TIME;
         this.pendingDust = 'brake';
       }
     }
@@ -1366,8 +1393,8 @@ export class ProceduralCharacter {
 
     // Explosive upward hip pop during Lunge Recoil Hop!
     if (this.lungeRecoilTimer > 0) {
-      const rp = 1 - this.lungeRecoilTimer / 0.24;
-      this.bodyPivot.position.y += Math.sin(rp * Math.PI) * 0.13;
+      const rp = 1 - this.lungeRecoilTimer / LUNGE_RECOIL_TIME;
+      this.bodyPivot.position.y += Math.sin(rp * Math.PI) * 0.07;
     }
 
     this.syncTransform();
@@ -1781,7 +1808,7 @@ export class ProceduralCharacter {
 
         const s = Math.sin(this.runCycle);
         const c = Math.cos(this.runCycle);
-        const speedNorm = THREE.MathUtils.clamp(horizSpeed / 5.2, 0.28, 1.0);
+        const speedNorm = THREE.MathUtils.clamp(horizSpeed / 4.2, 0.28, 1.0);
 
         if (this.brakeHoldTimer > 0) {
           // Sharp Braking Deceleration Plant (低重心急停煞車跨步，前腳跟制動、後腳繃直蹬地!)
