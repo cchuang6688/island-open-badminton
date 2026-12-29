@@ -545,11 +545,10 @@ export class BadmintonGame {
     const { actor, shotType, targetX, targetZ, isJumpSmash, isDive } = params;
     const quality = getHitQuality(actor, this.shuttlePhysics.pos, isDive);
 
-    const hitHeight = isJumpSmash
-      ? Math.max(2.35, this.shuttlePhysics.pos.y + 0.35)
-      : this.shuttlePhysics.pos.y;
+    // Contact is where the shuttle really is: overhead/jump heights now come from body-height reach
+    // and the contact planner instead of lifting the shuttle for jump smashes.
     const origin = this.shuttlePhysics.pos.clone();
-    origin.y = THREE.MathUtils.clamp(hitHeight, 0.35, 2.85);
+    origin.y = THREE.MathUtils.clamp(origin.y, 0.3, 3.0);
 
     // Rare ultra-sweet-spot "Black Flash" (黑閃) when nailing exact apex timing on a jump smash!
     const horizContactDist = Math.hypot(origin.x - actor.pos.x, origin.z - actor.pos.z);

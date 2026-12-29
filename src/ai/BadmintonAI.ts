@@ -3,6 +3,8 @@ import { Difficulty, HitQuality, ShotType, TeamSide } from '../types';
 import { COURT } from '../engine/CourtConstants';
 import { ShuttlePhysics } from '../engine/ShuttlePhysics';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
+import { getMoveLimits } from '../engine/MovementModel';
+import { timeToCover } from '../engine/MovementModel';
 
 /** A stroke the AI commits to ahead of contact (the swing starts `lead` seconds before contactT) */
 export interface PlannedStroke {
@@ -22,6 +24,8 @@ interface ContactPlan {
   point: THREE.Vector3;
   committed: boolean;
   shot: Omit<PlannedStroke, 'contactT' | 'contactPos'> | null;
+  /** Height cap for re-planning (a standing clear/drop cannot be hit at jump height) */
+  maxY: number;
 }
 
 export interface AIDecision {
@@ -263,10 +267,11 @@ export class BadmintonAI {
     // Contact-timed stroke planning: pick the contact point on the predicted trajectory, run there,
     // and commit to the swing `lead` seconds ahead so the racket meets the shuttle on the beat.
     const moveSpeed = baseSpeed * actor.getSpeedMultiplier() * profile.speedMult;
-    const plan = this.updateContactPlan(actor, shuttle, moveSpeed, signZ);
+    const plan = this.updateContactPlan(actor, shuttle, moveSpeed, signZ, homeX, homeZ);
     if (plan) {
       const ttc = plan.t - shuttle.flightTime;
       let beginStroke: PlannedStroke | undefined;
+      let replanned = false;
       if (!plan.committed && ttc <= 0.5) {
         if (!plan.shot) {
           const choice = this.chooseTacticalShot(
@@ -285,6 +290,17 @@ export class BadmintonAI {
             (Math.abs(plan.point.z) <= 2.98 && plan.point.y < 1.85) ||
             plan.point.y < 1.28;
           const relX = (plan.point.x - actor.pos.x) * (actor.team === 'near' ? 1 : -1);
+          const standReach = actor.getOverheadReach();
+          if (plan.point.y > standReach + 0.04) {
+            // Above standing reach: only a jump smash meets it there; other strokes wait for it to drop
+            if (choice.shotType === 'smash') choice.isJumpSmash = true;
+            else {
+              plan.maxY = standReach;
+              replanned = true;
+            }
+          } else if (choice.isJumpSmash && plan.point.y < standReach - 0.25) {
+            choice.isJumpSmash = false; // too low to be worth leaving the ground
+          }
           plan.shot = { ...choice, isUnderhand, isBackhand: relX < -0.18 };
         }
         const lead = actor.getLeadTimeFor(
@@ -293,14 +309,17 @@ export class BadmintonAI {
           plan.shot.isJumpSmash,
           plan.shot.isUnderhand
         );
-        if (ttc <= lead && actor.hitCooldown <= 0) {
+        if (!replanned && ttc <= lead && actor.hitCooldown <= 0) {
           plan.committed = true;
           beginStroke = { ...plan.shot, contactT: plan.t, contactPos: plan.point.clone() };
         }
       }
+      // Hitting stance: stand so the contact sits at the racket-side reach (forehand to the right,
+      // overheads slightly in front & to the racket side) instead of running onto the shuttle itself.
+      const stance = this.computeStance(actor, plan.point, signZ);
       return {
-        moveTargetX: THREE.MathUtils.clamp(plan.point.x, -halfW - 0.5, halfW + 0.5),
-        moveTargetZ: plan.point.z,
+        moveTargetX: THREE.MathUtils.clamp(stance.x, -halfW - 0.5, halfW + 0.5),
+        moveTargetZ: stance.z,
         beginStroke,
         wantsShot: false,
         shotType: 'clear',
@@ -395,15 +414,21 @@ export class BadmintonAI {
   }
 
   /**
-   * Choose (and keep) the contact point for the incoming shuttle: the first predicted sample that sits in
-   * a stroke-friendly height window for that court zone AND that the actor can reach in time.
-   * Re-planned every frame until the stroke is committed.
+   * Time-optimal contact planning. Every predicted trajectory sample that the body can reach in time
+   * (shared movement model + a racket reach radius) is scored by
+   *   height suitability (overheads as HIGH as the player's reach allows, defence at body height)
+   *   - how late the contact is (earlier is better: it takes time away from the opponent)
+   *   - recovery distance back to base.
+   * This stops defenders from charging the net to meet a smash and stops overheads from waiting until
+   * the shuttle has dropped to ~1.9 m. Re-planned every frame until the stroke is committed.
    */
   private updateContactPlan(
     actor: ProceduralCharacter,
     shuttle: ShuttlePhysics,
     moveSpeed: number,
-    signZ: number
+    signZ: number,
+    homeX: number,
+    homeZ: number
   ): ContactPlan | null {
     const pred = shuttle.prediction;
     if (!pred) return null;
@@ -411,23 +436,45 @@ export class BadmintonAI {
     if (existing && existing.seq === this.lastShotSeq && existing.committed) return existing;
 
     const now = shuttle.flightTime;
-    const reach = 1.0;
+    const standReach = actor.getOverheadReach();
+    const canJump = actor.stamina > 34;
+    const capY = existing && existing.seq === this.lastShotSeq ? existing.maxY : 99;
+    const topReach = Math.min(capY, standReach + (canJump ? actor.getJumpHeight() : 0));
+    const limits = { ...getMoveLimits(actor), vmax: Math.min(getMoveLimits(actor).vmax, moveSpeed) };
+    const startDelay = 0.06; // first-step latency left after the split-step / reaction gate
+
     let chosen: { t: number; x: number; y: number; z: number } | null = null;
+    let bestScore = -Infinity;
     for (const smp of pred.samples) {
-      if (smp.t < now + 0.06) continue;
-      if (smp.z * signZ < 0.35) continue;
+      const dtAvail = smp.t - now;
+      if (dtAvail < 0.06) continue;
+      if (smp.z * signZ < 0.3) continue;
+      if (smp.y < 0.3 || smp.y > topReach) continue;
       const absZ = Math.abs(smp.z);
-      const isFast = smp.hSpeed > 10.2 && smp.y <= 2.05;
-      const isOverhead = absZ >= 2.25 && smp.vy <= 1.15 && smp.y >= 1.55 && smp.y <= 2.48;
-      const isFront =
-        absZ < 2.85 &&
-        ((smp.vy <= 0.55 && smp.y >= 0.34 && smp.y <= 1.66) || (smp.y >= 1.76 && smp.y <= 2.25 && smp.vy <= 1.2));
-      const isLow = smp.vy < -0.1 && smp.y >= 0.3 && smp.y < 1.55;
-      if (!(isFast || isOverhead || isFront || isLow)) continue;
+      // Racket reach radius from the body centre: overhead contacts sit close above the shoulder,
+      // side-arm / underhand contacts at arm + racket length (a lunge adds reach in the front court)
+      const reachR = smp.y >= 1.8 ? 0.55 : absZ < 2.9 && smp.y < 1.3 ? 1.05 : 0.9;
       const dist = Math.hypot(smp.x - actor.pos.x, smp.z - actor.pos.z);
-      if (Math.max(0, dist - reach) <= moveSpeed * 0.88 * (smp.t - now)) {
+      const need = timeToCover(Math.max(0, dist - reachR), limits) + startDelay;
+      if (need > dtAvail) continue;
+
+      // Height suitability (0..1)
+      let q: number;
+      if (smp.y >= 1.8) {
+        q = 0.55 + 0.45 * THREE.MathUtils.clamp((smp.y - 1.8) / Math.max(0.2, standReach - 1.8), 0, 1);
+        if (smp.y > standReach) q -= 0.08; // jumping costs a little energy & balance
+      } else if (smp.y >= 0.95) {
+        q = absZ < 2.9 && smp.y > 1.3 ? 0.55 : 0.45;
+      } else {
+        q = 0.15 + 0.2 * ((smp.y - 0.3) / 0.65);
+      }
+      // Front-court tumbling shuttles are best taken near the tape (early & high)
+      if (absZ < 2.4 && smp.vy < 0) q += 0.1 * THREE.MathUtils.clamp((smp.y - 0.6) / 0.9, 0, 1);
+      const recover = Math.hypot(smp.x - homeX, smp.z - homeZ);
+      const score = 1.6 * q - 0.9 * dtAvail - 0.12 * recover;
+      if (score > bestScore) {
+        bestScore = score;
         chosen = smp;
-        break;
       }
     }
     if (!chosen) {
@@ -437,12 +484,32 @@ export class BadmintonAI {
     const plan: ContactPlan =
       existing && existing.seq === this.lastShotSeq
         ? existing
-        : { seq: this.lastShotSeq, t: 0, point: new THREE.Vector3(), committed: false, shot: null };
-    if (Math.abs(plan.t - chosen.t) > 0.03) plan.shot = null; // contact moved: re-pick the stroke
+        : { seq: this.lastShotSeq, t: 0, point: new THREE.Vector3(), committed: false, shot: null, maxY: 99 };
+    if (Math.abs(plan.t - chosen.t) > 0.03 && plan.maxY > 90) plan.shot = null; // contact moved: re-pick the stroke
     plan.t = chosen.t;
     plan.point.set(chosen.x, chosen.y, chosen.z);
     this.plans.set(actor.id, plan);
     return plan;
+  }
+
+  private computeStance(actor: ProceduralCharacter, contact: THREE.Vector3, signZ: number): { x: number; z: number } {
+    // Player-facing frame: forward = toward the net (-signZ), right = racket side
+    const fwdZ = -signZ;
+    const rightX = actor.team === 'near' ? 1 : -1;
+    const relX = (contact.x - actor.pos.x) * rightX;
+    let side: number;
+    let ahead: number;
+    if (contact.y >= 1.8) {
+      side = 0.2; // above the racket shoulder
+      ahead = 0.25;
+    } else if (Math.abs(contact.z) < 2.9 && contact.y < 1.3) {
+      side = relX < -0.18 ? -0.35 : 0.35; // lunge: contact out in front of the lead foot
+      ahead = 0.7;
+    } else {
+      side = relX < -0.18 ? -0.55 : 0.6; // side-arm drive / defence at arm + racket length
+      ahead = 0.25;
+    }
+    return { x: contact.x - rightX * side, z: contact.z - fwdZ * ahead };
   }
 
   private chooseTacticalShot(

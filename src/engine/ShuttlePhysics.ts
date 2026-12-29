@@ -247,8 +247,17 @@ export class ShuttlePhysics {
 
       // Good intercept point on opponent side as shuttle descends through hittable height
       // In front court (< 2.9m from net), players intercept lower (underhand zone ~0.75-1.45m)!
-      const interceptCeiling = Math.abs(z) < 2.9 ? 1.50 : 1.92;
-      if (!foundIntercept && z * targetSideSign > 0.35 && vy < 0 && y <= interceptCeiling && y >= 0.45) {
+      // Rear court overheads are met high (~standing reach); fast flat shots (smash/drive) are met where
+      // the defender stands in mid court, not right behind the tape.
+      const interceptCeiling = Math.abs(z) < 2.9 ? 1.50 : 2.45;
+      const isFastFlat = Math.hypot(vx, vz) > 14;
+      if (
+        !foundIntercept &&
+        z * targetSideSign > (isFastFlat ? 2.2 : 0.35) &&
+        vy < 0 &&
+        y <= interceptCeiling &&
+        y >= 0.45
+      ) {
         interceptPoint.set(x, y, z);
         interceptTime = t;
         foundIntercept = true;

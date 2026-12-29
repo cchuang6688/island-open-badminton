@@ -778,6 +778,24 @@ export class ProceduralCharacter {
     return this.currentPose.bodyY - 0.72 * this.heightScale;
   }
 
+  /**
+   * Body-height based contact heights (m). Elite contact heights are ~159% (men) / ~144% (women) of
+   * stature for jump smashes (Towler & King 2023); standing overhead reach is that minus the jump.
+   */
+  public getStature(): number {
+    return this.palette.gender === 'M' ? 1.8 : 1.66;
+  }
+
+  public getJumpHeight(): number {
+    return this.palette.gender === 'M' ? 0.44 : 0.24;
+  }
+
+  /** Highest comfortable standing overhead contact (racket arm fully extended) */
+  public getOverheadReach(): number {
+    const ratio = this.palette.gender === 'M' ? 1.59 : 1.47;
+    return this.getStature() * ratio - this.getJumpHeight() * 0.85;
+  }
+
   public getPowerMultiplier(): number {
     return 0.84 + 0.16 * Math.min(1, this.stamina / 60);
   }
@@ -924,7 +942,7 @@ export class ProceduralCharacter {
     this.scissorSwapFired = false;
     if (state === 'jump_smash') {
       // Take off so the apex of the jump coincides with contact: rise time = sqrt(2h/g)
-      this.jumpHeight = this.palette.gender === 'M' ? 0.44 : 0.24;
+      this.jumpHeight = this.getJumpHeight();
       this.jumpRise = Math.sqrt((2 * this.jumpHeight) / 9.81);
     }
   }
