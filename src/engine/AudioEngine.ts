@@ -395,6 +395,50 @@ export class AudioEngine {
     src.start(now);
   }
 
+  /** Dramatic Black Flash shuttle-shatter impact on floor landing! */
+  public playBlackFlashShatter(): void {
+    const ctx = this.getContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    // Deep court thud
+    const sub = ctx.createOscillator();
+    const sGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(145, now);
+    sub.frequency.exponentialRampToValueAtTime(34, now + 0.18);
+    sGain.gain.setValueAtTime(0.42, now);
+    sGain.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
+    sub.connect(sGain);
+    this.connectSpatial(sGain, ctx, 1.3);
+    sub.start(now);
+    sub.stop(now + 0.22);
+
+    // High-frequency crisp feather/cork shatter crackle
+    const dur = 0.26;
+    const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) {
+      const env = Math.exp(-i / (data.length * 0.22));
+      data[i] = (Math.random() * 2 - 1) * env;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(2200, now);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.28, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    src.connect(hp);
+    hp.connect(g);
+    this.connectSpatial(g, ctx, 1.45);
+    src.start(now);
+  }
+
   /** Spatial stadium crowd applause & cheer swell */
   public playCrowdCheer(bigRally: boolean): void {
     const ctx = this.getContext();

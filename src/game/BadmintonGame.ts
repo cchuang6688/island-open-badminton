@@ -103,6 +103,7 @@ export class BadmintonGame {
   private hitStopTimer = 0;
   private lastOpponentHitTime = -99;
   private preSplitTriggeredSeq = -1;
+  private lastShotWasBlackFlash = false;
   private lastHumanControlMode: Exclude<ControlMode, 'ai_vs_ai'> = 'hybrid';
   private autoRematchTimer = 0;
 
@@ -479,6 +480,7 @@ export class BadmintonGame {
     if (server.team === 'far') {
       this.lastOpponentHitTime = this.elapsed;
     }
+    this.lastShotWasBlackFlash = false;
 
     if (this.phase !== 'menu') {
       this.phase = 'rally';
@@ -510,6 +512,7 @@ export class BadmintonGame {
       isJumpSmash &&
       quality === 'perfect' &&
       ((horizContactDist < 0.46 && origin.y >= 2.28) || Math.random() < 0.14);
+    this.lastShotWasBlackFlash = isBlackFlash;
 
     const aiDiffPower = !actor.isHumanControlled ? this.ai.getPowerMultiplier(this.config.difficulty) : 1.0;
     const powerScale =
@@ -796,6 +799,14 @@ export class BadmintonGame {
       }
 
       if (res.hitFloor && res.floorPos) {
+        if (this.lastShotWasBlackFlash) {
+          this.shuttleVisuals.spawnBlackFlashShatter(res.floorPos.x, res.floorPos.z);
+          if (!isMenuDemo) {
+            this.audio.playBlackFlashShatter();
+            this.dynamicCam.addShake(0.20, 0.24);
+          }
+          this.lastShotWasBlackFlash = false;
+        }
         if (isMenuDemo) {
           // Seamless attract loop
           this.rules.servingTeam = this.rules.servingTeam === 'near' ? 'far' : 'near';

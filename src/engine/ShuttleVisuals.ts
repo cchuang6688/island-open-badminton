@@ -22,10 +22,24 @@ interface FootDustPuff {
   baseOpacity: number;
 }
 
+interface FeatherShard {
+  mesh: THREE.Mesh;
+  velX: number;
+  velY: number;
+  velZ: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  age: number;
+  maxAge: number;
+  isSpark: boolean;
+}
+
 /**
  * Manages 3D shuttlecock model, velocity-aligned orientation,
  * tapered motion trail, hit shockwave rings, floor shadow,
- * incoming landing/timing ring, mouse aim reticle, and court footwork dust VFX.
+ * incoming landing/timing ring, mouse aim reticle, court footwork dust VFX,
+ * and Black Flash shuttle-shatter feather burst VFX.
  */
 export class ShuttleVisuals {
   public readonly group = new THREE.Group();
@@ -48,12 +62,18 @@ export class ShuttleVisuals {
   // Court footwork dust/skid puffs
   private footDusts: FootDustPuff[] = [];
   private dustGeo: THREE.CircleGeometry;
+  // Black Flash shuttle-shatter feather & spark shards
+  private featherShards: FeatherShard[] = [];
+  private featherGeo: THREE.PlaneGeometry;
+  private sparkGeo: THREE.BoxGeometry;
   private netMeshRef: THREE.Mesh | null = null;
   private netRippleTimer = 0;
 
   constructor() {
     this.dustGeo = new THREE.CircleGeometry(0.11, 12);
     this.dustGeo.rotateX(-Math.PI / 2);
+    this.featherGeo = new THREE.PlaneGeometry(0.026, 0.088);
+    this.sparkGeo = new THREE.BoxGeometry(0.018, 0.018, 0.095);
     this.buildShuttleModel();
     this.group.add(this.shuttleGroup);
 
@@ -273,6 +293,91 @@ export class ShuttleVisuals {
       maxAge: perfect ? 0.32 : 0.22,
       maxScale: perfect ? 3.2 : 2.1,
     });
+  }
+
+  /** Dramatic Black Flash shuttle-shatter burst: fluttering white feather shards + crimson/obsidian sparks + ground rings! */
+  public spawnBlackFlashShatter(x: number, z: number): void {
+    // 1. Dual crimson & obsidian ground shockwave rings
+    const addGroundRing = (color: number, innerR: number, outerR: number, maxAge: number, maxScale: number) => {
+      const geo = new THREE.RingGeometry(innerR, outerR, 32);
+      geo.rotateX(-Math.PI / 2);
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const ring = new THREE.Mesh(geo, mat);
+      ring.position.set(x, 0.022, z);
+      this.group.add(ring);
+      this.shockwaves.push({ mesh: ring, age: 0, maxAge, maxScale });
+    };
+    addGroundRing(0xe11d48, 0.14, 0.24, 0.48, 6.2);
+    addGroundRing(0x09090b, 0.08, 0.16, 0.38, 4.4);
+
+    // 2. 16 fluttering white feather blades bursting outward and drifting onto the green court
+    for (let i = 0; i < 16; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 5 === 0 ? 0xfef2f2 : 0xffffff,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.featherGeo, mat);
+      mesh.position.set(
+        x + (Math.random() - 0.5) * 0.08,
+        0.05 + Math.random() * 0.06,
+        z + (Math.random() - 0.5) * 0.08
+      );
+      mesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+      this.group.add(mesh);
+
+      const angle = (i / 16) * Math.PI * 2 + (Math.random() - 0.5) * 0.45;
+      const speed = 1.6 + Math.random() * 2.6;
+      this.featherShards.push({
+        mesh,
+        velX: Math.cos(angle) * speed,
+        velY: 1.8 + Math.random() * 2.4,
+        velZ: Math.sin(angle) * speed,
+        rotX: (Math.random() - 0.5) * 14,
+        rotY: (Math.random() - 0.5) * 14,
+        rotZ: (Math.random() - 0.5) * 14,
+        age: 0,
+        maxAge: 1.15 + Math.random() * 0.45,
+        isSpark: false,
+      });
+    }
+
+    // 3. 8 high-speed crimson/obsidian Black Flash spark streaks
+    for (let i = 0; i < 8; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? 0xe11d48 : 0x09090b,
+        transparent: true,
+        opacity: 0.96,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.sparkGeo, mat);
+      mesh.position.set(x, 0.06, z);
+      const angle = (i / 8) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+      const speed = 3.8 + Math.random() * 3.2;
+      mesh.rotation.y = Math.atan2(Math.cos(angle), Math.sin(angle));
+      this.group.add(mesh);
+
+      this.featherShards.push({
+        mesh,
+        velX: Math.cos(angle) * speed,
+        velY: 1.4 + Math.random() * 2.2,
+        velZ: Math.sin(angle) * speed,
+        rotX: (Math.random() - 0.5) * 8,
+        rotY: (Math.random() - 0.5) * 8,
+        rotZ: (Math.random() - 0.5) * 8,
+        age: 0,
+        maxAge: 0.38 + Math.random() * 0.16,
+        isSpark: true,
+      });
+    }
   }
 
   /** Spawn crisp cel-shaded court dust/skid puffs for footsteps, hard braking, lunges, and jump smashes */
@@ -501,6 +606,37 @@ export class ShuttleVisuals {
         const s = THREE.MathUtils.lerp(d.baseScale, d.endScale, eased);
         d.mesh.scale.setScalar(s);
         (d.mesh.material as THREE.MeshBasicMaterial).opacity = d.baseOpacity * (1 - frac) * (1 - frac);
+      }
+    }
+
+    // Update Black Flash shattered feather shards & sparks (high air drag flutter down to mat!)
+    for (let i = this.featherShards.length - 1; i >= 0; i--) {
+      const f = this.featherShards[i];
+      f.age += dt;
+      const frac = f.age / f.maxAge;
+      if (frac >= 1) {
+        this.group.remove(f.mesh);
+        (f.mesh.material as THREE.Material).dispose();
+        this.featherShards.splice(i, 1);
+      } else {
+        const drag = Math.exp((f.isSpark ? -5.0 : -3.4) * dt);
+        f.velX *= drag;
+        f.velZ *= drag;
+        f.velY = (f.velY - (f.isSpark ? 9.8 : 4.6) * dt) * (f.isSpark ? 1 : Math.exp(-2.0 * dt));
+        f.mesh.position.x += f.velX * dt;
+        f.mesh.position.y = Math.max(0.015, f.mesh.position.y + f.velY * dt);
+        f.mesh.position.z += f.velZ * dt;
+        if (f.mesh.position.y <= 0.016) {
+          f.velX *= 0.82;
+          f.velZ *= 0.82;
+          f.velY = 0;
+        } else {
+          f.mesh.rotation.x += f.rotX * dt;
+          f.mesh.rotation.y += f.rotY * dt;
+          f.mesh.rotation.z += f.rotZ * dt;
+        }
+        (f.mesh.material as THREE.MeshBasicMaterial).opacity =
+          frac < 0.65 ? 0.95 : 0.95 * (1 - (frac - 0.65) / 0.35);
       }
     }
 

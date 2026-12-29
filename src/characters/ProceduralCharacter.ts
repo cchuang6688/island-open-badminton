@@ -173,6 +173,7 @@ export class ProceduralCharacter {
   public lungeRecoilTimer = 0;
   public lungeRecoilDir = new THREE.Vector2();
   private lungeRecoilFired = false;
+  private scissorSwapFired = false;
   private legIkBlend = 1.0;
   private leftFoot = {
     worldPos: new THREE.Vector3(),
@@ -936,6 +937,7 @@ export class ProceduralCharacter {
     this.splitStepBoostTimer = 0;
     this.lungeRecoilTimer = 0;
     this.lungeRecoilFired = false;
+    this.scissorSwapFired = false;
     this.ikTimer = 0;
     this.brakeHoldTimer = 0;
     this.pendingDust = 'none';
@@ -1340,8 +1342,34 @@ export class ProceduralCharacter {
         this.startFootStep(this.leftFoot, lIdeal, 0.16, 0.04);
       }
     } else if (isOverheadLock) {
-      // Foot-locked wide base during 90° trophy coil & overhead whip!
-      if (!this.leftFoot.stepping && !this.rightFoot.stepping) {
+      // Ground Scissor-Kick Foot Swap at contact uncoil (p >= 0.24):
+      // Right (rear) foot snaps forward & Left (front) foot kicks behind in a crisp low-hop swap!
+      const isSwingingOverhead =
+        this.animState === 'swing_overhead' || this.animState === 'swing_smash';
+      const swingP = this.animTimer / Math.max(0.01, this.animDuration);
+      if (isSwingingOverhead && !this.scissorSwapFired && swingP >= 0.24) {
+        this.scissorSwapFired = true;
+        const fwdX = Math.sin(this.facingYaw);
+        const fwdZ = Math.cos(this.facingYaw);
+        const leftX = Math.cos(this.facingYaw);
+        const leftZ = -Math.sin(this.facingYaw);
+        const rightSwapTarget = new THREE.Vector3(
+          this.pos.x - leftX * 0.22 + fwdX * 0.34,
+          0,
+          this.pos.z - leftZ * 0.22 + fwdZ * 0.34
+        );
+        const leftSwapTarget = new THREE.Vector3(
+          this.pos.x + leftX * 0.22 - fwdX * 0.34,
+          0,
+          this.pos.z + leftZ * 0.22 - fwdZ * 0.34
+        );
+        const swapDur = this.animState === 'swing_smash' ? 0.20 : 0.22;
+        const swapLift = this.animState === 'swing_smash' ? 0.17 : 0.13;
+        this.startFootStep(this.rightFoot, rightSwapTarget, swapDur, swapLift);
+        this.startFootStep(this.leftFoot, leftSwapTarget, swapDur, swapLift * 0.85);
+        this.pendingDust = 'step';
+      } else if (!this.leftFoot.stepping && !this.rightFoot.stepping) {
+        // Foot-locked wide base during 90° trophy coil!
         if (rErr > 0.72) this.startFootStep(this.rightFoot, rIdeal, 0.15, 0.09);
         else if (lErr > 0.72) this.startFootStep(this.leftFoot, lIdeal, 0.15, 0.09);
       }
@@ -1368,7 +1396,7 @@ export class ProceduralCharacter {
       }
     }
 
-    // Dynamic pelvis vertical drop when feet spread wide (deep lunge / split-step) + bounce on step push-off!
+    // Dynamic pelvis vertical drop when feet spread wide (deep lunge / split-step) + bounce on step push-off / scissor-kick!
     const footSpan = Math.hypot(
       this.leftFoot.worldPos.x - this.rightFoot.worldPos.x,
       this.leftFoot.worldPos.z - this.rightFoot.worldPos.z
@@ -1376,13 +1404,34 @@ export class ProceduralCharacter {
     const maxLegReach = 0.80 * this.heightScale;
     const halfSpan = Math.min(maxLegReach * 0.90, footSpan * 0.5);
     const maxPelvisY = Math.sqrt(Math.max(0.14, maxLegReach * maxLegReach - halfSpan * halfSpan)) + 0.055;
-    const stepBounce =
-      (this.leftFoot.stepping ? Math.sin(this.leftFoot.progress * Math.PI) * 0.045 : 0) +
-      (this.rightFoot.stepping ? Math.sin(this.rightFoot.progress * Math.PI) * 0.045 : 0);
+    const isScissorAir = isOverheadLock && this.leftFoot.stepping && this.rightFoot.stepping;
+    const stepBounce = isScissorAir
+      ? Math.sin(this.rightFoot.progress * Math.PI) * 0.14
+      : (this.leftFoot.stepping ? Math.sin(this.leftFoot.progress * Math.PI) * 0.045 : 0) +
+        (this.rightFoot.stepping ? Math.sin(this.rightFoot.progress * Math.PI) * 0.045 : 0);
 
-    const desiredPelvisY = Math.min(this.bodyPivot.position.y + stepBounce, maxPelvisY);
+    const desiredPelvisY = isScissorAir
+      ? this.bodyPivot.position.y + stepBounce
+      : Math.min(this.bodyPivot.position.y + stepBounce, maxPelvisY);
     this.bodyPivot.position.y = Math.max(0.42 * this.heightScale, desiredPelvisY);
     this.root.updateMatrixWorld(true);
+
+    // Compute independent toe-out / lunge / coil ankle Y yaw for authentic shoe angles!
+    let leftToeYaw = 0.16;
+    let rightToeYaw = -0.16;
+    if (this.animState === 'split_step' || this.animState === 'idle') {
+      // Classic badminton wide ready stance: toes angled ~20° outward!
+      leftToeYaw = 0.35;
+      rightToeYaw = -0.35;
+    } else if (isLungeState) {
+      // Lead right sneaker points slightly outward along lunge; trailing left sneaker turns ~46° sideways on inner edge!
+      leftToeYaw = 0.80;
+      rightToeYaw = -0.22;
+    } else if (isOverheadLock) {
+      // Sideways trophy coil: rear right foot braced outward (~28°), front left foot slightly open
+      leftToeYaw = 0.24;
+      rightToeYaw = -0.48;
+    }
 
     // Solve Exact Analytical 2-Bone Leg IK for both legs!
     const isTrailingLungeFoot = isLungeState && !this.leftFoot.stepping;
@@ -1393,7 +1442,8 @@ export class ProceduralCharacter {
       this.leftFoot.worldPos,
       this.legIkBlend,
       this.leftFoot.stepping,
-      isTrailingLungeFoot
+      isTrailingLungeFoot,
+      leftToeYaw
     );
     this.solveTwoBoneLegIK(
       this.rightHip,
@@ -1402,7 +1452,8 @@ export class ProceduralCharacter {
       this.rightFoot.worldPos,
       this.legIkBlend,
       this.rightFoot.stepping,
-      false
+      false,
+      rightToeYaw
     );
     this.root.updateMatrixWorld(true);
 
@@ -1414,7 +1465,7 @@ export class ProceduralCharacter {
 
   /**
    * Closed-form Analytical 2-Bone Leg IK in bodyPivot local space (L1 = L2 = 0.41):
-   * Solves hip pitch/roll, knee flexion, and flat-to-court ankle orientation so planted
+   * Solves hip pitch/roll, knee flexion, and flat-to-court ankle pitch/yaw/roll so planted
    * sneakers lock cleanly onto world-space court coordinates without sliding!
    */
   private solveTwoBoneLegIK(
@@ -1424,7 +1475,8 @@ export class ProceduralCharacter {
     soleWorldTarget: THREE.Vector3,
     weight: number,
     isStepping: boolean,
-    isTrailingLungeDrag: boolean
+    isTrailingLungeDrag: boolean,
+    targetToeYaw: number
   ): void {
     if (weight <= 0.01) return;
 
@@ -1463,6 +1515,7 @@ export class ProceduralCharacter {
     hip.rotation.z = THREE.MathUtils.lerp(hip.rotation.z, ikHipZ, weight);
     knee.rotation.x = THREE.MathUtils.lerp(knee.rotation.x, ikKneeX, weight);
     ankle.rotation.x = THREE.MathUtils.lerp(ankle.rotation.x, ikAnkleX, weight);
+    ankle.rotation.y = THREE.MathUtils.lerp(ankle.rotation.y, targetToeYaw, weight);
     ankle.rotation.z = THREE.MathUtils.lerp(ankle.rotation.z, ikAnkleZ, weight);
   }
 
