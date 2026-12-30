@@ -41,6 +41,7 @@ import {
   stepVelocity,
 } from '../engine/MovementModel';
 import { ReplayManager } from './ReplayManager';
+import { toggleCharacterStyle } from '../characters/CharacterStyle';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -222,6 +223,11 @@ export class BadmintonGame {
   private uiEmitAccum = 0;
 
   private replayKeyHandler = (e: KeyboardEvent): void => {
+    // M: switch between the skinned player model and the original procedural character
+    if (e.code === 'KeyM' && !e.repeat && !(e.target instanceof HTMLInputElement)) {
+      toggleCharacterStyle();
+      return;
+    }
     if (this.phase === 'menu' || this.isPaused) return;
     if (e.code === 'KeyR' && !this.replay.active && this.replay.canReplay()) {
       e.preventDefault();

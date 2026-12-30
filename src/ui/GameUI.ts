@@ -561,12 +561,12 @@ export class GameUI {
     if (this.elLegend) {
       const legendHtml =
         state.config.controlMode === 'ai_vs_ai'
-          ? `<strong>雙 AI 自動對戰觀戰中</strong> · <kbd>P</kbd> 接手操控 · <kbd>R</kbd> 慢動作重播 · <kbd>V</kbd> 場館 · <kbd>C</kbd> 鏡頭 · <kbd>F</kbd> 4:5 劇場`
+          ? `<strong>雙 AI 自動對戰觀戰中</strong> · <kbd>P</kbd> 接手操控 · <kbd>R</kbd> 慢動作重播 · <kbd>M</kbd> 角色 · <kbd>V</kbd> 場館 · <kbd>C</kbd> 鏡頭 · <kbd>F</kbd> 4:5 劇場`
           : state.config.controlMode === 'hybrid'
-            ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動 · <kbd>滑鼠</kbd> 瞄準 · <kbd>左鍵</kbd> 強攻 · <kbd>右鍵</kbd> 放網 · <kbd>Space</kbd> 墊步/飛撲 · <kbd>R</kbd> 重播 · <kbd>P</kbd> 雙AI${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 換人' : ''}`
+            ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動 · <kbd>滑鼠</kbd> 瞄準 · <kbd>左鍵</kbd> 強攻 · <kbd>右鍵</kbd> 放網 · <kbd>Space</kbd> 墊步/飛撲 · <kbd>R</kbd> 重播 · <kbd>M</kbd> 角色 · <kbd>P</kbd> 雙AI${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 換人' : ''}`
             : state.config.controlMode === 'keyboard'
-              ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動 · <kbd>J</kbd> 高遠 · <kbd>K</kbd> 放網 · <kbd>L</kbd> 殺球 · <kbd>U</kbd> 挑球 · <kbd>Space</kbd> 墊步/飛撲 · <kbd>R</kbd> 重播 · <kbd>P</kbd> 雙AI${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 換人' : ''}`
-              : `<kbd>滑鼠</kbd> 跑位與落點 · <kbd>左鍵</kbd> 強攻 · <kbd>右鍵</kbd> 放網 · <kbd>Space</kbd> 跳殺/飛撲 · <kbd>R</kbd> 重播 · <kbd>P</kbd> 雙AI`;
+              ? `<kbd>WASD</kbd>/<kbd>方向鍵</kbd> 移動 · <kbd>J</kbd> 高遠 · <kbd>K</kbd> 放網 · <kbd>L</kbd> 殺球 · <kbd>U</kbd> 挑球 · <kbd>Space</kbd> 墊步/飛撲 · <kbd>R</kbd> 重播 · <kbd>M</kbd> 角色 · <kbd>P</kbd> 雙AI${state.partnerStamina !== null ? ' · <kbd>Tab</kbd> 換人' : ''}`
+              : `<kbd>滑鼠</kbd> 跑位與落點 · <kbd>左鍵</kbd> 強攻 · <kbd>右鍵</kbd> 放網 · <kbd>Space</kbd> 跳殺/飛撲 · <kbd>R</kbd> 重播 · <kbd>M</kbd> 角色 · <kbd>P</kbd> 雙AI`;
       if (this.elLegend.innerHTML !== legendHtml) {
         this.elLegend.innerHTML = legendHtml;
       }
