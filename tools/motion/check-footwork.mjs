@@ -25,13 +25,14 @@ mkdirSync(out, { recursive: true });
 const srcs = [
   'src/characters/FootworkProfile.ts',
   'src/characters/FootworkPlanner.ts',
+  'src/characters/M6TimingParams.ts',
   'src/characters/MotionConfig.ts',
   'src/engine/MovementModel.ts',
 ].map((f) => join(repo, f));
 try {
   execFileSync(
     'tsc',
-    ['--ignoreConfig', '--outDir', out, '--rootDir', join(repo, 'src'), '--module', 'esnext', '--target', 'es2022', '--skipLibCheck', ...srcs],
+    ['--outDir', out, '--rootDir', join(repo, 'src'), '--module', 'esnext', '--target', 'es2022', '--skipLibCheck', ...srcs],
     { stdio: 'pipe' }
   );
 } catch {

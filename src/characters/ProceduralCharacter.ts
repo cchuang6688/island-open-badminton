@@ -7,6 +7,7 @@ import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
 import { getCharacterStyle, onCharacterStyleChange } from './CharacterStyle';
 import { motionOn } from './MotionConfig';
+import { M6_TIMING_PARAMS } from './M6TimingParams';
 import { createMMIntent, MMIntent, MotionMatchingDriver } from './MotionMatchingDriver';
 import type { MoveLimits } from '../engine/MovementModel';
 import {
@@ -108,9 +109,35 @@ const STROKE_TIMING: Partial<Record<AnimState, StrokeTiming>> = {
   swing_serve: { duration: 0.54, contact: 0.3, fwd: 0.14 },
 };
 
+/** Active stroke timing (uses M6 video-calibrated values when M6 is enabled) */
+function getEffectiveStrokeTiming(state: AnimState): StrokeTiming | undefined {
+  const base = STROKE_TIMING[state];
+  if (!base) return undefined;
+  if (!motionOn('m6')) return base;
+  return M6_TIMING_PARAMS.strokeTiming[state] ?? base;
+}
+
+/** M6 video-calibrated forward-swing curve scale for the given stroke state */
+function getM6CurveScale(state: AnimState): number {
+  if (!motionOn('m6')) return 1;
+  switch (state) {
+    case 'swing_overhead':
+    case 'swing_smash':
+    case 'jump_smash':
+      return M6_TIMING_PARAMS.overheadForwardScale;
+    case 'swing_forehand':
+    case 'swing_backhand':
+    case 'swing_net_touch':
+    case 'swing_underhand_lunge':
+      return M6_TIMING_PARAMS.driveForwardScale;
+    default:
+      return 1;
+  }
+}
+
 /** Seconds a stroke must start before contact (used by AI / human auto-timing to schedule the swing) */
 export function getStrokeLeadTime(state: AnimState): number {
-  return STROKE_TIMING[state]?.contact ?? 0.25;
+  return getEffectiveStrokeTiming(state)?.contact ?? 0.25;
 }
 
 /**
@@ -140,6 +167,9 @@ const _m5v = new THREE.Vector3();
 const ROUND_HEAD_MIN_HEIGHT = 1.08;
 /** M10 (realism P4): knee / hip absorption after a jump-smash landing before recovery starts (s) */
 const JUMP_LAND_BUFFER = 0.13;
+function getJumpLandBuffer(): number {
+  return motionOn('m6') ? M6_TIMING_PARAMS.jumpLandBuffer : JUMP_LAND_BUFFER;
+}
 /** M10 (realism S7): racket rotation about the handle for the backhand (thumb) grip (rad, ~24 deg) */
 const GRIP_BACKHAND_ROT = 0.42;
 /** M10 contact IK: half-width of the bell around contact (s, male timing) */
@@ -1086,7 +1116,7 @@ export class ProceduralCharacter {
       case 'swing_smash':
         return 'rear';
       case 'jump_smash':
-        return tRel > this.jumpRise + (motionOn('m10') ? JUMP_LAND_BUFFER : 0.04) ? 'rear' : null;
+        return tRel > this.jumpRise + (motionOn('m10') ? getJumpLandBuffer() : 0.04) ? 'rear' : null;
       case 'swing_forehand':
       case 'swing_backhand':
         return 'side';
@@ -1110,7 +1140,7 @@ export class ProceduralCharacter {
     const tRel = this.animTimer - this.strokeContactTime;
     if (tRel <= 0) return 0;
     if (tRel < this.jumpRise) return 1;
-    return tRel < this.jumpRise + JUMP_LAND_BUFFER ? 2 : 0;
+    return tRel < this.jumpRise + getJumpLandBuffer() ? 2 : 0;
   }
 
   /** M3: seconds spent in the current net-lunge stance since the heel strike */
@@ -1378,7 +1408,7 @@ export class ProceduralCharacter {
       // Locked from the coil until just after contact, then free to flow into recovery footwork
       // M10 (P4): a jump smash stays locked through the flight and the landing absorption
       if (this.animState === 'jump_smash' && motionOn('m10')) {
-        return this.animTimer < this.strokeContactTime + this.jumpRise + JUMP_LAND_BUFFER;
+        return this.animTimer < this.strokeContactTime + this.jumpRise + getJumpLandBuffer();
       }
       return this.animTimer < this.strokeContactTime + 0.12;
     }
@@ -1437,6 +1467,7 @@ export class ProceduralCharacter {
     this.animState = 'split_step';
     this.animTimer = 0;
     this.animDuration = 0.2;
+    if (motionOn('m6')) this.animDuration = M6_TIMING_PARAMS.splitStepDuration;
     this.pendingDust = 'step';
 
     const baseYaw = this.team === 'near' ? Math.PI : 0;
@@ -1552,7 +1583,7 @@ export class ProceduralCharacter {
   }
 
   private startStrokeAnim(state: AnimState, isBackhand: boolean, variant: StrokeVariant = 'std'): void {
-    const tm = STROKE_TIMING[state]!;
+    const tm = getEffectiveStrokeTiming(state)!;
     const femaleSlow = this.palette.gender === 'F' ? 1.1 : 1.0;
     this.animState = state;
     this.strokeVariant = variant;
@@ -1562,7 +1593,7 @@ export class ProceduralCharacter {
     this.animDuration = tm.duration;
     this.strokeContactTime = tm.contact;
     this.strokeFwd = tm.fwd * femaleSlow;
-    this.strokeCurveScale = strokeTimeScaleFor(this.palette.gender);
+    this.strokeCurveScale = strokeTimeScaleFor(this.palette.gender) * getM6CurveScale(state);
     this.lungeSide = isBackhand ? -1 : 1;
     this.lungeRecoilFired = false;
     this.scissorSwapFired = false;
@@ -3323,7 +3354,7 @@ export class ProceduralCharacter {
         } else if (motionOn('m10')) {
           // M10 (P4): fast knee / hip absorption (~45 ms), held low through the landing buffer,
           // then a slower rise while the recovery steps start
-          const u = (this.animTimer - landT) / JUMP_LAND_BUFFER;
+          const u = (this.animTimer - landT) / getJumpLandBuffer();
           landBend =
             u < 0.35 ? Math.sin((u / 0.35) * Math.PI * 0.5) : u < 1.6 ? 0.5 + 0.5 * Math.cos(((u - 0.35) / 1.25) * Math.PI) : 0;
           pose.bodyY -= (0.1 + 0.25 * this.jumpHeight) * landBend;

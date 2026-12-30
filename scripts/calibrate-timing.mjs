@@ -6,6 +6,7 @@
  *   node scripts/calibrate-timing.mjs
  *   node scripts/calibrate-timing.mjs --csv docs/timing/video-timing-data.csv --write-report docs/timing/calibration-report.md
  *   node scripts/calibrate-timing.mjs --recalc   # auto-fill ms & default uncertainty_ms in CSV
+ *   node scripts/calibrate-timing.mjs --write-params src/characters/M6TimingParams.ts
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -54,11 +55,13 @@ function parseArgs(argv) {
   const args = {
     csv: path.join(ROOT, 'docs/timing/video-timing-data.csv'),
     writeReport: null,
+    writeParams: null,
     recalc: false,
   };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === '--csv' && argv[i + 1]) args.csv = path.resolve(argv[++i]);
     else if (argv[i] === '--write-report' && argv[i + 1]) args.writeReport = path.resolve(argv[++i]);
+    else if (argv[i] === '--write-params' && argv[i + 1]) args.writeParams = path.resolve(argv[++i]);
     else if (argv[i] === '--recalc') args.recalc = true;
   }
   return args;
@@ -161,6 +164,7 @@ function readCurrentGameParams() {
     lungeRecoilTime: matchNum(moveSrc, /LUNGE_RECOIL_TIME\s*=\s*([\d.]+)/),
     lungeStanceTarget: matchNum(footSrc, /LUNGE_STANCE_TARGET\s*=\s*([\d.]+)/),
     netRecoveryTarget: matchNum(footSrc, /NET_RECOVERY_TARGET\s*=\s*([\d.]+)/),
+    jumpLandBuffer: matchNum(procSrc, /JUMP_LAND_BUFFER\s*=\s*([\d.]+)/),
     overheadOnset: matchNum(curvesSrc, /function overheadTable[\s\S]{0,220}?onset:\s*-([\d.]+)/),
     forehandOnset: matchNum(curvesSrc, /function forehandTable[\s\S]{0,220}?onset:\s*-([\d.]+)/),
     netOnset: matchNum(curvesSrc, /function lungeTable[\s\S]{0,650}?onset:\s*net\s*\?\s*-([\d.]+)/),
@@ -202,6 +206,166 @@ function getGameBaselineMs(event, params) {
     default:
       return null;
   }
+}
+
+const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const round3 = (v) => Math.round(v * 1000) / 1000;
+
+/**
+ * Confidence-weighted shrinkage from baseline toward measured video median:
+ *   weight = n / (n + minSamples)
+ * Guarantees zero shift at n = 0, gentle conservative blending when n < minSamples,
+ * and smooth convergence to measured video timing as samples grow.
+ */
+function shrinkMs(baselineMs, stats, minSamples, loMs, hiMs) {
+  if (!stats || stats.n === 0 || !Number.isFinite(baselineMs)) {
+    return {
+      n: 0,
+      weight: 0,
+      baselineMs: Math.round(baselineMs),
+      measuredMedianMs: null,
+      measuredMeanMs: null,
+      calibratedMs: Math.round(baselineMs),
+    };
+  }
+  const weight = stats.n / (stats.n + minSamples);
+  const blended = baselineMs + weight * (stats.median - baselineMs);
+  const calibratedMs = clampNum(blended, loMs, hiMs);
+  return {
+    n: stats.n,
+    weight: round3(weight),
+    baselineMs: Math.round(baselineMs),
+    measuredMedianMs: Math.round(stats.median),
+    measuredMeanMs: Math.round(stats.mean),
+    calibratedMs: Math.round(calibratedMs),
+  };
+}
+
+function buildCalibratedParams(statsByEvent, params) {
+  const splitStep = shrinkMs((params.splitStepDuration ?? 0.2) * 1000, statsByEvent.a2, VALID_EVENTS.a2.minSamples, 120, 280);
+  const lungeStance = shrinkMs((params.lungeStanceTarget ?? 0.64) * 1000, statsByEvent.b3, VALID_EVENTS.b3.minSamples, 400, 780);
+  const netRecovery = shrinkMs((params.netRecoveryTarget ?? 0.88) * 1000, statsByEvent.b4, VALID_EVENTS.b4.minSamples, 550, 1050);
+  const jumpLand = shrinkMs((params.jumpLandBuffer ?? 0.13) * 1000, statsByEvent.c2, VALID_EVENTS.c2.minSamples, 100, 220);
+
+  const overheadOnsetBase = (params.overheadOnset ?? 0.185) * 1000;
+  const overheadOnset = shrinkMs(overheadOnsetBase, statsByEvent.d1, VALID_EVENTS.d1.minSamples, 155, 225);
+  const overheadForwardScale = round3(clampNum(overheadOnset.calibratedMs / overheadOnsetBase, 0.85, 1.2));
+
+  const overheadFollowBase = params.timings.swing_overhead
+    ? (params.timings.swing_overhead.duration - params.timings.swing_overhead.contact) * 1000
+    : 300;
+  const overheadFollow = shrinkMs(overheadFollowBase, statsByEvent.d3, VALID_EVENTS.d3.minSamples, 220, 380);
+
+  const driveFwdBase = (params.timings.swing_forehand?.fwd ?? 0.12) * 1000;
+  const driveFwd = shrinkMs(driveFwdBase, statsByEvent.e1, VALID_EVENTS.e1.minSamples, 85, 150);
+  const driveForwardScale = round3(clampNum(driveFwd.calibratedMs / driveFwdBase, 0.78, 1.2));
+
+  const t = params.timings;
+  const scaleTiming = (base, fwdScale, followMsOverride = null) => {
+    if (!base) return null;
+    const fwd = round3(clampNum(base.fwd * fwdScale, 0.07, 0.25));
+    const follow = followMsOverride != null ? followMsOverride / 1000 : base.duration - base.contact;
+    const duration = round3(Math.max(base.contact + 0.18, base.contact + follow));
+    return { duration, contact: round3(base.contact), fwd };
+  };
+
+  return {
+    calibration: {
+      splitStepDuration: splitStep,
+      lungeStanceTarget: lungeStance,
+      netRecoveryTarget: netRecovery,
+      jumpLandBuffer: jumpLand,
+      overheadOnset,
+      overheadFollowThrough: overheadFollow,
+      driveForward: driveFwd,
+    },
+    values: {
+      splitStepDuration: round3(splitStep.calibratedMs / 1000),
+      lungeStanceTarget: round3(lungeStance.calibratedMs / 1000),
+      netRecoveryTarget: round3(netRecovery.calibratedMs / 1000),
+      jumpLandBuffer: round3(jumpLand.calibratedMs / 1000),
+      overheadForwardScale,
+      driveForwardScale,
+      strokeTiming: {
+        swing_overhead: scaleTiming(t.swing_overhead, overheadForwardScale, overheadFollow.calibratedMs),
+        swing_smash: scaleTiming(t.swing_smash, overheadForwardScale, overheadFollow.calibratedMs),
+        jump_smash: scaleTiming(t.jump_smash, overheadForwardScale),
+        swing_forehand: scaleTiming(t.swing_forehand, driveForwardScale),
+        swing_backhand: scaleTiming(t.swing_backhand, driveForwardScale),
+        swing_net_touch: scaleTiming(t.swing_net_touch, driveForwardScale),
+        swing_underhand_lunge: scaleTiming(t.swing_underhand_lunge, driveForwardScale),
+      },
+    },
+  };
+}
+
+function generateM6ParamsTs(csvRelPath, totalRows, usableRows, calibrated) {
+  const meta = {
+    sourceCsv: csvRelPath,
+    totalRows,
+    measuredRows: usableRows,
+    events: calibrated.calibration,
+  };
+  return `/**
+ * Auto-generated M6 video-timing calibration parameters.
+ * Source: ${csvRelPath} (${usableRows} measured 1x rows / ${totalRows} total rows)
+ *
+ * Regenerate after adding measurements to the CSV:
+ *   npm run m6:calibrate
+ *   # or: npm run m6:apply
+ *
+ * Active when MotionFlags.m6 is enabled (?motion=new, default).
+ * Disable with ?motion=-m6 or ?motion=legacy for exact baseline A/B comparison.
+ */
+
+export interface M6StrokeTimingOverride {
+  duration: number;
+  contact: number;
+  fwd: number;
+}
+
+export interface M6EventCalibrationSummary {
+  n: number;
+  weight: number;
+  baselineMs: number;
+  measuredMedianMs: number | null;
+  measuredMeanMs: number | null;
+  calibratedMs: number;
+}
+
+export interface M6TimingParams {
+  /** Split-step animation duration (s), calibrated from event a2 */
+  splitStepDuration: number;
+  /** Net lunge heel-strike to push-off stance target (s), calibrated from event b3 */
+  lungeStanceTarget: number;
+  /** Net lunge push-off to midcourt recovery target (s), calibrated from event b4 */
+  netRecoveryTarget: number;
+  /** Jump-smash landing knee/hip absorption buffer (s), calibrated from event c2 */
+  jumpLandBuffer: number;
+  /** Overhead / smash curve forward-swing time scale, calibrated from event d1 */
+  overheadForwardScale: number;
+  /** Drive / backhand / net curve forward-swing time scale, calibrated from event e1 */
+  driveForwardScale: number;
+  /** Contact-aligned stroke timing overrides (s) */
+  strokeTiming: Partial<Record<string, M6StrokeTimingOverride>>;
+}
+
+export const M6_TIMING_META: {
+  sourceCsv: string;
+  totalRows: number;
+  measuredRows: number;
+  events: Record<string, M6EventCalibrationSummary>;
+} = ${JSON.stringify(meta, null, 2)};
+
+export const M6_TIMING_PARAMS: M6TimingParams = ${JSON.stringify(calibrated.values, null, 2)};
+
+if (typeof window !== 'undefined') {
+  (window as unknown as { __islandM6Timing: unknown }).__islandM6Timing = {
+    params: M6_TIMING_PARAMS,
+    meta: M6_TIMING_META,
+  };
+}
+`;
 }
 
 function main() {
@@ -317,11 +481,13 @@ function main() {
   lines.push('| Event | 說明 | n (M/W) | 實測 Mean ± SD (ms) | Median [P25–P75] (ms) | 遊戲現行參數 | 差異 Δms | 樣本狀態 |');
   lines.push('|---|---|---:|---:|---:|---|---:|---|');
 
+  const statsByEvent = {};
   for (const [ev, meta] of Object.entries(VALID_EVENTS)) {
     const rowsEv = usable.filter((r) => r.event === ev);
     const mCount = rowsEv.filter((r) => r.gender === 'M').length;
     const wCount = rowsEv.filter((r) => r.gender === 'W').length;
     const st = summarize(rowsEv.map((r) => r._ms));
+    statsByEvent[ev] = st;
     const base = getGameBaselineMs(ev, params);
     const baseStr = base ? `${base.label} = ${Math.round(base.ms)} ms` : '—';
     if (!st) {
@@ -334,6 +500,30 @@ function main() {
       );
     }
   }
+
+  const calibrated = buildCalibratedParams(statsByEvent, params);
+
+  lines.push('');
+  lines.push('## M6 CSV 校正輸出參數（信賴權重收縮 `w = n / (n + minSamples)`）');
+  lines.push('');
+  lines.push('| 參數 | 來源事件 | 樣本 n | 權重 w | 基準值 (ms) | 實測中位數 (ms) | 套用值 (ms) |');
+  lines.push('|---|---|---:|---:|---:|---:|---:|');
+  const eventTag = {
+    splitStepDuration: 'a2',
+    lungeStanceTarget: 'b3',
+    netRecoveryTarget: 'b4',
+    jumpLandBuffer: 'c2',
+    overheadOnset: 'd1',
+    overheadFollowThrough: 'd3',
+    driveForward: 'e1',
+  };
+  for (const [key, info] of Object.entries(calibrated.calibration)) {
+    lines.push(
+      `| \`${key}\` | \`${eventTag[key] ?? '—'}\` | ${info.n} | ${(info.weight * 100).toFixed(0)}% | ${info.baselineMs} | ${info.measuredMedianMs ?? '—'} | **${info.calibratedMs}** |`
+    );
+  }
+  lines.push('');
+  lines.push(`- \`overheadForwardScale = ${calibrated.values.overheadForwardScale}\`, \`driveForwardScale = ${calibrated.values.driveForwardScale}\``);
 
   lines.push('');
   lines.push('## 目前遊戲內讀取到的原始參數快照');
@@ -353,6 +543,13 @@ function main() {
     fs.mkdirSync(path.dirname(args.writeReport), { recursive: true });
     fs.writeFileSync(args.writeReport, report, 'utf8');
     console.log(`[ok] Wrote report to ${path.relative(ROOT, args.writeReport)}`);
+  }
+
+  if (args.writeParams) {
+    const tsCode = generateM6ParamsTs(path.relative(ROOT, args.csv), records.length, usable.length, calibrated);
+    fs.mkdirSync(path.dirname(args.writeParams), { recursive: true });
+    fs.writeFileSync(args.writeParams, tsCode, 'utf8');
+    console.log(`[ok] Wrote M6 timing params to ${path.relative(ROOT, args.writeParams)}`);
   }
 }
 

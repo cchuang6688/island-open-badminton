@@ -44,7 +44,7 @@ const KIND_PATTERNS = [
   { re: /(?:^|[_-])(serve)(?:[_-]|$)/i, kind: 'serve' },
 ];
 
-const HELP = `Usage: node scripts/m6-pipeline.mjs <import|verify|calibrate> [options]
+const HELP = `Usage: node scripts/m6-pipeline.mjs <import|verify|calibrate|apply> [options]
 
 Subcommands:
   import      Batch-convert .mot/.sto/.bvh files in --in <dir> using tools/mocap/convert.mjs
@@ -65,7 +65,8 @@ Subcommands:
   verify      Audit src/characters/mocap/*.json AND run a full synthetic pipeline smoke test
               against tools/mocap/samples/ in a temporary directory.
 
-  calibrate   Run video-timing CSV recalc + calibration report + M6 mocap library audit.
+  calibrate   Run video-timing CSV recalc + calibration report + M6TimingParams.ts generation + M6 mocap library audit.
+  apply       Regenerate src/characters/M6TimingParams.ts + calibration report from docs/timing/video-timing-data.csv.
 `;
 
 function parseFlags(argv) {
@@ -357,10 +358,17 @@ function runVerify() {
 }
 
 function runCalibrate() {
-  console.log('=== 1. Video Timing CSV Calibration ===');
+  console.log('=== 1. Video Timing CSV Calibration & App Parameter Export ===');
   execFileSync(
     process.execPath,
-    [CALIBRATE_BIN, '--recalc', '--write-report', path.join(ROOT, 'docs/timing/calibration-report.md')],
+    [
+      CALIBRATE_BIN,
+      '--recalc',
+      '--write-report',
+      path.join(ROOT, 'docs/timing/calibration-report.md'),
+      '--write-params',
+      path.join(ROOT, 'src/characters/M6TimingParams.ts'),
+    ],
     { cwd: ROOT, stdio: 'inherit' }
   );
   console.log('=== 2. M6 Bundled Clip Audit ===');
@@ -370,6 +378,21 @@ function runCalibrate() {
     audit.issues.forEach((i) => console.error(`  ! ${i}`));
     process.exit(1);
   }
+}
+
+function runApply() {
+  execFileSync(
+    process.execPath,
+    [
+      CALIBRATE_BIN,
+      '--recalc',
+      '--write-report',
+      path.join(ROOT, 'docs/timing/calibration-report.md'),
+      '--write-params',
+      path.join(ROOT, 'src/characters/M6TimingParams.ts'),
+    ],
+    { cwd: ROOT, stdio: 'inherit' }
+  );
 }
 
 function main() {
@@ -382,6 +405,7 @@ function main() {
   if (cmd === 'import') runImport(flags);
   else if (cmd === 'verify') runVerify();
   else if (cmd === 'calibrate') runCalibrate();
+  else if (cmd === 'apply') runApply();
   else {
     console.error(`[m6-pipeline] Unknown subcommand "${cmd}".`);
     console.log(HELP);

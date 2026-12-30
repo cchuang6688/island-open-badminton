@@ -12,7 +12,8 @@
     "timing:recalc": "node scripts/calibrate-timing.mjs --recalc --write-report docs/timing/calibration-report.md",
     "m6:import": "node scripts/m6-pipeline.mjs import",
     "m6:verify": "node scripts/m6-pipeline.mjs verify",
-    "m6:calibrate": "node scripts/m6-pipeline.mjs calibrate"
+    "m6:calibrate": "node scripts/m6-pipeline.mjs calibrate",
+    "m6:apply": "node scripts/m6-pipeline.mjs apply"
   },
   "dependencies": {
     "three": "^0.172.0"

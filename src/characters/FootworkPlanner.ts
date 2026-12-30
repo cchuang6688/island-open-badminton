@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { MoveLimits, timeToCover } from '../engine/MovementModel';
 import { motionOn } from './MotionConfig';
+import { M6_TIMING_PARAMS } from './M6TimingParams';
 import { CubicLeadIn, P2, PelvisProfile, buildPelvisProfile, samplePelvisProfile } from './FootworkProfile';
 
 /** M3 switch (per-step push-off pelvis, recovery patterns, lunge details) */
@@ -443,6 +444,16 @@ export const LUNGE_STANCE_TARGET = 0.64;
 /** Net recovery: push-off to base target (Kuntze 2010 ~0.87 s) */
 export const NET_RECOVERY_TARGET = 0.88;
 
+/** Active net lunge stance target (uses M6 video-calibrated value when M6 is enabled) */
+export function getLungeStanceTarget(): number {
+  return motionOn('m6') ? M6_TIMING_PARAMS.lungeStanceTarget : LUNGE_STANCE_TARGET;
+}
+
+/** Active net recovery target (uses M6 video-calibrated value when M6 is enabled) */
+export function getNetRecoveryTarget(): number {
+  return motionOn('m6') ? M6_TIMING_PARAMS.netRecoveryTarget : NET_RECOVERY_TARGET;
+}
+
 /**
  * M3 recovery patterns back to base after a stroke. `kind` comes from the stroke just played
  * ('net' lunge, 'rear' overhead with scissor, 'side' drive / side lunge); the geometry must agree
@@ -494,10 +505,10 @@ export function planRecovery(p: {
     const stance = Math.max(0, p.stanceSoFar ?? 0);
     // the lead (racket) foot lifts when the stance reaches its target; the pelvis starts pushing
     // back (lead foot still planted) ~0.26 s before that
-    const tLead = Math.min(0.5, Math.max(0.2, LUNGE_STANCE_TARGET - stance));
+    const tLead = Math.min(0.5, Math.max(0.2, getLungeStanceTarget() - stance));
     leadLiftAt = tLead;
     hold = Math.max(0, tLead - 0.26);
-    const run = Math.max(NET_RECOVERY_TARGET * THREE.MathUtils.clamp(D / 1.9, 0.75, 1.1), need * 1.08 + 0.03);
+    const run = Math.max(getNetRecoveryTarget() * THREE.MathUtils.clamp(D / 1.9, 0.75, 1.1), need * 1.08 + 0.03);
     total = hold + run;
     // rear foot: the trailing foot comes in toward the lead foot (drag / step-in) or hops
     const towardLead = new THREE.Vector3().subVectors(p.rightFoot, p.leftFoot).setY(0);
