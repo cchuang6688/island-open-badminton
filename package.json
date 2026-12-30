@@ -9,6 +9,8 @@
     "preview": "vite preview --host 0.0.0.0 --port 4173",
     "start": "node server.mjs",
     "timing:calibrate": "node scripts/calibrate-timing.mjs --write-report docs/timing/calibration-report.md",
+    "footwork:calibrate": "node scripts/calibrate-footwork.mjs --write-params src/characters/M6FootworkParams.ts --write-report docs/timing/footwork-calibration-report.md",
+    "footwork:self-test": "node scripts/calibrate-footwork.mjs --self-test",
     "timing:recalc": "node scripts/calibrate-timing.mjs --recalc --write-report docs/timing/calibration-report.md",
     "m6:import": "node scripts/m6-pipeline.mjs import",
     "m6:verify": "node scripts/m6-pipeline.mjs verify",
