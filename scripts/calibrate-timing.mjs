@@ -65,7 +65,15 @@ const R1_MIN_SAMPLES = { a1: 5, a2: 5, b1: 10, b2: 10, b3: 10, b4: 5, c1: 5, c2:
  */
 const ROW_WEIGHTS = {
   V015: { weight: 0.5, reason: 'b4 終點記為「回到中場（短回位）」，不確定是否為下一個分腿跳落地；重新量測前只算半筆' },
+  V041: { weight: 0, reason: '自動 CV「net recovery」終點是回到中心（1033 ms，超過實驗室「到中心」880 ms），不是 b4 的「下一個分腿跳落地」；N3 不採用' },
+  V093: { weight: 0, reason: '自動 CV「net recovery」終點是回到中心（933 ms），不是 b4 的「下一個分腿跳落地」；N3 不採用（且為女子資料）' },
 };
+
+/**
+ * N3 (round 2): the calibrated values are men's values; the game scales women by stature (211/183), so women's
+ * rows must not be mixed into them (that would count the women's slower timing twice). Round 1 keeps all rows.
+ */
+const N3_GENDER = 'M';
 
 /**
  * N3 (round 2): match-video priors (ms). The calibration starts from these match values instead of the
@@ -372,7 +380,8 @@ function buildCalibratedParamsR1(statsByEvent, params) {
  *  - base = the match prior (MATCH_PRIORS) for a2 / b3 / b4 / b5 / d3, the lab value only caps the result;
  *  - every event uses minSamples 5, so 3-5 samples get roughly half weight (w = n / (n + 5));
  *  - row weights (ROW_WEIGHTS) give an effective n and a weighted median;
- *  - women: no measured rows, so the male values are used and the game scales them by stature (211/183).
+ *  - men's rows only (N3_GENDER); the game scales them for women by stature (211/183). The women's rows in the
+ *    CSV (auto CV, from main afe2324) are reported but not used until a women's timing set exists.
  */
 function buildCalibratedParamsN3(statsByEvent, params) {
   const ms5 = (ev) => VALID_EVENTS[ev].minSamples;
@@ -475,8 +484,8 @@ function generateM6ParamsTs(csvRelPath, totalRows, usableRows, r1, n3) {
  *   M6_TIMING_PARAMS_N3  round 2 (N3): match-video priors, lab values only as upper bounds, minSamples 5,
  *                        b4 = push-off -> next split-step landing, b5 = push-off -> first recovery step touchdown
  * M6_TIMING_PARAMS reads the N3 set when motionOn('n3') (default) and the R1 set otherwise (?motion=r1 / -n3).
- * Women: the CSV has no measured women's rows yet (V027-V038 empty), so both sets are male values; the game
- * scales them for women by stature (211/183).
+ * Women: R1 uses every row (as main does); N3 uses men's rows only. The game scales the values for women
+ * by stature (211/183).
  * Active when MotionFlags.m6 is enabled; ?motion=-m6 / legacy uses the hard-coded pre-M6 constants.
  */
 import { motionOn } from './MotionConfig';
@@ -684,7 +693,7 @@ function main() {
     const wCount = rowsEv.filter((r) => r.gender === 'W').length;
     const st = summarize(rowsEv.map((r) => r._ms));
     statsByEvent[ev] = st;
-    statsByEventW[ev] = summarizeWeighted(rowsEv);
+    statsByEventW[ev] = summarizeWeighted(rowsEv.filter((r) => r.gender === N3_GENDER));
     const base = getGameBaselineMs(ev, params);
     const baseStr = base ? `${base.label} = ${Math.round(base.ms)} ms` : '—';
     if (!st) {

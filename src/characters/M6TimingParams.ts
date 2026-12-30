@@ -1,6 +1,6 @@
 /**
  * Auto-generated M6 video-timing calibration parameters (scripts/calibrate-timing.mjs, do not edit by hand).
- * Source: docs/timing/video-timing-data.csv (26 measured 1x rows / 38 total rows)
+ * Source: docs/timing/video-timing-data.csv (85 measured 1x rows / 97 total rows)
  *
  * Regenerate after adding measurements to the CSV:
  *   npm run m6:apply      # or: npm run m6:calibrate
@@ -10,8 +10,8 @@
  *   M6_TIMING_PARAMS_N3  round 2 (N3): match-video priors, lab values only as upper bounds, minSamples 5,
  *                        b4 = push-off -> next split-step landing, b5 = push-off -> first recovery step touchdown
  * M6_TIMING_PARAMS reads the N3 set when motionOn('n3') (default) and the R1 set otherwise (?motion=r1 / -n3).
- * Women: the CSV has no measured women's rows yet (V027-V038 empty), so both sets are male values; the game
- * scales them for women by stature (211/183).
+ * Women: R1 uses every row (as main does); N3 uses men's rows only. The game scales the values for women
+ * by stature (211/183).
  * Active when MotionFlags.m6 is enabled; ?motion=-m6 / legacy uses the hard-coded pre-M6 constants.
  */
 import { motionOn } from './MotionConfig';
@@ -64,17 +64,17 @@ export interface M6TimingMeta {
 
 export const M6_TIMING_META_R1: M6TimingMeta = {
   "sourceCsv": "docs/timing/video-timing-data.csv",
-  "totalRows": 38,
-  "measuredRows": 26,
+  "totalRows": 97,
+  "measuredRows": 85,
   "scheme": "r1: lab/game baseline, minSamples 5-10",
   "events": {
     "splitStepDuration": {
-      "n": 4,
-      "weight": 0.444,
+      "n": 6,
+      "weight": 0.545,
       "baselineMs": 200,
       "measuredMedianMs": 133,
-      "measuredMeanMs": 125,
-      "calibratedMs": 170
+      "measuredMeanMs": 128,
+      "calibratedMs": 163
     },
     "lungeStanceTarget": {
       "n": 2,
@@ -85,109 +85,109 @@ export const M6_TIMING_META_R1: M6TimingMeta = {
       "calibratedMs": 603
     },
     "netRecoveryTarget": {
-      "n": 1,
-      "weight": 0.167,
+      "n": 3,
+      "weight": 0.375,
       "baselineMs": 880,
-      "measuredMedianMs": 233,
-      "measuredMeanMs": 233,
-      "calibratedMs": 772
+      "measuredMedianMs": 933,
+      "measuredMeanMs": 733,
+      "calibratedMs": 900
     },
     "jumpLandBuffer": {
-      "n": 2,
-      "weight": 0.286,
+      "n": 3,
+      "weight": 0.375,
       "baselineMs": 130,
-      "measuredMedianMs": 167,
-      "measuredMeanMs": 167,
-      "calibratedMs": 140
-    },
-    "overheadOnset": {
-      "n": 2,
-      "weight": 0.167,
-      "baselineMs": 185,
-      "measuredMedianMs": 200,
-      "measuredMeanMs": 200,
-      "calibratedMs": 188
-    },
-    "overheadFollowThrough": {
-      "n": 1,
-      "weight": 0.167,
-      "baselineMs": 300,
       "measuredMedianMs": 133,
       "measuredMeanMs": 133,
-      "calibratedMs": 272
+      "calibratedMs": 131
     },
-    "driveForward": {
+    "overheadOnset": {
+      "n": 9,
+      "weight": 0.474,
+      "baselineMs": 185,
+      "measuredMedianMs": 233,
+      "measuredMeanMs": 226,
+      "calibratedMs": 208
+    },
+    "overheadFollowThrough": {
       "n": 2,
       "weight": 0.286,
+      "baselineMs": 300,
+      "measuredMedianMs": 117,
+      "measuredMeanMs": 117,
+      "calibratedMs": 248
+    },
+    "driveForward": {
+      "n": 30,
+      "weight": 0.857,
       "baselineMs": 120,
-      "measuredMedianMs": 84,
-      "measuredMeanMs": 84,
-      "calibratedMs": 110
+      "measuredMedianMs": 133,
+      "measuredMeanMs": 144,
+      "calibratedMs": 131
     }
   }
 };
 
 export const M6_TIMING_PARAMS_R1: M6TimingParams = {
-  "splitStepDuration": 0.17,
-  "splitLandToFirstStep": 0.02,
+  "splitStepDuration": 0.163,
+  "splitLandToFirstStep": 0.013,
   "lungeStanceTarget": 0.603,
-  "netRecoveryTarget": 0.772,
+  "netRecoveryTarget": 0.9,
   "netRecoveryFirstStep": 0.26,
-  "jumpLandBuffer": 0.14,
-  "overheadForwardScale": 1.016,
-  "driveForwardScale": 0.917,
+  "jumpLandBuffer": 0.131,
+  "overheadForwardScale": 1.124,
+  "driveForwardScale": 1.092,
   "strokeTiming": {
     "swing_overhead": {
-      "duration": 0.732,
+      "duration": 0.708,
       "contact": 0.46,
-      "fwd": 0.183
+      "fwd": 0.202
     },
     "swing_smash": {
-      "duration": 0.732,
+      "duration": 0.708,
       "contact": 0.46,
-      "fwd": 0.173
+      "fwd": 0.191
     },
     "jump_smash": {
       "duration": 0.96,
       "contact": 0.44,
-      "fwd": 0.173
+      "fwd": 0.191
     },
     "swing_forehand": {
       "duration": 0.54,
       "contact": 0.25,
-      "fwd": 0.11
+      "fwd": 0.131
     },
     "swing_backhand": {
       "duration": 0.54,
       "contact": 0.25,
-      "fwd": 0.11
+      "fwd": 0.131
     },
     "swing_net_touch": {
       "duration": 0.62,
       "contact": 0.3,
-      "fwd": 0.083
+      "fwd": 0.098
     },
     "swing_underhand_lunge": {
       "duration": 0.66,
       "contact": 0.3,
-      "fwd": 0.11
+      "fwd": 0.131
     }
   }
 };
 
 export const M6_TIMING_META_N3: M6TimingMeta = {
   "sourceCsv": "docs/timing/video-timing-data.csv",
-  "totalRows": 38,
-  "measuredRows": 26,
+  "totalRows": 97,
+  "measuredRows": 85,
   "scheme": "n3: match prior, lab cap, minSamples 5, row weights",
   "events": {
     "splitLandToFirstStep": {
-      "n": 4,
-      "weight": 0.444,
+      "n": 6,
+      "weight": 0.545,
       "baselineMs": 140,
       "measuredMedianMs": 133,
-      "measuredMeanMs": 125,
-      "calibratedMs": 137,
+      "measuredMeanMs": 128,
+      "calibratedMs": 136,
       "labMaxMs": 250
     },
     "lungeStanceTarget": {
@@ -218,20 +218,20 @@ export const M6_TIMING_META_N3: M6TimingMeta = {
       "labMaxMs": 320
     },
     "jumpLandBuffer": {
-      "n": 2,
-      "weight": 0.286,
+      "n": 3,
+      "weight": 0.375,
       "baselineMs": 130,
-      "measuredMedianMs": 167,
-      "measuredMeanMs": 167,
-      "calibratedMs": 140
+      "measuredMedianMs": 133,
+      "measuredMeanMs": 133,
+      "calibratedMs": 131
     },
     "overheadOnset": {
-      "n": 2,
-      "weight": 0.286,
+      "n": 6,
+      "weight": 0.545,
       "baselineMs": 185,
-      "measuredMedianMs": 200,
-      "measuredMeanMs": 200,
-      "calibratedMs": 189
+      "measuredMedianMs": 250,
+      "measuredMeanMs": 239,
+      "calibratedMs": 220
     },
     "overheadFollowThrough": {
       "n": 1,
@@ -243,60 +243,60 @@ export const M6_TIMING_META_N3: M6TimingMeta = {
       "labMaxMs": 300
     },
     "driveForward": {
-      "n": 2,
-      "weight": 0.286,
+      "n": 14,
+      "weight": 0.737,
       "baselineMs": 120,
-      "measuredMedianMs": 84,
-      "measuredMeanMs": 84,
-      "calibratedMs": 110
+      "measuredMedianMs": 133,
+      "measuredMeanMs": 148,
+      "calibratedMs": 130
     }
   }
 };
 
 export const M6_TIMING_PARAMS_N3: M6TimingParams = {
-  "splitStepDuration": 0.287,
-  "splitLandToFirstStep": 0.137,
+  "splitStepDuration": 0.286,
+  "splitLandToFirstStep": 0.136,
   "lungeStanceTarget": 0.441,
   "netRecoveryTarget": 0.339,
   "netRecoveryFirstStep": 0.25,
-  "jumpLandBuffer": 0.14,
-  "overheadForwardScale": 1.022,
-  "driveForwardScale": 0.917,
+  "jumpLandBuffer": 0.131,
+  "overheadForwardScale": 1.189,
+  "driveForwardScale": 1.083,
   "strokeTiming": {
     "swing_overhead": {
       "duration": 0.64,
       "contact": 0.46,
-      "fwd": 0.184
+      "fwd": 0.214
     },
     "swing_smash": {
       "duration": 0.64,
       "contact": 0.46,
-      "fwd": 0.174
+      "fwd": 0.202
     },
     "jump_smash": {
       "duration": 0.96,
       "contact": 0.44,
-      "fwd": 0.174
+      "fwd": 0.202
     },
     "swing_forehand": {
       "duration": 0.54,
       "contact": 0.25,
-      "fwd": 0.11
+      "fwd": 0.13
     },
     "swing_backhand": {
       "duration": 0.54,
       "contact": 0.25,
-      "fwd": 0.11
+      "fwd": 0.13
     },
     "swing_net_touch": {
       "duration": 0.62,
       "contact": 0.3,
-      "fwd": 0.083
+      "fwd": 0.097
     },
     "swing_underhand_lunge": {
       "duration": 0.66,
       "contact": 0.3,
-      "fwd": 0.11
+      "fwd": 0.13
     }
   }
 };

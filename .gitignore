@@ -5,3 +5,10 @@ dist/
 .env
 .env.*
 data/video-frames/
+raw_videos/
+raw_opencap/
+tools/m6-auto/.venv/
+tools/m6-auto/.models/
+tools/m6-auto/__pycache__/
+docs/timing/.m6-auto-state.json
+logs/

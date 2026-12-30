@@ -17,3 +17,8 @@ coverage/
 /vite.config.ts
 /index.html
 /data/
+/raw_videos/
+/raw_opencap/
+/tools/m6-auto/.venv/
+/tools/m6-auto/.models/
+/logs/

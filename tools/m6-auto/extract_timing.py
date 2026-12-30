@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+"""
+Stage 2: Zero-Human / Zero-LLM Badminton Video Timing Extractor.
+
+Pure deterministic Computer Vision (OpenCV + MediaPipe Pose) + Audio DSP (ffmpeg + SciPy
+1.5-6 kHz bandpass impact detector) pipeline that extracts a1..e1 timing intervals from
+badminton match videos and pipes them directly into Stage 3 (`qc_filter.py`).
+
+No generative AI / LLM APIs are called anywhere in this script.
+
+Usage:
+  python3 tools/m6-auto/extract_timing.py \
+    --video raw_videos/match.mp4 \
+    --title "Japan Open MS Final" \
+    --channel "BWF TV" \
+    --url "local://match.mp4" \
+    --near-player "Koki Watanabe" --far-player "Christo Popov" \
+    --gender M \
+    --merge-csv docs/timing/video-timing-data.csv --write
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import wave
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# Local Stage 3 QC gate (pure stdlib)
+THIS_DIR = Path(__file__).resolve().parent
+if str(THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(THIS_DIR))
+import qc_filter  # noqa: E402
+
+# Optional CV / DSP libraries (required for full video extraction; kinematic segmenter runs on pure stdlib)
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None  # type: ignore
+
+try:
+    from scipy import signal as scipy_signal
+except ImportError:
+    scipy_signal = None  # type: ignore
+
+try:
+    import mediapipe as mp
+except ImportError:
+    mp = None  # type: ignore
+
+
+# ---------------------------------------------------------------------------
+# Data structures for deterministic kinematic tracks
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PoseFrame:
+    """Per-frame court-mapped kinematics for one player (near or far court)."""
+    frame_idx: int
+    time_s: float
+    conf: float
+    # Court-plane coordinates (metres: z=0 at net, near court z in [0, +6.7], far court z in [-6.7, 0])
+    pelvis_x: float
+    pelvis_z: float
+    pelvis_y: float  # height above ground (metres, upward positive)
+    lead_ankle_x: float
+    lead_ankle_z: float
+    lead_ankle_y: float
+    trail_ankle_y: float
+    knee_angle_deg: float  # 180 = straight, smaller = deeper bend
+    # Racket-side upper-limb kinematics (image/world normalized height & shoulder-elbow-wrist angle)
+    racket_wrist_y: float  # higher = overhead
+    racket_elbow_y: float
+    racket_arm_angle_deg: float  # shoulder-elbow-wrist extension or swing angle
+    occluded: bool = False
+
+
+@dataclass
+class HitEvent:
+    frame_idx: int
+    time_s: float
+    hitter: str  # "near" | "far" | "unknown"
+    source: str  # "dual" | "audio" | "visual"
+    conf: float = 0.9
+
+
+@dataclass
+class VideoMeta:
+    video_title: str
+    channel: str
+    url: str
+    fps: float
+    near_player: str = "Near Player"
+    far_player: str = "Far Player"
+    gender: str = "M"
+    view: str = "broadcast_rear"
+
+
+def format_timestamp(time_s: float, fps: float) -> str:
+    t = max(0.0, time_s)
+    mins = int(t // 60)
+    secs = int(t % 60)
+    sub_frame = int(math.floor((t - math.floor(t)) * fps))
+    return f"{mins:02d}:{secs:02d}+{sub_frame:02d}"
+
+
+# ---------------------------------------------------------------------------
+# Stage 2.1: Broadcast-Rear Camera & Slow-Motion / Replay Filter
+# ---------------------------------------------------------------------------
+
+def is_broadcast_rear_frame(frame_bgr: Any) -> bool:
+    """
+    Deterministic check for standard badminton broadcast_rear court view:
+      - Significant green/blue-green court mat area in the middle-lower frame
+      - Sufficient white court line segments via Canny + HoughLinesP
+    """
+    if cv2 is None or np is None:
+        return True
+    h, w = frame_bgr.shape[:2]
+    roi = frame_bgr[int(h * 0.25) : int(h * 0.92), int(w * 0.12) : int(w * 0.88)]
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    # Green / teal badminton court mat (BWF standard green or blue-teal)
+    green_mask = cv2.inRange(hsv, (35, 35, 35), (105, 255, 235))
+    court_ratio = float(np.count_nonzero(green_mask)) / float(green_mask.size + 1e-6)
+    if court_ratio < 0.18:
+        return False
+
+    # White court lines
+    white_mask = cv2.inRange(hsv, (0, 0, 175), (180, 65, 255))
+    edges = cv2.Canny(white_mask, 50, 150)
+    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=45, minLineLength=max(25, w // 25), maxLineGap=12)
+    return lines is not None and len(lines) >= 6
+
+
+def is_slowmo_or_replay(flow_energies: Sequence[float], idx: int, window: int = 15) -> bool:
+    """
+    Detect slow-motion instant replays using optical-flow energy drop relative to live rally median.
+    Slow-motion replays (2x-4x) show abnormally low frame-to-frame motion energy with smooth continuity.
+    """
+    if len(flow_energies) < window * 2:
+        return False
+    sorted_e = sorted(flow_energies)
+    global_med = sorted_e[len(sorted_e) // 2]
+    if global_med <= 1e-6:
+        return False
+    lo = max(0, idx - window // 2)
+    hi = min(len(flow_energies), idx + window // 2 + 1)
+    local_med = sorted(flow_energies[lo:hi])[len(flow_energies[lo:hi]) // 2]
+    # Sustained abnormally low motion energy (< 32% of rally median) indicates slow-motion replay
+    return local_med < global_med * 0.32
+
+
+# ---------------------------------------------------------------------------
+# Stage 2.2: Dual Hit-Instant Detection (Audio 1.5-6 kHz Bandpass + Visual)
+# ---------------------------------------------------------------------------
+
+def detect_audio_hit_frames(
+    video_path: Path,
+    fps: float,
+    *,
+    low_hz: float = 1500.0,
+    high_hz: float = 6000.0,
+    min_gap_s: float = 0.25,
+    mad_k: float = 4.5,
+) -> List[int]:
+    """
+    Extract 16 kHz mono audio with ffmpeg, apply 1.5-6 kHz bandpass filter,
+    and detect sharp badminton stringbed impact transients.
+    """
+    if np is None or scipy_signal is None:
+        return []
+    sr = 16000
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp_wav:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(sr),
+            "-f",
+            "wav",
+            tmp_wav.name,
+        ]
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0:
+            return []
+        try:
+            with wave.open(tmp_wav.name, "rb") as wf:
+                raw = wf.readframes(wf.getnframes())
+        except Exception:
+            return []
+
+    if not raw:
+        return []
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+    if samples.size < sr // 4:
+        return []
+
+    # 4th-order Butterworth bandpass (1.5 - 6 kHz isolates crisp shuttle-stringbed pop)
+    sos = scipy_signal.butter(4, [low_hz, high_hz], btype="bandpass", fs=sr, output="sos")
+    filtered = scipy_signal.sosfiltfilt(sos, samples)
+
+    # Short-window RMS envelope (10 ms)
+    win = max(16, int(sr * 0.01))
+    env = np.sqrt(np.convolve(filtered * filtered, np.ones(win) / win, mode="same"))
+
+    med = float(np.median(env))
+    mad = float(np.median(np.abs(env - med))) + 1e-9
+    threshold = med + mad_k * 1.4826 * mad
+
+    peaks, _ = scipy_signal.find_peaks(env, height=threshold, distance=int(sr * min_gap_s), prominence=mad * 2.5)
+    return [int(round((p / float(sr)) * fps)) for p in peaks]
+
+
+def detect_visual_shuttle_hits(shuttle_xy: Sequence[Optional[Tuple[float, float]]], fps: float) -> List[int]:
+    """
+    Detect shuttle velocity direction reversals + acceleration peaks from (x, y) trajectory.
+    """
+    n = len(shuttle_xy)
+    if n < 5:
+        return []
+    hits: List[int] = []
+    min_gap = max(3, int(round(fps * 0.25)))
+    for i in range(2, n - 2):
+        p0, p1, p2 = shuttle_xy[i - 1], shuttle_xy[i], shuttle_xy[i + 1]
+        if p0 is None or p1 is None or p2 is None:
+            continue
+        v1x, v1y = p1[0] - p0[0], p1[1] - p0[1]
+        v2x, v2y = p2[0] - p1[0], p2[1] - p1[1]
+        sp1 = math.hypot(v1x, v1y)
+        sp2 = math.hypot(v2x, v2y)
+        if sp1 < 2.0 and sp2 < 2.0:
+            continue
+        # Direction reversal (dot product < 0) or sharp acceleration jump
+        dot = v1x * v2x + v1y * v2y
+        acc = math.hypot(v2x - v1x, v2y - v1y)
+        if (dot < 0 and acc > 6.0) or acc > 18.0:
+            if not hits or (i - hits[-1]) >= min_gap:
+                hits.append(i)
+    return hits
+
+
+def align_hit_frames(
+    audio_hits: Sequence[int],
+    visual_hits: Sequence[int],
+    fps: float,
+    tol_frames: int = 2,
+) -> List[HitEvent]:
+    """
+    Cross-align audio impact peaks with visual shuttle reversal frames within +-tol_frames.
+    Dual-confirmed hits receive highest confidence (0.95); single-modality hits are retained
+    with lower confidence (0.80) so single-channel footage still works cleanly.
+    """
+    events: List[HitEvent] = []
+    used_vis = set()
+
+    for af in audio_hits:
+        best_v = None
+        best_d = tol_frames + 1
+        for vi, vf in enumerate(visual_hits):
+            if vi in used_vis:
+                continue
+            d = abs(vf - af)
+            if d <= tol_frames and d < best_d:
+                best_d = d
+                best_v = (vi, vf)
+        if best_v is not None:
+            used_vis.add(best_v[0])
+            f_aligned = int(round(0.5 * (af + best_v[1])))
+            events.append(HitEvent(frame_idx=f_aligned, time_s=f_aligned / fps, hitter="unknown", source="dual", conf=0.95))
+        else:
+            events.append(HitEvent(frame_idx=af, time_s=af / fps, hitter="unknown", source="audio", conf=0.82))
+
+    for vi, vf in enumerate(visual_hits):
+        if vi not in used_vis:
+            events.append(HitEvent(frame_idx=vf, time_s=vf / fps, hitter="unknown", source="visual", conf=0.80))
+
+    events.sort(key=lambda e: e.frame_idx)
+    return events
+
+
+# ---------------------------------------------------------------------------
+# Stage 2.3: Deterministic a1..e1 Kinematic Event Segmentation (Pure Python)
+# ---------------------------------------------------------------------------
+
+def _window_slice(track: Sequence[PoseFrame], f0: int, f1: int) -> List[PoseFrame]:
+    return [pf for pf in track if f0 <= pf.frame_idx <= f1 and not pf.occluded]
+
+
+def _mean_conf(frames: Sequence[PoseFrame]) -> float:
+    if not frames:
+        return 0.0
+    return sum(f.conf for f in frames) / len(frames)
+
+
+def _assign_hitters(
+    hits: List[HitEvent],
+    near_track: Sequence[PoseFrame],
+    far_track: Sequence[PoseFrame],
+) -> None:
+    """Infer whether each hit was struck by the near or far player from peak racket-wrist speed."""
+    near_by_f = {p.frame_idx: p for p in near_track}
+    far_by_f = {p.frame_idx: p for p in far_track}
+
+    def wrist_activity(by_f: Dict[int, PoseFrame], f_hit: int) -> float:
+        p0, p1 = by_f.get(f_hit - 1), by_f.get(f_hit + 1)
+        if not p0 or not p1:
+            return 0.0
+        return abs(p1.racket_arm_angle_deg - p0.racket_arm_angle_deg) + abs(p1.racket_wrist_y - p0.racket_wrist_y) * 80.0
+
+    for h in hits:
+        if h.hitter in {"near", "far"}:
+            continue
+        an = wrist_activity(near_by_f, h.frame_idx)
+        af = wrist_activity(far_by_f, h.frame_idx)
+        if an > af * 1.15 and an > 3.0:
+            h.hitter = "near"
+        elif af > an * 1.15 and af > 3.0:
+            h.hitter = "far"
+
+
+def segment_events_from_tracks(
+    near_track: Sequence[PoseFrame],
+    far_track: Sequence[PoseFrame],
+    hits: List[HitEvent],
+    meta: VideoMeta,
+) -> List[Dict[str, Any]]:
+    """
+    Pure deterministic physical-rule event extractor for all 12 M6 events (a1..e1).
+    Works identically on real MediaPipe Pose tracks and synthetic unit-test tracks.
+    """
+    fps = meta.fps
+    _assign_hitters(hits, near_track, far_track)
+    rows: List[Dict[str, Any]] = []
+
+    def emit(
+        event: str,
+        player: str,
+        shot_type: str,
+        start_frame: int,
+        end_frame: int,
+        conf: float,
+        notes: str,
+    ) -> None:
+        rows.append(
+            {
+                "category": qc_filter.EVENT_TO_CATEGORY[event],
+                "event": event,
+                "video_title": meta.video_title,
+                "channel": meta.channel,
+                "url": meta.url,
+                "timestamp": format_timestamp(start_frame / fps, fps),
+                "fps": fps,
+                "slowmo_factor": 1,
+                "player": player,
+                "gender": meta.gender,
+                "shot_type": shot_type,
+                "frames": end_frame - start_frame,
+                "view": meta.view,
+                "conf": round(conf, 3),
+                "notes": notes,
+            }
+        )
+
+    tracks_by_side = {
+        "near": (meta.near_player, near_track),
+        "far": (meta.far_player, far_track),
+    }
+
+    for hit in hits:
+        if hit.hitter not in {"near", "far"}:
+            continue
+        defender_side = "far" if hit.hitter == "near" else "near"
+        hitter_name, hitter_track = tracks_by_side[hit.hitter]
+        defender_name, defender_track = tracks_by_side[defender_side]
+
+        # ------------------------------------------------------------------
+        # 1) Split step (a1, a2) on the DEFENDING player around opponent hit
+        # ------------------------------------------------------------------
+        w_split = _window_slice(defender_track, hit.frame_idx - int(round(0.20 * fps)), hit.frame_idx + int(round(0.45 * fps)))
+        if len(w_split) >= 4:
+            # Find split-step landing: vertical ankle velocity crosses from negative (falling) to >= 0
+            land_idx: Optional[int] = None
+            for i in range(1, len(w_split) - 1):
+                vy_prev = (w_split[i].lead_ankle_y - w_split[i - 1].lead_ankle_y) * fps
+                vy_next = (w_split[i + 1].lead_ankle_y - w_split[i].lead_ankle_y) * fps
+                if vy_prev < -0.15 and vy_next >= -0.05 and w_split[i].lead_ankle_y < 0.14:
+                    land_idx = i
+                    break
+            if land_idx is not None:
+                f_land = w_split[land_idx].frame_idx
+                conf_a = min(hit.conf, _mean_conf(w_split[max(0, land_idx - 1) : land_idx + 2]))
+                emit("a1", defender_name, "split_step", hit.frame_idx, f_land, conf_a, f"auto CV split-step land ({defender_side})")
+
+                # a2: first horizontal ankle speed spike after landing (first-step lift-off)
+                w_after = _window_slice(defender_track, f_land, f_land + int(round(0.35 * fps)))
+                for j in range(1, len(w_after)):
+                    dt = max(1e-3, (w_after[j].frame_idx - w_after[j - 1].frame_idx) / fps)
+                    v_h = math.hypot(
+                        w_after[j].lead_ankle_x - w_after[j - 1].lead_ankle_x,
+                        w_after[j].lead_ankle_z - w_after[j - 1].lead_ankle_z,
+                    ) / dt
+                    if v_h > 1.35:
+                        f_step1 = w_after[j].frame_idx
+                        conf_a2 = _mean_conf(w_after[: j + 1])
+                        emit("a2", defender_name, "split_step", f_land, f_step1, conf_a2, f"auto CV first-step lift-off ({defender_side})")
+                        break
+
+        # ------------------------------------------------------------------
+        # 2) Hitter stroke & footwork around hit.frame_idx
+        # ------------------------------------------------------------------
+        h_around = _window_slice(hitter_track, hit.frame_idx - int(round(0.80 * fps)), hit.frame_idx + int(round(1.40 * fps)))
+        if len(h_around) < 5:
+            continue
+        by_f = {p.frame_idx: p for p in h_around}
+        p_hit = by_f.get(hit.frame_idx)
+        if p_hit is None:
+            continue
+
+        dist_from_net = abs(p_hit.pelvis_z)
+
+        # ---- 2A: Front-court Net Lunge (b1, b2, b3, b4) when |z| < 2.8m ----
+        if dist_from_net < 2.8:
+            pre_lunge = _window_slice(hitter_track, hit.frame_idx - int(round(0.75 * fps)), hit.frame_idx + int(round(0.15 * fps)))
+            heel_frame: Optional[int] = None
+            first_step_frame: Optional[int] = None
+            for i in range(1, len(pre_lunge)):
+                dt = max(1e-3, (pre_lunge[i].frame_idx - pre_lunge[i - 1].frame_idx) / fps)
+                vh_prev = math.hypot(
+                    pre_lunge[i].lead_ankle_x - pre_lunge[i - 1].lead_ankle_x,
+                    pre_lunge[i].lead_ankle_z - pre_lunge[i - 1].lead_ankle_z,
+                ) / dt
+                if first_step_frame is None and vh_prev > 1.4:
+                    first_step_frame = pre_lunge[i].frame_idx
+                if first_step_frame is not None and vh_prev < 0.35 and pre_lunge[i].lead_ankle_y < 0.12:
+                    heel_frame = pre_lunge[i].frame_idx
+                    break
+
+            if heel_frame is not None:
+                conf_b = min(hit.conf, _mean_conf(pre_lunge))
+                if first_step_frame is not None and heel_frame > first_step_frame:
+                    emit("b1", hitter_name, "net_lift", first_step_frame, heel_frame, conf_b, f"auto CV net lunge approach ({hit.hitter})")
+                emit("b2", hitter_name, "net_lift", heel_frame, hit.frame_idx, conf_b, f"auto CV net lunge contact ({hit.hitter})")
+
+                post_lunge = _window_slice(hitter_track, heel_frame + 2, heel_frame + int(round(1.60 * fps)))
+                push_frame: Optional[int] = None
+                for i in range(1, len(post_lunge)):
+                    dt = max(1e-3, (post_lunge[i].frame_idx - post_lunge[i - 1].frame_idx) / fps)
+                    vh = math.hypot(
+                        post_lunge[i].lead_ankle_x - post_lunge[i - 1].lead_ankle_x,
+                        post_lunge[i].lead_ankle_z - post_lunge[i - 1].lead_ankle_z,
+                    ) / dt
+                    if vh > 1.1 or post_lunge[i].lead_ankle_y > 0.14:
+                        push_frame = post_lunge[i].frame_idx
+                        emit("b3", hitter_name, "net_lift", heel_frame, push_frame, _mean_conf(post_lunge[: i + 1]), f"auto CV lunge stance ({hit.hitter})")
+                        break
+                if push_frame is not None:
+                    rec_slice = _window_slice(hitter_track, push_frame + 2, push_frame + int(round(1.50 * fps)))
+                    for p_rec in rec_slice:
+                        if abs(p_rec.pelvis_z) >= 3.2:
+                            emit("b4", hitter_name, "net_lift", push_frame, p_rec.frame_idx, _mean_conf(rec_slice), f"auto CV net recovery ({hit.hitter})")
+                            break
+
+        # ---- 2B: Rear-court Jump / Scissor (c1, c2) when |z| > 4.0m ----
+        if dist_from_net > 4.0:
+            jump_win = _window_slice(hitter_track, hit.frame_idx - int(round(0.70 * fps)), hit.frame_idx + int(round(0.65 * fps)))
+            takeoff_f: Optional[int] = None
+            land_f: Optional[int] = None
+            move_start_f: Optional[int] = None
+            for i in range(1, len(jump_win)):
+                dt = max(1e-3, (jump_win[i].frame_idx - jump_win[i - 1].frame_idx) / fps)
+                vh = math.hypot(
+                    jump_win[i].pelvis_x - jump_win[i - 1].pelvis_x,
+                    jump_win[i].pelvis_z - jump_win[i - 1].pelvis_z,
+                ) / dt
+                if move_start_f is None and vh > 1.2 and jump_win[i].frame_idx < hit.frame_idx:
+                    move_start_f = jump_win[i].frame_idx
+                airborne = jump_win[i].lead_ankle_y > 0.18 and jump_win[i].trail_ankle_y > 0.18
+                if takeoff_f is None and airborne and jump_win[i].frame_idx <= hit.frame_idx:
+                    takeoff_f = jump_win[i].frame_idx
+                elif takeoff_f is not None and land_f is None and not airborne and jump_win[i].frame_idx >= hit.frame_idx:
+                    land_f = jump_win[i].frame_idx
+                    break
+            if move_start_f is not None and takeoff_f is not None and takeoff_f > move_start_f:
+                emit("c1", hitter_name, "jump_smash", move_start_f, takeoff_f, _mean_conf(jump_win), f"auto CV rear approach to takeoff ({hit.hitter})")
+            if land_f is not None:
+                rec_buf = _window_slice(hitter_track, land_f, land_f + int(round(0.45 * fps)))
+                for i in range(1, len(rec_buf)):
+                    dt = max(1e-3, (rec_buf[i].frame_idx - rec_buf[i - 1].frame_idx) / fps)
+                    vh = math.hypot(
+                        rec_buf[i].lead_ankle_x - rec_buf[i - 1].lead_ankle_x,
+                        rec_buf[i].lead_ankle_z - rec_buf[i - 1].lead_ankle_z,
+                    ) / dt
+                    if vh > 1.25 and rec_buf[i].frame_idx > land_f + 1:
+                        emit("c2", hitter_name, "jump_smash", land_f, rec_buf[i].frame_idx, _mean_conf(rec_buf[: i + 1]), f"auto CV jump landing buffer ({hit.hitter})")
+                        break
+
+        # ---- 2C: Overhead Stroke (d1, d2, d3) vs Drive / Backhand / Net (e1) ----
+        is_overhead = p_hit.racket_wrist_y > p_hit.pelvis_y + 0.65
+        swing_pre = _window_slice(hitter_track, hit.frame_idx - int(round(0.40 * fps)), hit.frame_idx)
+        swing_post = _window_slice(hitter_track, hit.frame_idx, hit.frame_idx + int(round(0.50 * fps)))
+
+        if is_overhead and len(swing_pre) >= 4:
+            # d1: trophy pose peak (racket head begins dropping behind back) in [-0.36s, -0.08s] before contact
+            trophy_win = [p for p in swing_pre if hit.frame_idx - int(round(0.36 * fps)) <= p.frame_idx <= hit.frame_idx - max(2, int(round(0.08 * fps)))]
+            d1_pt = max(trophy_win, key=lambda p: p.racket_wrist_y) if trophy_win else swing_pre[0]
+            d1_f = d1_pt.frame_idx
+            # d2: lay-back end = lowest wrist height strictly AFTER trophy pose and BEFORE contact
+            post_trophy = [p for p in swing_pre[:-1] if p.frame_idx >= d1_f]
+            layback_pt = min(post_trophy, key=lambda p: p.racket_wrist_y) if post_trophy else d1_pt
+            d2_f = layback_pt.frame_idx
+            conf_d = min(hit.conf, _mean_conf(swing_pre))
+            shot = "jump_smash" if p_hit.lead_ankle_y > 0.16 else "smash"
+            if d1_f < hit.frame_idx:
+                emit("d1", hitter_name, shot, d1_f, hit.frame_idx, conf_d, f"auto CV overhead onset ({hit.hitter})")
+            if d2_f < hit.frame_idx:
+                emit("d2", hitter_name, shot, d2_f, hit.frame_idx, conf_d, f"auto CV lay-back to contact ({hit.hitter})")
+            if len(swing_post) >= 3:
+                for i in range(1, len(swing_post)):
+                    dt = max(1e-3, (swing_post[i].frame_idx - swing_post[i - 1].frame_idx) / fps)
+                    omega = abs(swing_post[i].racket_arm_angle_deg - swing_post[i - 1].racket_arm_angle_deg) / dt
+                    if omega < 25.0 and swing_post[i].frame_idx >= hit.frame_idx + 2:
+                        emit("d3", hitter_name, shot, hit.frame_idx, swing_post[i].frame_idx, _mean_conf(swing_post[: i + 1]), f"auto CV follow-through end ({hit.hitter})")
+                        break
+        elif not is_overhead and len(swing_pre) >= 3:
+            # e1: drive / backhand / net backswing apex -> hit
+            apex = min(swing_pre[:-1], key=lambda p: p.racket_arm_angle_deg)
+            if apex.frame_idx < hit.frame_idx:
+                shot = "net_touch" if dist_from_net < 2.8 else "drive"
+                emit("e1", hitter_name, shot, apex.frame_idx, hit.frame_idx, min(hit.conf, _mean_conf(swing_pre)), f"auto CV {shot} fwd swing ({hit.hitter})")
+
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Stage 2.4: OpenCV + MediaPipe Video Reader
+# ---------------------------------------------------------------------------
+
+def _angle_deg(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]) -> float:
+    bax, bay = a[0] - b[0], a[1] - b[1]
+    bcx, bcy = c[0] - b[0], c[1] - b[1]
+    n1 = math.hypot(bax, bay)
+    n2 = math.hypot(bcx, bcy)
+    if n1 < 1e-6 or n2 < 1e-6:
+        return 180.0
+    cos_v = max(-1.0, min(1.0, (bax * bcx + bay * bcy) / (n1 * n2)))
+    return math.degrees(math.acos(cos_v))
+
+
+POSE_MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
+POSE_MODEL_CACHE = THIS_DIR / ".models" / "pose_landmarker_lite.task"
+
+
+def _ensure_pose_task_model() -> Path:
+    if POSE_MODEL_CACHE.exists() and POSE_MODEL_CACHE.stat().st_size > 100_000:
+        return POSE_MODEL_CACHE
+    POSE_MODEL_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    urllib.request.urlretrieve(POSE_MODEL_URL, str(POSE_MODEL_CACHE))
+    return POSE_MODEL_CACHE
+
+
+class _PoseWrapper:
+    """Unified MediaPipe Pose wrapper supporting both modern mp.tasks (v0.10.20+/1.x) and legacy mp.solutions."""
+
+    def __init__(self) -> None:
+        self._mode = "solutions"
+        self._model: Any = None
+        if hasattr(mp, "solutions") and hasattr(mp.solutions, "pose"):
+            self._mode = "solutions"
+            self._model = mp.solutions.pose.Pose(
+                static_image_mode=False, model_complexity=1, min_detection_confidence=0.55
+            )
+        else:
+            self._mode = "tasks"
+            model_path = _ensure_pose_task_model()
+            base_opts = mp.tasks.BaseOptions(model_asset_path=str(model_path))
+            opts = mp.tasks.vision.PoseLandmarkerOptions(
+                base_options=base_opts,
+                running_mode=mp.tasks.vision.RunningMode.IMAGE,
+                num_poses=1,
+                min_pose_detection_confidence=0.45,
+                min_pose_presence_confidence=0.45,
+            )
+            self._model = mp.tasks.vision.PoseLandmarker.create_from_options(opts)
+
+    def detect(self, crop_rgb: Any) -> Optional[List[Any]]:
+        if self._mode == "solutions":
+            res = self._model.process(crop_rgb)
+            return list(res.pose_landmarks.landmark) if res.pose_landmarks else None
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(crop_rgb))
+        res = self._model.detect(mp_img)
+        if not res.pose_landmarks:
+            return None
+        return list(res.pose_landmarks[0])
+
+    def close(self) -> None:
+        if self._model is not None and hasattr(self._model, "close"):
+            self._model.close()
+
+
+def _pose_from_roi(pose_model: _PoseWrapper, frame_rgb: Any, x0: int, y0: int, x1: int, y1: int, frame_idx: int, fps: float, side: str) -> Optional[PoseFrame]:
+    crop = frame_rgb[y0:y1, x0:x1]
+    if crop.size == 0:
+        return None
+    lm = pose_model.detect(crop)
+    if not lm or len(lm) < 29:
+        return None
+    # MediaPipe Pose indices: 11/12 shoulders, 13/14 elbows, 15/16 wrists, 23/24 hips, 25/26 knees, 27/28 ankles
+    key_ids = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+    conf = sum(getattr(lm[i], "visibility", 0.85) for i in key_ids) / len(key_ids)
+
+    # Map normalized ROI coordinates to approximate broadcast_rear court plane (13.4m x 6.1m)
+    pelvis_nx = 0.5 * (lm[23].x + lm[24].x)
+    pelvis_ny = 0.5 * (lm[23].y + lm[24].y)
+    r_ank_x, r_ank_y = lm[28].x, lm[28].y
+    l_ank_x, l_ank_y = lm[27].x, lm[27].y
+    ground_ny = max(r_ank_y, l_ank_y, 0.85)
+
+    # Approximate court-plane projection (metres)
+    court_x = (pelvis_nx - 0.5) * 6.1
+    if side == "near":
+        court_z = 0.8 + pelvis_ny * 5.9
+    else:
+        court_z = -(0.8 + (1.0 - pelvis_ny) * 5.9)
+
+    scale_m = 1.75 / max(0.25, abs(ground_ny - min(lm[11].y, lm[12].y)))
+    pelvis_h = max(0.0, (ground_ny - pelvis_ny) * scale_m)
+    r_ank_h = max(0.0, (ground_ny - r_ank_y) * scale_m)
+    l_ank_h = max(0.0, (ground_ny - l_ank_y) * scale_m)
+    r_wrist_h = max(0.0, (ground_ny - lm[16].y) * scale_m)
+    r_elbow_h = max(0.0, (ground_ny - lm[14].y) * scale_m)
+
+    knee_deg = _angle_deg((lm[24].x, lm[24].y), (lm[26].x, lm[26].y), (lm[28].x, lm[28].y))
+    arm_deg = _angle_deg((lm[12].x, lm[12].y), (lm[14].x, lm[14].y), (lm[16].x, lm[16].y))
+
+    return PoseFrame(
+        frame_idx=frame_idx,
+        time_s=frame_idx / fps,
+        conf=conf,
+        pelvis_x=court_x,
+        pelvis_z=court_z,
+        pelvis_y=pelvis_h,
+        lead_ankle_x=(r_ank_x - 0.5) * 6.1,
+        lead_ankle_z=court_z + (r_ank_y - pelvis_ny) * scale_m,
+        lead_ankle_y=r_ank_h,
+        trail_ankle_y=l_ank_h,
+        knee_angle_deg=knee_deg,
+        racket_wrist_y=r_wrist_h,
+        racket_elbow_y=r_elbow_h,
+        racket_arm_angle_deg=arm_deg,
+    )
+
+
+def extract_from_video(video_path: Path, meta: VideoMeta, *, max_seconds: Optional[float] = None) -> List[Dict[str, Any]]:
+    if cv2 is None or np is None or mp is None:
+        missing = [name for name, mod in [("opencv-python-headless", cv2), ("numpy", np), ("mediapipe", mp)] if mod is None]
+        raise RuntimeError(
+            f"Missing Python CV packages: {', '.join(missing)}. "
+            f"Install with: python3 -m pip install -r tools/m6-auto/requirements.txt"
+        )
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video: {video_path}")
+
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    if fps <= 0:
+        fps = meta.fps or 30.0
+    meta.fps = fps
+    max_frames = int(round(max_seconds * fps)) if max_seconds else None
+
+    audio_hits = detect_audio_hit_frames(video_path, fps)
+
+    pose_near = _PoseWrapper()
+    pose_far = _PoseWrapper()
+
+    near_track: List[PoseFrame] = []
+    far_track: List[PoseFrame] = []
+    shuttle_xy: List[Optional[Tuple[float, float]]] = []
+    flow_energies: List[float] = []
+    valid_cam_mask: List[bool] = []
+    prev_gray = None
+
+    idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or (max_frames is not None and idx >= max_frames):
+                break
+            h, w = frame.shape[:2]
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+            # Camera & optical-flow motion check
+            is_rear = is_broadcast_rear_frame(frame)
+            valid_cam_mask.append(is_rear)
+            if prev_gray is not None:
+                diff = cv2.absdiff(gray, prev_gray)
+                flow_energies.append(float(np.mean(diff)))
+                # Lightweight bright-blob shuttle candidate on frame diff
+                _, thresh = cv2.threshold(diff, 35, 255, cv2.THRESH_BINARY)
+                cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                best_blob = None
+                for c in cnts:
+                    area = cv2.contourArea(c)
+                    if 4.0 <= area <= 140.0:
+                        x, y, bw, bh = cv2.boundingRect(c)
+                        if y < int(h * 0.78):
+                            best_blob = (x + bw * 0.5, y + bh * 0.5)
+                            break
+                shuttle_xy.append(best_blob)
+            else:
+                flow_energies.append(0.0)
+                shuttle_xy.append(None)
+            prev_gray = gray
+
+            if is_rear:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), idx, fps, "near")
+                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), idx, fps, "far")
+                if pf_near:
+                    near_track.append(pf_near)
+                if pf_far:
+                    far_track.append(pf_far)
+            idx += 1
+    finally:
+        cap.release()
+        pose_near.close()
+        pose_far.close()
+
+    # Reject slow-motion replay frames
+    live_near = [p for p in near_track if not is_slowmo_or_replay(flow_energies, p.frame_idx)]
+    live_far = [p for p in far_track if not is_slowmo_or_replay(flow_energies, p.frame_idx)]
+
+    visual_hits = detect_visual_shuttle_hits(shuttle_xy, fps)
+    hits = align_hit_frames(audio_hits, visual_hits, fps)
+    live_hits = [h for h in hits if h.frame_idx < len(valid_cam_mask) and valid_cam_mask[h.frame_idx] and not is_slowmo_or_replay(flow_energies, h.frame_idx)]
+
+    return segment_events_from_tracks(live_near, live_far, live_hits, meta)
+
+
+def extract_from_frames_manifest(manifest_path: Path, meta_override: Optional[VideoMeta] = None) -> List[Dict[str, Any]]:
+    """
+    Deterministic CV extraction from a browser_capture.mjs `manifest.json` frame sequence.
+    Zero video files downloaded; operates purely on captured frames + exact timestamps.
+    """
+    if cv2 is None or np is None or mp is None:
+        missing = [name for name, mod in [("opencv-python-headless", cv2), ("numpy", np), ("mediapipe", mp)] if mod is None]
+        raise RuntimeError(
+            f"Missing Python CV packages: {', '.join(missing)}. "
+            f"Install with: python3 -m pip install -r tools/m6-auto/requirements.txt"
+        )
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    base_dir = manifest_path.parent
+    fps = float(manifest.get("fps") or (meta_override.fps if meta_override else 30.0))
+    meta = VideoMeta(
+        video_title=(meta_override.video_title if meta_override and meta_override.video_title else manifest.get("title", manifest_path.stem)),
+        channel=(meta_override.channel if meta_override and meta_override.channel else manifest.get("channel", "BWF TV")),
+        url=(meta_override.url if meta_override and meta_override.url else manifest.get("url", f"local://{manifest_path.name}")),
+        fps=fps,
+        near_player=(meta_override.near_player if meta_override and meta_override.near_player else manifest.get("near_player", "Near Player")),
+        far_player=(meta_override.far_player if meta_override and meta_override.far_player else manifest.get("far_player", "Far Player")),
+        gender=(meta_override.gender if meta_override else manifest.get("gender", "M")),
+        view=manifest.get("view", "broadcast_rear"),
+    )
+
+    pose_near = _PoseWrapper()
+    pose_far = _PoseWrapper()
+
+    near_track: List[PoseFrame] = []
+    far_track: List[PoseFrame] = []
+    shuttle_xy: List[Optional[Tuple[float, float]]] = []
+    flow_energies: List[float] = []
+    valid_cam_mask: List[bool] = []
+    frame_indices: List[int] = []
+    prev_gray = None
+
+    try:
+        for item in manifest.get("frames", []):
+            img_path = base_dir / item["file"]
+            frame = cv2.imread(str(img_path))
+            if frame is None:
+                continue
+            h, w = frame.shape[:2]
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            f_idx = int(item.get("frame_idx", len(frame_indices)))
+            frame_indices.append(f_idx)
+
+            is_rear = is_broadcast_rear_frame(frame)
+            valid_cam_mask.append(is_rear)
+            if prev_gray is not None:
+                diff = cv2.absdiff(gray, prev_gray)
+                flow_energies.append(float(np.mean(diff)))
+                _, thresh = cv2.threshold(diff, 35, 255, cv2.THRESH_BINARY)
+                cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                best_blob = None
+                for c in cnts:
+                    area = cv2.contourArea(c)
+                    if 4.0 <= area <= 140.0:
+                        x, y, bw, bh = cv2.boundingRect(c)
+                        if y < int(h * 0.78):
+                            best_blob = (x + bw * 0.5, y + bh * 0.5)
+                            break
+                shuttle_xy.append(best_blob)
+            else:
+                flow_energies.append(0.0)
+                shuttle_xy.append(None)
+            prev_gray = gray
+
+            if is_rear:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), f_idx, fps, "near")
+                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), f_idx, fps, "far")
+                if pf_near:
+                    near_track.append(pf_near)
+                if pf_far:
+                    far_track.append(pf_far)
+    finally:
+        pose_near.close()
+        pose_far.close()
+
+    # Map local sequence indices back to absolute video frame_idx
+    idx_to_pos = {f_idx: pos for pos, f_idx in enumerate(frame_indices)}
+    live_near = [p for p in near_track if not is_slowmo_or_replay(flow_energies, idx_to_pos.get(p.frame_idx, 0))]
+    live_far = [p for p in far_track if not is_slowmo_or_replay(flow_energies, idx_to_pos.get(p.frame_idx, 0))]
+
+    vis_local = detect_visual_shuttle_hits(shuttle_xy, fps)
+    hits = [
+        HitEvent(frame_idx=frame_indices[pos], time_s=frame_indices[pos] / fps, hitter="unknown", source="visual", conf=0.82)
+        for pos in vis_local
+        if pos < len(valid_cam_mask) and valid_cam_mask[pos] and not is_slowmo_or_replay(flow_energies, pos)
+    ]
+    return segment_events_from_tracks(live_near, live_far, hits, meta)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Stage 2: Zero-Human / Zero-LLM Badminton CV+Audio Timing Extractor")
+    src_group = parser.add_mutually_exclusive_group(required=True)
+    src_group.add_argument("--video", help="Input badminton video file (.mp4/.mkv/.webm/.mov)")
+    src_group.add_argument("--frames-manifest", help="Input manifest.json from browser_capture.mjs")
+    parser.add_argument("--title", default="", help="Video title metadata")
+    parser.add_argument("--channel", default="local", help="Channel / dataset source")
+    parser.add_argument("--url", default="", help="Source URL (https://www.youtube.com/watch?v=... or local://...)")
+    parser.add_argument("--near-player", default="Near Player", help="Near-court player name")
+    parser.add_argument("--far-player", default="Far Player", help="Far-court player name")
+    parser.add_argument("--gender", default="M", choices=["M", "W", "m", "w", "F", "f"], help="Gender M or W")
+    parser.add_argument("--fps", type=float, default=30.0, help="Fallback FPS if container header is missing")
+    parser.add_argument("--max-seconds", type=float, default=None, help="Optional limit for quick smoke scans")
+    parser.add_argument("--min-conf", type=float, default=qc_filter.DEFAULT_MIN_CONFIDENCE, help="QC minimum pose confidence")
+    parser.add_argument("--out-raw", default="", help="Optional path to dump raw pre-QC JSON rows")
+    parser.add_argument("--merge-csv", default="docs/timing/video-timing-data.csv", help="Master CSV path for Stage 3 QC merge")
+    parser.add_argument("--write", action="store_true", help="Write QC-accepted rows into --merge-csv")
+    parser.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON summary")
+    args = parser.parse_args(argv)
+
+    gender = "W" if args.gender.upper() in {"W", "F"} else "M"
+    if args.frames_manifest:
+        m_path = Path(args.frames_manifest)
+        if not m_path.exists():
+            print(f"[extract_timing] Manifest not found: {m_path}", file=sys.stderr)
+            return 1
+        meta_ov = VideoMeta(
+            video_title=args.title,
+            channel=args.channel,
+            url=args.url,
+            fps=args.fps,
+            near_player=args.near_player,
+            far_player=args.far_player,
+            gender=gender,
+        ) if args.title or args.url else None
+        raw_rows = extract_from_frames_manifest(m_path, meta_ov)
+        src_label = m_path.name
+    else:
+        video_path = Path(args.video)
+        if not video_path.exists():
+            print(f"[extract_timing] Video not found: {video_path}", file=sys.stderr)
+            return 1
+        meta = VideoMeta(
+            video_title=args.title or video_path.stem,
+            channel=args.channel,
+            url=args.url or f"local://{video_path.name}",
+            fps=args.fps,
+            near_player=args.near_player,
+            far_player=args.far_player,
+            gender=gender,
+        )
+        raw_rows = extract_from_video(video_path, meta, max_seconds=args.max_seconds)
+        src_label = video_path.name
+    if args.out_raw:
+        Path(args.out_raw).write_text(json.dumps(raw_rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    summary = qc_filter.merge_candidates_into_csv(
+        raw_rows,
+        Path(args.merge_csv),
+        min_conf=args.min_conf,
+        allow_local_url=True,
+        write=bool(args.write),
+    )
+
+    if args.json_out:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"[extract_timing] {src_label}: raw={len(raw_rows)} accepted={summary['accepted']} "
+            f"duplicates={summary['duplicates']} rejected={summary['rejected']} written={summary['written']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,6 @@
+# Zero-Human / Zero-LLM M6 CV + Audio Timing Extractor dependencies
+# Recommended Python: 3.10 - 3.12 (MediaPipe wheel support)
+opencv-python-headless>=4.9.0
+mediapipe>=0.10.14
+numpy>=1.26.0
+scipy>=1.11.0
