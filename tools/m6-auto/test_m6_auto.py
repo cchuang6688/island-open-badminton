@@ -275,5 +275,18 @@ class TestExtractTimingKinematics(unittest.TestCase):
             self.assertEqual(res["accepted"], len(raw_rows))
 
 
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: object) -> unittest.TestSuite:
+    """`python3 -m unittest tools/m6-auto/test_m6_auto.py` also runs the footwork tests (numpy).
+    Under `unittest discover` (pattern set) test_footwork.py is collected on its own, so skip it here."""
+    if pattern is None:
+        try:
+            import test_footwork  # noqa: E402
+        except ImportError as exc:  # numpy missing: footwork tests cannot run
+            print(f"[test_m6_auto] footwork tests skipped: {exc}", file=sys.stderr)
+        else:
+            tests.addTests(loader.loadTestsFromModule(test_footwork))
+    return tests
+
+
 if __name__ == "__main__":
     unittest.main()

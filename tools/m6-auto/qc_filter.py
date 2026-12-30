@@ -318,6 +318,256 @@ def merge_candidates_into_csv(
     }
 
 
+# ---------------------------------------------------------------------------
+# Footwork kinematics rows (docs/timing/footwork-kinematics-data.csv)
+# ---------------------------------------------------------------------------
+
+FOOTWORK_HEADERS: List[str] = [
+    "id", "video_title", "channel", "url", "timestamp", "fps", "player", "gender", "zone", "phase",
+    "dist_m", "time_avail_s", "step_count", "stride_mean_m", "lunge_lead_m", "side_step_m",
+    "plant_reach_max_m", "split_width_m", "pelvis_drop_ratio", "overlap_ratio", "rear_foot_mode",
+    "vmax_mps", "accel_mps2", "decel_mps2", "hip_yaw_deg", "foot_yaw_deg", "knee_deg", "view", "conf",
+    "source", "notes",
+]
+
+FOOTWORK_PHASE_ZONES: Dict[str, Tuple[str, ...]] = {
+    "approach": ("FH_NET", "BH_NET", "FH_REAR", "BH_REAR", "FH_SIDE", "BH_SIDE"),
+    "recovery": ("RECOVER_FROM_NET", "RECOVER_FROM_REAR", "SIDE_RETURN"),
+    "split": ("SPLIT",),
+}
+
+# Plausible physical bounds (elite badminton, court-plane metres / seconds)
+FOOTWORK_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "dist_m": (0.3, 7.5),
+    "time_avail_s": (0.1, 3.0),
+    "step_count": (0, 10),
+    "stride_mean_m": (0.05, 2.2),
+    "lunge_lead_m": (-0.2, 1.2),
+    "side_step_m": (0.0, 1.4),
+    "plant_reach_max_m": (0.0, 1.6),
+    "split_width_m": (0.1, 1.2),
+    "pelvis_drop_ratio": (0.0, 0.3),
+    "overlap_ratio": (0.0, 0.8),
+    "vmax_mps": (0.2, 7.0),
+    "accel_mps2": (0.3, 30.0),
+    "decel_mps2": (0.3, 40.0),
+    "hip_yaw_deg": (-180.0, 180.0),
+    "foot_yaw_deg": (-180.0, 180.0),
+    "knee_deg": (0.0, 180.0),
+}
+
+# Columns that only make sense for some zones / phases (anything else must stay blank)
+FOOTWORK_ZONE_ONLY: Dict[str, Tuple[str, ...]] = {
+    "lunge_lead_m": ("FH_NET", "BH_NET"),
+    "side_step_m": ("FH_SIDE", "BH_SIDE"),
+    "rear_foot_mode": ("RECOVER_FROM_NET",),
+    "split_width_m": ("SPLIT",),
+    "pelvis_drop_ratio": ("SPLIT",),
+}
+FOOTWORK_REQUIRED: Dict[str, Tuple[str, ...]] = {
+    "approach": ("dist_m", "time_avail_s", "step_count"),
+    "recovery": ("dist_m", "time_avail_s", "step_count"),
+    "split": ("split_width_m",),
+}
+FOOTWORK_SOURCES = {"cv", "manual"}
+REAR_FOOT_MODES = {"drag", "stepin", "hop"}
+
+
+def footwork_dedup_key(row: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
+    return (
+        normalize_url(str(row.get("url", ""))),
+        normalize_timestamp(str(row.get("timestamp", ""))),
+        str(row.get("player", "")).strip().lower(),
+        str(row.get("zone", "")).strip().upper(),
+        str(row.get("phase", "")).strip().lower(),
+    )
+
+
+def _fmt_num(v: float, nd: int = 3) -> str:
+    if abs(v - round(v)) < 1e-9 and nd == 0:
+        return str(int(round(v)))
+    s = f"{v:.{nd}f}".rstrip("0").rstrip(".")
+    return s if s not in {"-0", ""} else "0"
+
+
+def validate_footwork_row(
+    raw_row: Dict[str, Any],
+    *,
+    min_conf: float = DEFAULT_MIN_CONFIDENCE,
+    allow_local_url: bool = True,
+) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    """Validate one footwork row. Returns (normalized_row, None) or (None, reason)."""
+    source = str(raw_row.get("source", "")).strip().lower()
+    if source == "synthetic":
+        return None, "synthetic rows may not enter the footwork CSV"
+    if source not in FOOTWORK_SOURCES:
+        return None, f"invalid source '{source}' (cv or manual)"
+    phase = str(raw_row.get("phase", "")).strip().lower()
+    zone = str(raw_row.get("zone", "")).strip().upper()
+    if phase not in FOOTWORK_PHASE_ZONES:
+        return None, f"invalid phase '{phase}'"
+    if zone not in FOOTWORK_PHASE_ZONES[phase]:
+        return None, f"zone '{zone}' not valid for phase '{phase}'"
+
+    conf = parse_float(raw_row.get("conf"))
+    if conf is None:
+        return None, "missing conf"
+    if conf < min_conf or conf > 1.0:
+        return None, f"conf {conf:.3f} outside [{min_conf:.2f}, 1]"
+
+    fps = parse_fps(raw_row.get("fps"))
+    if fps is None or fps < 15.0 or fps > 240.0:
+        return None, f"invalid fps '{raw_row.get('fps')}'"
+    timestamp = normalize_timestamp(str(raw_row.get("timestamp", "")))
+    if not timestamp:
+        return None, "missing timestamp"
+    url = normalize_url(str(raw_row.get("url", "")))
+    if not url:
+        return None, "missing url"
+    if not YOUTUBE_URL_RE.match(url) and not (allow_local_url and LOCAL_URL_RE.match(url)):
+        return None, f"invalid url format '{url}'"
+    view = str(raw_row.get("view", "broadcast_rear")).strip() or "broadcast_rear"
+    if view not in VALID_VIEWS:
+        return None, f"invalid view '{view}'"
+    gender = str(raw_row.get("gender", "M")).strip().upper()
+    if gender not in {"M", "W"}:
+        if gender == "F":
+            gender = "W"
+        else:
+            return None, f"invalid gender '{gender}'"
+    player = str(raw_row.get("player", "")).strip()
+    if not player:
+        return None, "missing player"
+
+    nums: Dict[str, str] = {}
+    for col, (lo, hi) in FOOTWORK_BOUNDS.items():
+        raw = raw_row.get(col, "")
+        if raw is None or str(raw).strip() == "":
+            continue
+        v = parse_float(raw)
+        if v is None:
+            return None, f"{col} not numeric ('{raw}')"
+        if v < lo or v > hi:
+            return None, f"{col}={v:g} outside physical bounds [{lo:g}, {hi:g}]"
+        if col in FOOTWORK_ZONE_ONLY and zone not in FOOTWORK_ZONE_ONLY[col]:
+            return None, f"{col} only valid for {'/'.join(FOOTWORK_ZONE_ONLY[col])}"
+        if col == "step_count":
+            if abs(v - round(v)) > 1e-9:
+                return None, "step_count must be an integer"
+            nums[col] = str(int(round(v)))
+        else:
+            nums[col] = _fmt_num(v, 4 if col == "pelvis_drop_ratio" else 3)
+    for col in FOOTWORK_REQUIRED[phase]:
+        if col not in nums:
+            return None, f"missing required {col} for phase {phase}"
+
+    mode = str(raw_row.get("rear_foot_mode", "") or "").strip().lower()
+    if mode:
+        if zone not in FOOTWORK_ZONE_ONLY["rear_foot_mode"]:
+            return None, "rear_foot_mode only valid for RECOVER_FROM_NET"
+        if mode not in REAR_FOOT_MODES:
+            return None, f"invalid rear_foot_mode '{mode}'"
+
+    # physical cross-checks
+    if "vmax_mps" in nums and "dist_m" in nums and "time_avail_s" in nums and phase != "split":
+        if float(nums["dist_m"]) / max(1e-3, float(nums["time_avail_s"])) > float(nums["vmax_mps"]) * 1.25 + 0.2:
+            return None, "mean speed dist/time exceeds the measured vmax"
+
+    fps_str = str(int(round(fps))) if abs(fps - round(fps)) < 1e-6 else f"{fps:.2f}"
+    notes = str(raw_row.get("notes", "") or "").strip()
+    out: Dict[str, str] = {h: "" for h in FOOTWORK_HEADERS}
+    out.update(nums)
+    out.update({
+        "id": str(raw_row.get("id", "") or "").strip(),
+        "video_title": str(raw_row.get("video_title", "")).strip() or "Untitled Match",
+        "channel": str(raw_row.get("channel", "")).strip() or "local",
+        "url": url,
+        "timestamp": timestamp,
+        "fps": fps_str,
+        "player": player,
+        "gender": gender,
+        "zone": zone,
+        "phase": phase,
+        "rear_foot_mode": mode,
+        "view": view,
+        "conf": _fmt_num(conf, 3),
+        "source": source,
+        "notes": notes,
+    })
+    return out, None
+
+
+def _footwork_headers(target_csv: Path) -> List[str]:
+    if target_csv.exists():
+        with target_csv.open("r", encoding="utf-8", newline="") as f:
+            first = f.readline().strip()
+        if first:
+            hdr = [h.strip() for h in next(csv.reader([first]))]
+            if hdr:
+                return hdr
+    return list(FOOTWORK_HEADERS)
+
+
+def next_footwork_id(rows: List[Dict[str, str]]) -> int:
+    max_num = 0
+    for r in rows:
+        m = re.match(r"^F(\d+)$", (r.get("id") or "").strip())
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return max_num + 1
+
+
+def merge_footwork_into_csv(
+    candidates: List[Dict[str, Any]],
+    target_csv: Path,
+    *,
+    min_conf: float = DEFAULT_MIN_CONFIDENCE,
+    allow_local_url: bool = True,
+    write: bool = False,
+) -> Dict[str, Any]:
+    """QC + dedup + F### ids, appended after the existing rows (which are kept as they are)."""
+    headers = _footwork_headers(target_csv)
+    missing = [h for h in FOOTWORK_HEADERS if h not in headers]
+    if missing:
+        raise ValueError(f"{target_csv} header lacks footwork columns: {missing}")
+    existing = read_csv_rows(target_csv)
+    seen = {footwork_dedup_key(r) for r in existing}
+    accepted: List[Dict[str, str]] = []
+    rejected: List[Dict[str, str]] = []
+    duplicates: List[Dict[str, str]] = []
+    next_num = next_footwork_id(existing)
+    for idx, cand in enumerate(candidates):
+        norm, err = validate_footwork_row(cand, min_conf=min_conf, allow_local_url=allow_local_url)
+        if err or norm is None:
+            rejected.append({"index": str(idx), "zone": str(cand.get("zone", "")), "phase": str(cand.get("phase", "")), "reason": err or "invalid"})
+            continue
+        key = footwork_dedup_key(norm)
+        if key in seen:
+            duplicates.append({"index": str(idx), "zone": norm["zone"], "timestamp": norm["timestamp"], "player": norm["player"]})
+            continue
+        seen.add(key)
+        norm["id"] = f"F{next_num:03d}"
+        next_num += 1
+        accepted.append(norm)
+    if write and accepted:
+        target_csv.parent.mkdir(parents=True, exist_ok=True)
+        with target_csv.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=headers, extrasaction="ignore", lineterminator="\n")
+            writer.writeheader()
+            for row in existing + accepted:
+                writer.writerow({h: row.get(h, "") for h in headers})
+    return {
+        "target_csv": str(target_csv),
+        "candidates": len(candidates),
+        "accepted": len(accepted),
+        "duplicates": len(duplicates),
+        "rejected": len(rejected),
+        "written": bool(write and accepted),
+        "accepted_rows": accepted,
+        "rejected_details": rejected,
+    }
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Stage 3: Deterministic QC Gate for M6 video timing CSV")
     parser.add_argument("--in", dest="input_path", required=True, help="Input raw CSV or JSON file of candidate rows")
