@@ -169,6 +169,8 @@ const N4_LOOKAHEAD = 0.06;
 /** N4: leg joint angular velocity (rad/s) and acceleration (rad/s^2) limits (N0 limits: 25 rad/s, 2500 rad/s^2) */
 const N4_LEG_VEL = 24;
 const N4_LEG_ACC = 2400;
+/** N4: let the lunge recovery push lift the lead foot early when the pelvis would leave its reach (shortens the lunge stance) */
+const N4_LUNGE_EARLY_PUSH = false as boolean;
 const n4TmpA = new THREE.Vector3();
 const n4TmpB = new THREE.Vector3();
 const n4TmpC = new THREE.Vector3();
@@ -2537,8 +2539,9 @@ export class ProceduralCharacter {
         // the pelvis out of its reach: then it lifts (the recovery's own push step, taken early)
         const f = this.rightFoot;
         if (!f.stepping && f.n4Down >= 2) {
-          const slipping = f.resid > 0.015 || f.n4Travel > 0.03;
-          const leaving = Boolean(pat?.recovery) && this.n4HipDist(this.rightHip, f.worldPos, pel) > reach;
+          // (looser than in running: a re-plant during the lunge adds a touchdown next to the contact)
+          const slipping = f.resid > 0.03 || f.n4Travel > 0.045;
+          const leaving = N4_LUNGE_EARLY_PUSH && Boolean(pat?.recovery) && this.n4HipDist(this.rightHip, f.worldPos, pel) > reach;
           if (slipping || leaving) {
             const planned = plannedFor('R');
             if (planned) takePlanned(f, planned);
@@ -2553,6 +2556,9 @@ export class ProceduralCharacter {
           if (f.stepping) continue;
           const slipping = f.n4Down >= 2 && (f.resid > 0.015 || f.n4Travel > 0.03);
           if (!slipping) {
+            // the lunge lead foot in the recovery keeps its stance until the recovery's own push step
+            // (or until it really slips): lifting it on the predicted reach cut the lunge stance short
+            if (side === 'R' && pat?.recovery && plannedFor('R')?.kind === 'push') continue;
             if (this.n4HipDist(this.n4Hip(f), f.worldPos, pel) <= reach) continue;
             if (other.stepping && other.progress < 0.3 && horizSpeed < 2.5) continue;
           }
