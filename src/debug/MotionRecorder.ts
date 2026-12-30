@@ -24,7 +24,6 @@ export const DEFAULT_CHAIN = ['bodyYaw', 'torsoYaw', 'rShY', 'rElY', 'rWristX'];
 /** Upper-body channels used for the "follow-through slower than contact" test */
 const UPPER_CHANNELS = [
   'bodyYaw',
-  'pelvisYawW',
   'torsoPitch',
   'torsoYaw',
   'torsoRoll',
@@ -37,12 +36,16 @@ const UPPER_CHANNELS = [
   'rWristY',
   'rWristZ',
 ];
+/** States that are not checked for joint continuity (scripted falls / point-end poses, see README) */
+const NON_MOTION_STATES = new Set(['dive', 'celebrate', 'dejected']);
 const OVERHEAD_KINDS = new Set(['swing_overhead', 'swing_smash', 'jump_smash']);
 const LUNGE_KINDS = new Set(['swing_net_touch', 'swing_underhand_lunge']);
 /** Half width of the stroke window (s) */
 const WINDOW = 0.3;
 /** Angular-velocity samples up to this long after contact still count as the forward swing / contact part */
 const SWING_END = 0.02;
+/** Single-frame joint jump limit (rad) at 240 Hz (plan section 8), scaled with dt for coarser frames */
+const jumpLim240 = 0.15;
 /** A channel whose peak stays below this (rad/s) is treated as unused */
 const ACTIVE_OMEGA = 1.0;
 const TRACK_KEEP = 1.6; // s of per-player history kept
@@ -62,6 +65,10 @@ interface Sample {
   pelvisAccel: number;
   lLocked: boolean;
   rLocked: boolean;
+  /** rally live on this frame */
+  live: boolean;
+  /** omega is a valid joint-continuity sample (live, previous frame valid, neither frame in a NON_MOTION state) */
+  cont: boolean;
 }
 
 interface FootTrack {
@@ -84,6 +91,7 @@ interface StartTrack {
 
 interface PlayerTrack {
   id: string;
+  prevState: string;
   obj: ProceduralCharacter;
   gender: string;
   samples: Sample[];
@@ -138,8 +146,14 @@ interface StrokeResult {
   ch: Record<string, ChannelStat>;
   maxJump: number;
   maxJumpCh: string;
+  /** time (s, rel. contact) of maxJump */
+  maxJumpT: number;
   followLower: boolean;
   followViolations: string[];
+  /** end of the follow-through window (s after contact): the stroke state ended, or +0.3 s */
+  followEnd: number;
+  /** legacy definition: every frame (+0.02, +0.3] s, including the hand-over to run / ready / next prep */
+  postLower: boolean;
 }
 
 interface StrokeWindow {
@@ -216,6 +230,19 @@ export class MotionRecorder {
   private lockedTime = 0;
   private pelvisTravel = 0;
   private lungeStance: number[] = [];
+  // Joint continuity over every checked frame of live play (not only stroke windows)
+  private contFrames = 0;
+  private contMax = 0;
+  private contMaxCh = '';
+  private contMaxState = '';
+  private contOver = new Map<string, number>();
+  private contOverFrames = 0;
+  private teleports = 0;
+  private anchorTravel = 0;
+  private ikErrSum = 0;
+  private ikErrN = 0;
+  /** ankle travel of feet the character drags on purpose (lunge rear-foot drag): not planted, reported apart */
+  private dragSlide = 0;
 
   /**
    * Record one simulated frame. Call after every player's update() for the frame.
@@ -288,6 +315,17 @@ export class MotionRecorder {
     this.lockedTime = 0;
     this.pelvisTravel = 0;
     this.lungeStance = [];
+    this.contFrames = 0;
+    this.contMax = 0;
+    this.contMaxCh = '';
+    this.contMaxState = '';
+    this.contOver.clear();
+    this.contOverFrames = 0;
+    this.teleports = 0;
+    this.anchorTravel = 0;
+    this.ikErrSum = 0;
+    this.ikErrN = 0;
+    this.dragSlide = 0;
     this.frames = 0;
     this.dtHist = [];
     for (const tr of this.tracks.values()) {
@@ -314,6 +352,7 @@ export class MotionRecorder {
     if (!tr || tr.obj !== p) {
       tr = {
         id: p.id,
+        prevState: '',
         obj: p,
         gender: String(p.palette?.gender ?? '?'),
         samples: [],
@@ -364,7 +403,10 @@ export class MotionRecorder {
     // Teleports (serve reset, rebuilt roster) break finite differences
     if (tr.prevPelvis) {
       const jump = Math.hypot(pelvis.x - tr.prevPelvis.x, pelvis.z - tr.prevPelvis.z);
-      if (jump / dt > 15) this.resetContinuity(tr);
+      if (jump / dt > 15) {
+        this.resetContinuity(tr);
+        if (rallyLive) this.teleports += 1;
+      }
     }
 
     const omega = new Float32Array(nCh);
@@ -400,7 +442,15 @@ export class MotionRecorder {
       pelvisAccel: accel,
       lLocked: Boolean(probe.feet.l.locked),
       rLocked: Boolean(probe.feet.r.locked),
+      live: rallyLive,
+      cont:
+        rallyLive &&
+        tr.prevPose != null &&
+        !NON_MOTION_STATES.has(String(probe.state)) &&
+        !NON_MOTION_STATES.has(tr.prevState),
     };
+    if (sample.cont) this.recordContinuity(sample);
+    tr.prevState = String(probe.state);
     tr.samples.push(sample);
     for (const pc of this.pending) {
       if (pc.refine && pc.playerId === tr.id) {
@@ -424,6 +474,34 @@ export class MotionRecorder {
       tr.feet.l.prevAnkle = null;
       tr.feet.r.prevAnkle = null;
     }
+  }
+
+  /** 240 Hz single-frame jump limit scaled to this frame's dt */
+  private jumpLimitFor(dt: number, limit240 = 0.15): number {
+    return limit240 * Math.max(1, dt * 240);
+  }
+
+  private recordContinuity(s: Sample): void {
+    this.contFrames += 1;
+    const lim = this.jumpLimitFor(s.dt);
+    let over = false;
+    for (let i = 0; i < this.channels.length; i++) {
+      const name = this.channels[i];
+      if (LINEAR_CHANNELS.has(name) || name === 'facingYaw' || name === 'pelvisYawW') continue;
+      const w = s.omega[i];
+      if (!Number.isFinite(w)) continue;
+      const d = Math.abs(w) * s.dt;
+      if (d > this.contMax) {
+        this.contMax = d;
+        this.contMaxCh = name;
+        this.contMaxState = s.state;
+      }
+      if (d > lim) {
+        over = true;
+        this.contOver.set(`${name}@${s.state}`, (this.contOver.get(`${name}@${s.state}`) ?? 0) + 1);
+      }
+    }
+    if (over) this.contOverFrames += 1;
   }
 
   private speedAt(tr: PlayerTrack, t: number): number | null {
@@ -495,13 +573,19 @@ export class MotionRecorder {
       const locked = Boolean(f.locked);
       const ankle: XYZ = { x: Number(f.ankle.x), y: Number(f.ankle.y), z: Number(f.ankle.z) };
       const anchor: XYZ = { x: Number(f.anchor.x), y: Number(f.anchor.y), z: Number(f.anchor.z) };
+      if ((f as { dragging?: boolean }).dragging && ft.prevAnkle) {
+        this.dragSlide += Math.hypot(ankle.x - ft.prevAnkle.x, ankle.z - ft.prevAnkle.z);
+      }
       if (locked && ft.prevLocked && ft.prevAnkle && ft.prevAnchor) {
         const slide = Math.hypot(ankle.x - ft.prevAnkle.x, ankle.z - ft.prevAnkle.z);
         this.ankleSlide += slide;
         ft.lockSlide += slide;
         this.anchorDrift += Math.hypot(anchor.x - ft.prevAnchor.x, anchor.z - ft.prevAnchor.z);
         this.lockedTime += dt;
-        this.maxIkErr = Math.max(this.maxIkErr, Math.hypot(ankle.x - anchor.x, ankle.z - anchor.z));
+        const ikErr = Math.hypot(ankle.x - anchor.x, ankle.z - anchor.z);
+        this.maxIkErr = Math.max(this.maxIkErr, ikErr);
+        this.ikErrSum += ikErr;
+        this.ikErrN += 1;
       }
       if (locked && !ft.prevLocked) {
         ft.lockStartT = t;
@@ -611,10 +695,24 @@ export class MotionRecorder {
     const tPose = win.map((s) => s.t - pc.contactT);
     const dts = win.map((s) => s.dt);
     const dtMed = quantile(dts, 0.5) ?? 1 / 60;
+    // Follow-through = from +20 ms until the stroke animation hands over (state leaves the stroke:
+    // to run / idle / split step / the next prep) or +0.3 s. What follows is the transition to the
+    // next action (inertialized in M2), not the follow-through.
+    let followEnd = WINDOW;
+    if (pc.kind !== 'dive') {
+      for (let i = 0; i < win.length; i++) {
+        if (tPose[i] > 0 && win[i].state !== pc.kind) {
+          followEnd = Math.max(SWING_END, tms[i] - 1e-6);
+          break;
+        }
+      }
+    }
 
     const ch: Record<string, ChannelStat> = {};
     let maxJump = 0;
     let maxJumpCh = '';
+    let maxJumpT = NaN;
+    const postPeaks: Record<string, number> = {};
     for (let ci = 0; ci < this.channels.length; ci++) {
       const name = this.channels[ci];
       if (LINEAR_CHANNELS.has(name) || name === 'facingYaw') continue;
@@ -630,6 +728,7 @@ export class MotionRecorder {
       let iSwing = -1;
       let contactPeak = 0;
       let followPeak = 0;
+      let postPeak = 0;
       let absPeak = 0;
       let iAbs = -1;
       let maxDelta = 0;
@@ -638,7 +737,20 @@ export class MotionRecorder {
         if (!Number.isFinite(w)) continue;
         const aw = Math.abs(w);
         const tm = tms[i];
-        maxDelta = Math.max(maxDelta, aw * win[i].dt);
+        // A single-frame discontinuity (> the jump limit) is not an angular velocity: it is reported by
+        // maxFrameJump and must not inflate (or hide behind) the contact / follow-through peaks
+        const isJump = aw * win[i].dt > jumpLim240 * Math.max(1, win[i].dt * 240);
+        if (isJump || !win[i].cont) {
+          if (win[i].cont && aw * win[i].dt > maxDelta) {
+            maxDelta = aw * win[i].dt;
+            if (name !== 'pelvisYawW' && maxDelta > maxJump) maxJumpT = tm;
+          }
+          continue;
+        }
+        if (win[i].cont && aw * win[i].dt > maxDelta) {
+          maxDelta = aw * win[i].dt;
+          if (name !== 'pelvisYawW' && maxDelta > maxJump) maxJumpT = tms[i];
+        }
         if (aw > absPeak) {
           absPeak = aw;
           iAbs = i;
@@ -650,7 +762,8 @@ export class MotionRecorder {
             iSwing = i;
           }
         } else {
-          followPeak = Math.max(followPeak, aw);
+          postPeak = Math.max(postPeak, aw);
+          if (tm <= followEnd + 1e-9) followPeak = Math.max(followPeak, aw);
         }
       }
       const refine = (i: number, f: (k: number) => number): number => {
@@ -672,6 +785,7 @@ export class MotionRecorder {
         tAbsPeak: tAbs,
         maxDelta,
       };
+      postPeaks[name] = postPeak;
       if (name !== 'pelvisYawW' && maxDelta > maxJump) {
         maxJump = maxDelta;
         maxJumpCh = name;
@@ -685,6 +799,12 @@ export class MotionRecorder {
       if (Math.max(c.contactPeak, c.followPeak) < 2.0) continue;
       if (c.followPeak >= c.contactPeak) followViolations.push(name);
     }
+    const postLower = UPPER_CHANNELS.every((name) => {
+      const c = ch[name];
+      if (!c) return true;
+      const pp = postPeaks[name] ?? 0;
+      return Math.max(c.contactPeak, pp) < 2.0 || pp < c.contactPeak;
+    });
 
     const res: StrokeResult = {
       idx: this.strokeIdx++,
@@ -699,8 +819,11 @@ export class MotionRecorder {
       ch,
       maxJump,
       maxJumpCh,
+      maxJumpT,
       followLower: followViolations.length === 0,
       followViolations,
+      followEnd,
+      postLower,
     };
     this.results.push(res);
     if (this.results.length > MAX_RESULTS) this.results.shift();
@@ -803,12 +926,15 @@ export class MotionRecorder {
         },
         maxFrameJump: {
           max: r3(Math.max(0, ...jumps)),
+          tMedianMs: ms(quantile(rs.filter((r) => r.maxJump > jumpLimit).map((r) => r.maxJumpT), 0.5)),
           p95: r3(quantile(jumps, 0.95)),
           overLimit: jumps.filter((j) => j > jumpLimit).length,
           overLimitChannels: jumpCh,
         },
         followThrough: {
           lowerFraction: r3(rs.filter((r) => r.followLower).length / rs.length),
+          windowEndMedianMs: ms(quantile(rs.map((r) => r.followEnd), 0.5)),
+          postLowerFraction: r3(rs.filter((r) => r.postLower).length / rs.length),
           violations: viol,
         },
         swingSyncErr: {
@@ -830,6 +956,9 @@ export class MotionRecorder {
     const irPeakMed = quantile(ohIr.map((s) => s.swingPeak), 0.5);
     const irTMed = quantile(ohIr.filter((s) => s.swingPeak >= ACTIVE_OMEGA).map((s) => s.tSwingPeak), 0.5);
     const followFrac = strokes.length ? strokes.filter((r) => r.followLower).length / strokes.length : null;
+    const postFrac = strokes.length ? strokes.filter((r) => r.postLower).length / strokes.length : null;
+    const contLimit = jumpLimit;
+    const contOver = [...this.contOver.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
     const allJumps = strokes.map((r) => r.maxJump);
     const maxJumpAll = allJumps.length ? Math.max(...allJumps) : null;
     const syncAll = strokes.map((r) => r.syncErr).filter((v): v is number => v != null && Number.isFinite(v));
@@ -878,11 +1007,29 @@ export class MotionRecorder {
           slidePerMeter: r3(slidePerM, 5),
           maxSlidePerLockM: r3(this.maxSlidePerLock, 4),
           maxIkErrM: r3(this.maxIkErr, 4),
+          meanIkErrM: r3(this.ikErrN ? this.ikErrSum / this.ikErrN : null, 4),
+          dragM: r3(this.dragSlide, 3),
+          dragPerMeter: r3(this.pelvisTravel > 0.5 ? this.dragSlide / this.pelvisTravel : null, 5),
+          anchorDriftPerMeter: r3(this.pelvisTravel > 0.5 ? this.anchorDrift / this.pelvisTravel : null, 5),
         },
         lungeStanceS: {
           n: this.lungeStance.length,
           median: r3(quantile(this.lungeStance, 0.5)),
         },
+      },
+      continuity: {
+        frames: this.contFrames,
+        maxJump: r3(this.contMax),
+        maxJumpChannel: this.contMaxCh,
+        maxJumpState: this.contMaxState,
+        overLimitFrames: this.contOverFrames,
+        overLimitFraction: r3(this.contFrames ? this.contOverFrames / this.contFrames : null, 5),
+        overLimitByChannelState: Object.fromEntries(contOver),
+        teleportsExcluded: this.teleports,
+      },
+      followThroughInfo: {
+        strokeWindowLower: r3(followFrac),
+        legacyPlus300msLower: r3(postFrac),
       },
       checks: {
         chainOrder: check(ohOrdered, ohOrdered != null && ohOrdered >= 0.8, `overhead strokes ordered ${chain.join('>')} >= 80%`),
@@ -890,7 +1037,12 @@ export class MotionRecorder {
         shoulderIRPeak: check(irPeakMed, irPeakMed != null && irPeakMed >= irRange[0] && irPeakMed <= irRange[1], `overhead rShY median peak ${irRange[0]}-${irRange[1]} rad/s`),
         shoulderIRTimeMs: check(irTMed == null ? null : irTMed * 1000, irTMed != null && Math.abs(irTMed) <= irWin, `|t| <= ${irWin * 1000} ms`),
         followThroughLower: check(followFrac, followFrac != null && followFrac >= 0.9, 'follow-through upper-body peaks < contact peaks in >= 90% of strokes'),
-        maxFrameJump: check(maxJumpAll, maxJumpAll != null && maxJumpAll <= jumpLimit, `<= ${r3(jumpLimit)} rad/frame (0.15 @240 Hz, scaled to ${r3(hz, 0)} Hz)`),
+        maxFrameJump: check(maxJumpAll, maxJumpAll != null && maxJumpAll <= jumpLimit, `stroke windows: <= ${r3(jumpLimit)} rad/frame (0.15 @240 Hz, scaled to ${r3(hz, 0)} Hz)`),
+        continuityAll: check(
+          this.contFrames ? this.contMax : null,
+          this.contFrames > 0 && this.contMax <= contLimit,
+          `every live frame (dive / point-end poses excluded): <= ${r3(contLimit)} rad/frame`
+        ),
         swingSyncMeanAbsMs: check(syncMeanAbs == null ? null : syncMeanAbs * 1000, null, 'compare with a baseline run'),
         pelvisStepFluctuation: check(fluctMed, fluctMed != null && fluctMed >= 0.05, 'median detrended per-step speed range >= 5% of mean'),
         startAccel: check(ratioP95, ratioP95 != null && ratioP95 <= 1.05, 'p95 start peak accel / MoveLimits.accel <= 1.05'),

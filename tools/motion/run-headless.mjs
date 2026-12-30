@@ -41,6 +41,7 @@ function parseArgs(argv) {
     noSandbox: typeof process.getuid === 'function' && process.getuid() === 0,
     chromeArgs: [],
     quiet: false,
+    seed: 1,
   };
   const need = (i) => {
     if (i + 1 >= argv.length) throw new Error(`missing value for ${argv[i]}`);
@@ -67,6 +68,7 @@ function parseArgs(argv) {
       case '--json': opts.json = need(i); i++; break;
       case '--extra': opts.extra = need(i); i++; break;
       case '--timeout': opts.timeout = Number(need(i)); i++; break;
+      case '--seed': opts.seed = Number(need(i)); i++; break;
       case '--chrome-arg': opts.chromeArgs.push(need(i)); i++; break;
       case '--headful': opts.headful = true; break;
       case '--no-sandbox': opts.noSandbox = true; break;
@@ -96,6 +98,7 @@ const USAGE = `usage: node tools/motion/run-headless.mjs --chrome <path> --url <
   --json PATH          write the full JSON report
   --extra "a=1&b"      extra URL query parameters
   --timeout S          wall-clock limit per run (default 900)
+  --seed N             seed for a deterministic Math.random in the page (default 1; 0 = the browser's own)
   --no-sandbox, --headful, --chrome-arg ARG, --quiet`;
 
 function log(opts, ...a) {
@@ -296,6 +299,19 @@ async function runOnce(label, url, opts) {
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Log.enable', {}, sessionId);
     await cdp.send('Page.enable', {}, sessionId);
+    if (opts.seed) {
+      // AI decisions, net cords and hit quality use Math.random: seed it so a run (and its compare run)
+      // is reproducible; otherwise two 90 s runs of the same build differ by more than most fixes
+      await cdp.send(
+        'Page.addScriptToEvaluateOnNewDocument',
+        {
+          source: `(() => { let a = ${Math.floor(opts.seed) >>> 0} || 1; Math.random = function () {
+            a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; })();`,
+        },
+        sessionId
+      );
+    }
 
     const evaluate = async (expression) => {
       const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
@@ -382,6 +398,11 @@ async function runOnce(label, url, opts) {
           simTime: st.simTime,
           rallies: st.rallies.length,
           shots: st.shots.length,
+          // points are only counted when a rally ends: AI-vs-AI rallies can run 100+ shots, so also report
+          // the rally still in progress when the run stops
+          rallyInProgressShots: I.game.phase === 'rally' ? st.rallyShots ?? null : 0,
+          longestRallyShots: Math.max(0, ...st.rallies.map((r) => r.shots), I.game.phase === 'rally' ? st.rallyShots ?? 0 : 0),
+          rallyReasons: st.rallies.reduce((o, r) => ((o[r.reason] = (o[r.reason] ?? 0) + 1), o), {}),
           meanRallyShots: st.rallies.length ? st.rallies.reduce((a, r) => a + r.shots, 0) / st.rallies.length : null,
           swingSyncErr: {
             n: sync.length,
@@ -440,7 +461,8 @@ function evaluateCriteria(run, baselineSyncMs, opts) {
     pass: irPass,
   });
   rows.push({ name: 'Follow-through peaks < contact peaks', value: v(c.followThroughLower?.value), pass: c.followThroughLower?.pass ?? null });
-  rows.push({ name: 'No single-frame joint jump > 0.15 rad', value: v(c.maxFrameJump?.value), pass: c.maxFrameJump?.pass ?? null });
+  rows.push({ name: 'No single-frame joint jump > 0.15 rad (stroke windows)', value: v(c.maxFrameJump?.value), pass: c.maxFrameJump?.pass ?? null });
+  rows.push({ name: 'No single-frame joint jump > 0.15 rad (all live frames)', value: v(c.continuityAll?.value), pass: c.continuityAll?.pass ?? null });
   rows.push({
     name: `Swing sync |err| <= baseline${baselineSyncMs == null ? '' : ` (${baselineSyncMs.toFixed(2)} ms)`}`,
     value: syncMs == null ? null : Number(syncMs.toFixed(2)),
@@ -449,6 +471,15 @@ function evaluateCriteria(run, baselineSyncMs, opts) {
   rows.push({ name: 'Pelvis per-step speed fluctuation present', value: v(c.pelvisStepFluctuation?.value), pass: c.pelvisStepFluctuation?.pass ?? null });
   rows.push({ name: 'Start-up accel <= MoveLimits.accel (p95 ratio)', value: v(c.startAccel?.value), pass: c.startAccel?.pass ?? null });
   rows.push({ name: 'Planted-foot slide ~0 (m per m travelled)', value: v(c.footSlide?.value), pass: c.footSlide?.pass ?? null });
+  const st = run.stats;
+  const rallies = st?.rallies ?? null;
+  const shots = st?.shots ?? null;
+  rows.push({
+    name: 'Rallies happen (points / shots / longest rally)',
+    value: st ? `${rallies} / ${shots} / ${st.longestRallyShots ?? '-'}` : null,
+    // a point every ~100 shots at most: a run with only one endless rally still plays, but report it
+    pass: st ? shots >= 10 && (rallies >= 1 || (st.rallyInProgressShots ?? 0) >= 30) : null,
+  });
   return rows.map((r) => ({ ...r, result: res(r.pass) }));
 }
 
