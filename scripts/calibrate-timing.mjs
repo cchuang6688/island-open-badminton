@@ -138,6 +138,8 @@ function readCurrentGameParams() {
   const procSrc = fs.readFileSync(path.join(ROOT, 'src/characters/ProceduralCharacter.ts'), 'utf8');
   const moveSrc = fs.readFileSync(path.join(ROOT, 'src/engine/MovementModel.ts'), 'utf8');
   const footSrc = fs.readFileSync(path.join(ROOT, 'src/characters/FootworkPlanner.ts'), 'utf8');
+  const curvesPath = path.join(ROOT, 'src/characters/StrokeCurves.ts');
+  const curvesSrc = fs.existsSync(curvesPath) ? fs.readFileSync(curvesPath, 'utf8') : '';
 
   const matchNum = (src, re, fallback = null) => {
     const m = src.match(re);
@@ -159,6 +161,9 @@ function readCurrentGameParams() {
     lungeRecoilTime: matchNum(moveSrc, /LUNGE_RECOIL_TIME\s*=\s*([\d.]+)/),
     lungeStanceTarget: matchNum(footSrc, /LUNGE_STANCE_TARGET\s*=\s*([\d.]+)/),
     netRecoveryTarget: matchNum(footSrc, /NET_RECOVERY_TARGET\s*=\s*([\d.]+)/),
+    overheadOnset: matchNum(curvesSrc, /function overheadTable[\s\S]{0,220}?onset:\s*-([\d.]+)/),
+    forehandOnset: matchNum(curvesSrc, /function forehandTable[\s\S]{0,220}?onset:\s*-([\d.]+)/),
+    netOnset: matchNum(curvesSrc, /function lungeTable[\s\S]{0,650}?onset:\s*net\s*\?\s*-([\d.]+)/),
     timings: {
       swing_overhead: parseTiming('swing_overhead'),
       swing_smash: parseTiming('swing_smash'),
@@ -179,9 +184,15 @@ function getGameBaselineMs(event, params) {
     case 'b3':
       return params.lungeStanceTarget ? { label: `LUNGE_STANCE_TARGET`, ms: params.lungeStanceTarget * 1000 } : null;
     case 'b4':
-      return params.lungeRecoilTime ? { label: `LUNGE_RECOIL_TIME`, ms: params.lungeRecoilTime * 1000 } : null;
+      return params.netRecoveryTarget
+        ? { label: `NET_RECOVERY_TARGET`, ms: params.netRecoveryTarget * 1000 }
+        : params.lungeRecoilTime
+          ? { label: `LUNGE_RECOIL_TIME`, ms: params.lungeRecoilTime * 1000 }
+          : null;
     case 'c2':
       return t.jump_smash ? { label: `jump_smash (duration - contact)`, ms: (t.jump_smash.duration - t.jump_smash.contact) * 1000 } : null;
+    case 'd1':
+      return params.overheadOnset ? { label: `StrokeCurves.overheadTable.onset`, ms: params.overheadOnset * 1000 } : null;
     case 'd2':
       return t.swing_overhead ? { label: `STROKE_TIMING.swing_overhead.fwd`, ms: t.swing_overhead.fwd * 1000 } : null;
     case 'd3':
