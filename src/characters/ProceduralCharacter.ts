@@ -166,6 +166,9 @@ const _m5v = new THREE.Vector3();
 const N4_REACH_FRAC = 0.96;
 /** N4: how far ahead (s) a planted foot checks whether the pelvis will leave its reach */
 const N4_LOOKAHEAD = 0.06;
+/** N4: leg joint angular velocity (rad/s) and acceleration (rad/s^2) limits (N0 limits: 25 rad/s, 2500 rad/s^2) */
+const N4_LEG_VEL = 24;
+const N4_LEG_ACC = 2400;
 const n4TmpA = new THREE.Vector3();
 const n4TmpB = new THREE.Vector3();
 const n4TmpC = new THREE.Vector3();
@@ -363,7 +366,7 @@ export class ProceduralCharacter {
   /** M3: low-passed ankle targets per leg (trailing-drag / stepping offsets and toe yaw switch without pops) */
   private ankleSmooth = new Map<THREE.Object3D, { drag: number; step: number; yaw: number; init: boolean }>();
   /** M3: last leg-IK output per leg (joint-speed limit against one-frame leg snaps) */
-  private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[] }>();
+  private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[]; w?: number[] }>();
   /** debug: which leg IK clamps bound on the last solve (bit mask per ankle) */
   private legIkClamp = new Map<THREE.Object3D, number>();
   private legIkFrame = 0;
@@ -372,6 +375,8 @@ export class ProceduralCharacter {
   private scissorInFlight = false;
   /** M3: eased pelvis drop that keeps every planted ankle within leg reach */
   private reachDrop = 0;
+  /** N4: pelvis height after the leg IK adjustments on the last frame */
+  private n4PrevPelvisY: number | null = null;
   private leftFoot = {
     /** N4: ankle world position solved by the leg IK on the last frame */
     n4Ankle: new THREE.Vector3(),
@@ -2664,6 +2669,19 @@ export class ProceduralCharacter {
         this.root.updateMatrixWorld(true);
       }
     }
+    if (n4) {
+      // N4: the pelvis may not rise faster than 1.2 m/s while a foot is planted (stroke -> run pose
+      // switches lifted it 4 cm in one frame; the speed-limited legs could not follow and the planted
+      // ankle was pulled off its anchor)
+      const planted = (!this.leftFoot.stepping || !this.rightFoot.stepping) && this.legIkBlend > 0.5;
+      if (planted && this.n4PrevPelvisY != null && this.bodyPivot.position.y > this.n4PrevPelvisY + 1.2 * dt) {
+        this.bodyPivot.position.y = this.n4PrevPelvisY + 1.2 * dt;
+        this.root.updateMatrixWorld(true);
+      }
+      this.n4PrevPelvisY = this.bodyPivot.position.y;
+    } else {
+      this.n4PrevPelvisY = null;
+    }
 
     // Compute independent toe-out / lunge / coil ankle Y yaw for authentic shoe angles!
     let leftToeYaw = 0.16;
@@ -2879,8 +2897,26 @@ export class ProceduralCharacter {
       // and when a target switches; that swept hip roll / knee by 0.3-0.5 rad per 1/240 s frame
       const cur = [hip.rotation.x, hip.rotation.z, knee.rotation.x, ankle.rotation.x, ankle.rotation.z];
       const prev = this.legIkPrev.get(ankle);
+      const n4 = motionOn('n4');
+      let w = n4 ? [0, 0, 0, 0, 0] : undefined;
       if (prev && prev.frame === this.legIkFrame - 1) {
         const lim = 45 * this.legIkDt;
+        if (n4) {
+          // N4: angular velocity AND angular acceleration limit (legs <= 24 rad/s, <= 2200 rad/s^2):
+          // the target velocity this frame (reach the IK solution in one frame) may change by at most
+          // N4_LEG_ACC * dt from last frame's velocity. A target switch (catch-up step, IK target or
+          // stance change) is thereby blended over a few frames instead of a velocity step (kink).
+          const dtl = Math.max(1e-4, this.legIkDt);
+          const pw = prev.w ?? [0, 0, 0, 0, 0];
+          w = cur.map((c, i) => {
+            const want = (c - prev.v[i]) / dtl;
+            let v = THREE.MathUtils.clamp(want, pw[i] - N4_LEG_ACC * dtl, pw[i] + N4_LEG_ACC * dtl);
+            v = THREE.MathUtils.clamp(v, -N4_LEG_VEL, N4_LEG_VEL);
+            if (Math.abs(v - want) > 1e-6 && i < 3) clampBits |= 16;
+            return v;
+          });
+          for (let i = 0; i < cur.length; i++) cur[i] = prev.v[i] + w[i] * dtl;
+        } else
         for (let i = 0; i < cur.length; i++) {
           if (Math.abs(cur[i] - prev.v[i]) > lim && i < 3) clampBits |= 16;
           cur[i] = prev.v[i] + THREE.MathUtils.clamp(cur[i] - prev.v[i], -lim, lim);
@@ -2891,7 +2927,7 @@ export class ProceduralCharacter {
         ankle.rotation.x = cur[3];
         ankle.rotation.z = cur[4];
       }
-      this.legIkPrev.set(ankle, { frame: this.legIkFrame, v: cur });
+      this.legIkPrev.set(ankle, { frame: this.legIkFrame, v: cur, w });
     }
     if (weight < 0.98) clampBits |= 32;
     this.legIkClamp.set(ankle, clampBits);
