@@ -720,3 +720,177 @@ export function sampleStrokeVelocity(
   for (const ch of COMPILED[kind].channels) v[ch] = (b[ch]! - a[ch]!) / (2 * h);
   return v;
 }
+
+// ----------------------------------------------------------------------------------------------
+// M2: inertialized pose transitions (generic over a flat numeric pose)
+// ----------------------------------------------------------------------------------------------
+
+/**
+ * Quintic inertialization offset (Bollo, "Inertialization: High-Performance Animation Transitions
+ * in Gears of War", GDC 2018): x(0) = x0, x'(0) = v0, x''(0) = 0 and x = x' = x'' = 0 at T.
+ * Returns the coefficients [A, B, C] of x(t) = A t^5 + B t^4 + C t^3 + v0 t + x0.
+ */
+export function quinticOffsetCoeffs(x0: number, v0: number, T: number): [number, number, number] {
+  const T2 = T * T;
+  const T3 = T2 * T;
+  return [-(6 * v0 * T + 12 * x0) / (2 * T3 * T2), (16 * v0 * T + 30 * x0) / (2 * T3 * T), -(12 * v0 * T + 20 * x0) / (2 * T3)];
+}
+
+/** Shortest blend a channel may get when its velocity already heads to the target (overshoot clamp) */
+const MIN_BLEND = 0.03;
+
+/**
+ * Inertialization over a flat numeric pose.
+ *
+ *   output = destination + offset(t)
+ *
+ * On a transition the offset is set to (source pose extrapolated one frame) - (new target) and
+ * its velocity to (source velocity) - (destination velocity, measured on the next frame); the
+ * offset then follows a quintic that reaches exactly zero (with zero velocity and acceleration)
+ * after the blend duration. Between transitions the destination is either the raw target
+ * (`unfiltered` channels: stroke curves) or an exponential follow of the target (legacy
+ * low-pass, kept for locomotion / legacy channels).
+ */
+export class PoseInertializer {
+  private keys: string[] = [];
+  private base: Record<string, number> = {};
+  private x0: Record<string, number> = {};
+  private v0: Record<string, number> = {};
+  private dur: Record<string, number> = {};
+  private cA: Record<string, number> = {};
+  private cB: Record<string, number> = {};
+  private cC: Record<string, number> = {};
+  private prevOut: Record<string, number> = {};
+  private outVel: Record<string, number> = {};
+  private prevDst: Record<string, number> = {};
+  private blendT = 0;
+  private elapsed = 0;
+  private pendingDuration = 0;
+  private pending = false;
+  private fixVel = false;
+  private initialized = false;
+  /** Identity of the pose object the inertializer last wrote (detects external resets) */
+  public poseRef: object | null = null;
+
+  get isInitialized(): boolean {
+    return this.initialized;
+  }
+
+  /** Re-seed from an externally set pose (zero velocity, zero offset) */
+  reset(pose: Record<string, number>): void {
+    this.keys = Object.keys(pose);
+    for (const k of this.keys) {
+      const v = pose[k];
+      this.base[k] = v;
+      this.x0[k] = 0;
+      this.v0[k] = 0;
+      this.dur[k] = 0;
+      this.cA[k] = 0;
+      this.cB[k] = 0;
+      this.cC[k] = 0;
+      this.prevOut[k] = v;
+      this.outVel[k] = 0;
+      this.prevDst[k] = v;
+    }
+    this.elapsed = 0;
+    this.blendT = 0;
+    this.pending = false;
+    this.fixVel = false;
+    this.initialized = true;
+    this.poseRef = pose;
+  }
+
+  /** Mark a transition: the next update() captures the offset to the new target and blends it out over `duration` s */
+  requestTransition(duration: number): void {
+    this.pending = true;
+    this.pendingDuration = Math.max(MIN_BLEND, duration);
+  }
+
+  /** Current offset of one channel */
+  private offsetAt(k: string, t: number): number {
+    if (t >= this.dur[k]) return 0;
+    return ((((this.cA[k] * t + this.cB[k]) * t + this.cC[k]) * t) * t + this.v0[k]) * t + this.x0[k];
+  }
+
+  private fit(k: string): void {
+    const x0 = this.x0[k];
+    const v0 = this.v0[k];
+    let T = this.blendT;
+    // Bollo: when the offset already moves toward zero, shorten the blend so it cannot overshoot
+    if (x0 * v0 < 0) T = Math.max(MIN_BLEND, Math.min(T, (-5 * x0) / v0));
+    this.dur[k] = T;
+    const [a, b, c] = quinticOffsetCoeffs(x0, v0, T);
+    this.cA[k] = a;
+    this.cB[k] = b;
+    this.cC[k] = c;
+  }
+
+  /** Remaining offset magnitude (max |offset| over channels) */
+  maxOffset(): number {
+    let m = 0;
+    for (const k of this.keys) m = Math.max(m, Math.abs(this.offsetAt(k, this.elapsed)));
+    return m;
+  }
+
+  /**
+   * Advance one frame. `target` = new target pose, `alpha` = legacy low-pass factor for filtered
+   * channels, `unfiltered` = channels that follow the target exactly. Writes into `out`.
+   */
+  update(
+    target: Record<string, number>,
+    dt: number,
+    alpha: number,
+    unfiltered: ReadonlySet<string> | null,
+    out: Record<string, number>
+  ): void {
+    if (!this.initialized) this.reset(out);
+    if (!(dt > 1e-6)) {
+      for (const k of this.keys) out[k] = this.prevOut[k];
+      return;
+    }
+    if (this.pending) {
+      // Transition frame: keep the source moving for this frame, offset = source - new target
+      this.blendT = this.pendingDuration;
+      this.elapsed = 0;
+      for (const k of this.keys) {
+        const tg = target[k];
+        const src = this.prevOut[k] + this.outVel[k] * dt;
+        this.base[k] = tg;
+        this.x0[k] = src - tg;
+        this.v0[k] = this.outVel[k];
+        this.fit(k);
+        this.prevDst[k] = tg;
+        out[k] = src;
+      }
+      this.pending = false;
+      this.fixVel = true;
+    } else {
+      this.elapsed += dt;
+      const fix = this.fixVel;
+      for (const k of this.keys) {
+        const tg = target[k];
+        let dst: number;
+        if (unfiltered !== null && unfiltered.has(k)) {
+          dst = tg;
+          this.base[k] = tg;
+        } else {
+          this.base[k] += (tg - this.base[k]) * alpha;
+          dst = this.base[k];
+        }
+        if (fix) {
+          // The destination's own velocity is known one frame after the transition
+          this.v0[k] -= (dst - this.prevDst[k]) / dt;
+          this.fit(k);
+        }
+        this.prevDst[k] = dst;
+        out[k] = dst + this.offsetAt(k, this.elapsed);
+      }
+      this.fixVel = false;
+    }
+    for (const k of this.keys) {
+      this.outVel[k] = (out[k] - this.prevOut[k]) / dt;
+      this.prevOut[k] = out[k];
+    }
+    this.poseRef = out;
+  }
+}

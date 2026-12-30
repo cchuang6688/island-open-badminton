@@ -7,7 +7,14 @@ import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
 import { getCharacterStyle, onCharacterStyleChange } from './CharacterStyle';
 import { motionOn } from './MotionConfig';
-import { type StrokeKind, sampleStroke, strokeTimeScaleFor } from './StrokeCurves';
+import {
+  PoseInertializer,
+  type StrokeKind,
+  sampleStroke,
+  strokeCurveChannelSet,
+  strokeForwardOnset,
+  strokeTimeScaleFor,
+} from './StrokeCurves';
 
 export type AnimState =
   | 'idle'
@@ -260,6 +267,11 @@ export class ProceduralCharacter {
   private currentPose: JointPose;
   /** M1: time stretch of the stroke curves (women's forward swing ~15% slower) */
   private strokeCurveScale = 1;
+  /** M2: inertialized pose transitions (replaces the per-frame low-pass while m2 is on) */
+  private poseInz: PoseInertializer | null = null;
+  private poseInzLive = false;
+  private inzLastState: AnimState = 'idle';
+  private inzLastTimer = 0;
 
   // Rig joints (+Z = forward, +X = character LEFT, -X = character RIGHT racket arm)
   private bodyPivot = new THREE.Group();
@@ -1606,7 +1618,12 @@ export class ProceduralCharacter {
       Boolean(STROKE_TIMING[this.animState]) && Math.abs(this.animTimer - this.strokeContactTime) < 0.2;
     const blendRate = this.ikTimer > 0 || nearContact ? 50 : this.isLockedInStroke() ? 32 : 18;
     const alpha = 1 - Math.exp(-dt * blendRate);
-    this.blendIntoCurrentPose(targetPose, alpha);
+    if (motionOn('m2')) {
+      this.inertializeIntoCurrentPose(targetPose, dt, alpha);
+    } else {
+      this.poseInzLive = false;
+      this.blendIntoCurrentPose(targetPose, alpha);
+    }
     this.applyPoseToJoints(this.currentPose);
 
     // Keep eyes & head tracking the net/shuttle cleanly while hips turn 45°-90°!
@@ -2643,6 +2660,44 @@ export class ProceduralCharacter {
     });
     const target = pose as unknown as Record<string, number>;
     for (const k in vals) target[k] = vals[k as keyof typeof vals]!;
+  }
+
+  /** M2: blend duration (s) for a transition into the current state / stroke time */
+  private chooseInertialBlend(): number {
+    if (!STROKE_TIMING[this.animState]) return 0.16;
+    const ttc = this.strokeContactTime - this.animTimer;
+    if (ttc < 0) return 0.08;
+    // Stroke entry: the offset must be gone when the forward swing starts (kinetic chain intact)
+    const lead = ttc + strokeForwardOnset(this.animState as StrokeKind) * this.strokeCurveScale;
+    return lead > 0.05 ? Math.min(0.25, lead) : THREE.MathUtils.clamp(ttc * 0.7, 0.03, 0.08);
+  }
+
+  /**
+   * M2: no low-pass on stroke curves. Every animState change (or stroke-clock jump: contact sync,
+   * restart) captures offset = previous output - new target (and its velocity) and blends it out
+   * with a quintic inertialization; stroke curve channels then follow the target exactly. Legacy
+   * channels (legs, head, locomotion poses) keep their old exponential follow underneath.
+   */
+  private inertializeIntoCurrentPose(target: JointPose, dt: number, alpha: number): void {
+    const cur = this.currentPose as unknown as Record<string, number>;
+    if (!this.poseInz) this.poseInz = new PoseInertializer();
+    const inz = this.poseInz;
+    if (!this.poseInzLive || inz.poseRef !== this.currentPose) {
+      // first frame with m2, or resetPose() replaced the pose: re-seed, then blend into the target
+      inz.reset(cur);
+      inz.requestTransition(this.chooseInertialBlend());
+    } else if (
+      this.animState !== this.inzLastState ||
+      Math.abs(this.animTimer - (this.inzLastTimer + dt)) > 1e-3
+    ) {
+      inz.requestTransition(this.chooseInertialBlend());
+    }
+    const unfiltered =
+      STROKE_TIMING[this.animState] && motionOn('m1') ? strokeCurveChannelSet(this.animState as StrokeKind) : null;
+    inz.update(target as unknown as Record<string, number>, dt, alpha, unfiltered, cur);
+    this.poseInzLive = true;
+    this.inzLastState = this.animState;
+    this.inzLastTimer = this.animTimer;
   }
 
   private blendIntoCurrentPose(target: JointPose, alpha: number): void {
