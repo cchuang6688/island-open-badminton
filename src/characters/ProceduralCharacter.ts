@@ -7,7 +7,7 @@ import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
 import { getCharacterStyle, onCharacterStyleChange } from './CharacterStyle';
 import { motionOn } from './MotionConfig';
-import { M6_TIMING_PARAMS } from './M6TimingParams';
+import { M6_TIMING_PARAMS, M6_TIMING_PARAMS_R1 } from './M6TimingParams';
 import { createMMIntent, MMIntent, MotionMatchingDriver } from './MotionMatchingDriver';
 import type { MoveLimits } from '../engine/MovementModel';
 import {
@@ -169,6 +169,14 @@ const ROUND_HEAD_MIN_HEIGHT = 1.08;
 const JUMP_LAND_BUFFER = 0.13;
 function getJumpLandBuffer(): number {
   return motionOn('m6') ? M6_TIMING_PARAMS.jumpLandBuffer : JUMP_LAND_BUFFER;
+}
+/**
+ * N3: split-step hop length (s). N3 makes the split-step state last loaded-foot landing + match a2
+ * (M6_TIMING_PARAMS_N3.splitStepDuration ~0.29 s) so the first step lifts ~135 ms after landing; the hop itself
+ * keeps its round-1 length and the landed squat is held for the rest.
+ */
+function splitHopDuration(animDuration: number): number {
+  return motionOn('n3') && motionOn('m6') ? M6_TIMING_PARAMS_R1.splitStepDuration : animDuration;
 }
 /** M10 (realism S7): racket rotation about the handle for the backhand (thumb) grip (rad, ~24 deg) */
 const GRIP_BACKHAND_ROT = 0.42;
@@ -1228,7 +1236,7 @@ export class ProceduralCharacter {
     if (this.lungeRecoilTimer > 0) return 1.38;
     if (this.brakeHoldTimer > 0) return 0.68;
     if (this.animState === 'split_step') {
-      const p = this.animTimer / Math.max(0.01, this.animDuration);
+      const p = this.animTimer / Math.max(0.01, splitHopDuration(this.animDuration));
       return p < 0.55 ? 0.62 : 1.18;
     }
     if (
@@ -3027,7 +3035,9 @@ export class ProceduralCharacter {
 
       case 'split_step': {
         // Video-accurate wide outward defensive squat (110° knee bend, hips dropped, toes angled slightly out)
-        const hop = Math.sin(p * Math.PI);
+        // N3: the hop keeps its round-1 length; after landing the loaded squat is held until the first step
+        const pHop = Math.min(1, this.animTimer / Math.max(0.01, splitHopDuration(this.animDuration)));
+        const hop = Math.sin(pHop * Math.PI);
         pose.bodyY += hop * 0.17 - (1 - hop) * 0.16;
         pose.bodyPitch = 0.30;
         pose.lHipX = -0.72;
@@ -3758,6 +3768,8 @@ export class ProceduralCharacter {
       facePitch: this.strokeFacePitchRad,
       stretch: this.lateralStretch,
       side: this.lungeSide,
+      // N3: match-video overhead follow-through (racket below the shoulder ~140 ms after contact)
+      followThrough: motionOn('n3') ? ('n3' as const) : ('r1' as const),
     };
   }
 

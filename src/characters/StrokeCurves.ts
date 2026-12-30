@@ -98,6 +98,12 @@ export interface StrokeCurveOpts {
   stretch?: number;
   /** +1 forehand side, -1 backhand side (= ProceduralCharacter.lungeSide) */
   side?: number;
+  /**
+   * N3: overhead follow-through keys. 'n3' (match video d3): the arm keeps flexing down and adducting across
+   * the body after contact so the racket head is below the shoulder ~130-150 ms after contact; 'r1' (default):
+   * round-1 keys (racket still above the shoulder at +200 ms). Only swing_overhead / swing_smash differ.
+   */
+  followThrough?: 'r1' | 'n3';
 }
 
 /** Women's forward swing is ~15% slower (Towler & King 2023: men 183 ms, women 211 ms) */
@@ -219,6 +225,34 @@ const SERVE_CHAIN: ChainTarget[] = [
   { ch: 'rElY', label: 'forearm', tMin: -0.017, tMax: -0.007 },
   { ch: 'rWristX', label: 'wrist', tMin: -0.006, tMax: 0.0 },
 ];
+
+/**
+ * N3: overhead follow-through after contact (match video d3 = 133 ms): shoulder flexion keeps going down
+ * (-2.55 at contact -> -1.25 at +100 ms -> -0.85 at +150 ms -> -0.7) and the arm adducts across to the non-racket side
+ * (+1.05), so the racket head drops below the shoulder ~130-150 ms after contact. Shoulder IR, pronation and
+ * wrist flexion keep their round-1 keys (they still brake right after contact).
+ */
+function n3OverheadShoulderKeys(smash: boolean, start: number): { rShX: CurveKey[]; rShZ: CurveKey[] } {
+  const swing = smash
+    ? pulse(-2.92, -1.3, -0.012, 11, 0.105, 0.33333, 1 / 3).slice(0, 2)
+    : pulse(-2.92, -1.6, -0.012, 10, 0.11, 0.33637, 1 / 3).slice(0, 2);
+  return {
+    rShX: seq(
+      K(start, -1.9),
+      K(-0.24, -2.42),
+      swing,
+      // the arm keeps swinging down (~11-12 rad/s, not braked: shoulder flexion may continue) until ~+100 ms,
+      // then brakes into the low follow-through; the stroke usually hands over to running at +120 ms
+      smash ? K(0.04, -1.95, 12.5) : K(0.04, -2.0, 12.5),
+      smash ? K(0.1, -1.2, 11) : K(0.1, -1.25, 11),
+      smash ? K(0.15, -0.8, 5) : K(0.15, -0.85, 5),
+      smash ? R(0.22, -0.65) : R(0.22, -0.7)
+    ),
+    // adduction peaks lower (+0.3 at +60 ms) and eases back: in this rig a strongly adducted, internally
+    // rotated arm points the racket UP; the racket crosses to the non-racket side with the trunk rotation
+    rShZ: seq(K(start, -0.6), R(-0.24, -0.95), pulse(-0.95, 0.3, -0.01, 11, 0.16), R(0.14, -0.2), R(0.34, -0.2)),
+  };
+}
 
 function overheadTable(smash: boolean): StrokeTable {
   // STROKE_TIMING: contact 0.46, duration 0.76 (fwd 0.18 clear / 0.17 smash)
@@ -628,6 +662,13 @@ interface CompiledStroke {
   channelSet: ReadonlySet<string>;
 }
 
+/** N3 overhead table: round-1 table with the N3 follow-through shoulder keys */
+function overheadTableN3(smash: boolean): StrokeTable {
+  const t = overheadTable(smash);
+  const k = n3OverheadShoulderKeys(smash, t.start);
+  return { ...t, tracks: { ...t.tracks, rShX: k.rShX, rShZ: k.rShZ } };
+}
+
 const TABLES: Record<StrokeKind, StrokeTable> = {
   swing_overhead: overheadTable(false),
   swing_smash: overheadTable(true),
@@ -640,6 +681,32 @@ const TABLES: Record<StrokeKind, StrokeTable> = {
   swing_round_head: roundHeadTable(false),
   swing_round_head_smash: roundHeadTable(true),
 };
+
+/** N3: tables that differ when StrokeCurveOpts.followThrough === 'n3' */
+const TABLES_N3: Partial<Record<StrokeKind, StrokeTable>> = {
+  swing_overhead: overheadTableN3(false),
+  swing_smash: overheadTableN3(true),
+};
+
+function compileStroke(src: StrokeTable): CompiledStroke {
+  const tracks = (Object.keys(src.tracks) as CurveChannel[]).map(
+    (ch) => [ch, compile(src.tracks[ch]!)] as [CurveChannel, CompiledTrack]
+  );
+  const channels = tracks.map(([ch]) => ch);
+  return {
+    src,
+    tracks,
+    aim: compile(src.aim),
+    face: compile(src.face),
+    hold: compile(src.hold),
+    lunge: src.lunge ? compile(src.lunge) : null,
+    channels,
+    channelSet: new Set<string>(channels),
+  };
+}
+
+const COMPILED_N3: Partial<Record<StrokeKind, CompiledStroke>> = {};
+for (const kind of Object.keys(TABLES_N3) as StrokeKind[]) COMPILED_N3[kind] = compileStroke(TABLES_N3[kind]!);
 
 const COMPILED = {} as Record<StrokeKind, CompiledStroke>;
 for (const kind of STROKE_KINDS) {
@@ -714,7 +781,7 @@ function sampleInto(
   opts: StrokeCurveOpts | undefined,
   out: Partial<Record<CurveChannel, number>>
 ): Partial<Record<CurveChannel, number>> {
-  const cs = COMPILED[kind];
+  const cs = (opts?.followThrough === 'n3' ? COMPILED_N3[kind] : undefined) ?? COMPILED[kind];
   const scale = opts?.timeScale && opts.timeScale > 0 ? opts.timeScale : 1;
   const x = tRel / scale;
   for (const [ch, tr] of cs.tracks) {

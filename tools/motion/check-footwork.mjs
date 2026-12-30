@@ -84,10 +84,19 @@ const MM = await imp('engine/MovementModel.js');
 // N0: lunge stance / net recovery are checked against the app's own M6 timing targets (+-15 %), which come from
 // CC's match-video measurements, instead of the hard-coded lab values (0.6-0.7 s / 0.8-1.0 s)
 const M6 = (await imp('characters/M6TimingParams.js')).M6_TIMING_PARAMS;
+// N3: `--motion SPEC` (e.g. r1, -n3) checks another flag set; default = the game defaults (n3 on)
+{
+  const i = process.argv.indexOf('--motion');
+  if (i > 0 && process.argv[i + 1]) MC.setMotionFlags(process.argv[i + 1], false);
+}
+const FLAG_SPEC = Object.entries(MC.getMotionFlags()).filter(([, v]) => v).map(([k]) => k).join(',') || 'legacy';
+const N3 = MC.motionOn('m6') && MC.motionOn('n3');
+console.log(`motion flags: ${Object.entries(MC.getMotionFlags()).filter(([, v]) => v).map(([k]) => k).join(',')} (net recovery: ${N3 ? 'N3 match timing' : 'R1'})`);
 const TOL = 0.15;
 const band = (target) => [target * (1 - TOL), target * (1 + TOL)];
 const [stanceLo, stanceHi] = band(M6.lungeStanceTarget);
 const [recLo, recHi] = band(M6.netRecoveryTarget);
+const [firstLo, firstHi] = band(M6.netRecoveryFirstStep);
 const { Vector3 } = await import(pathToFileURL(join(out, 'three-shim.js')).href);
 
 const LIM = MM.MOVE_PROFILE.sim; // vmax 3.8, accel 10, decel 15
@@ -233,7 +242,7 @@ const legacy = planRear(1.05 / 0.85 + 0.14 - 0.0001);
 const trL = trace(legacy);
 console.log('A0. LEGACY (m3 off), FH rear 2.6 m');
 perStep(legacy, trL, 'legacy');
-MC.setMotionFlags('new', false);
+MC.setMotionFlags(FLAG_SPEC, false); // back to the flag set under test (was 'new')
 
 console.log('\nA1. M3, FH rear 2.6 m, pattern time 1.05 s (budget 1.05 s: no slack beyond the planner minimum)');
 const pA = planRear(1.05 + 0.14);
@@ -327,7 +336,19 @@ for (const [label, oppT] of [['hop (opp. reply in 0.6 s)', 0.6], ['drag (0.9 s)'
   console.log(`    rear foot: ${pR.rearFoot}; hold ${f2(pR.hold)} s; lead foot lifts at +${f2(pR.leadLiftAt)} s -> lunge stance ${f2(stance)} s; ` +
     `push-off -> base ${f2(recovery)} s; strike -> base ${f2(stanceSoFar + pR.totalTime)} s`);
   check(`B2 ${pR.rearFoot}: lunge stance ${f2(stanceLo)}-${f2(stanceHi)} s (M6 target ${f2(M6.lungeStanceTarget)} +-15%)`, stance >= stanceLo && stance <= stanceHi, `${f2(stance)} s`);
-  check(`B2 ${pR.rearFoot}: recovery ${f2(recLo)}-${f2(recHi)} s (M6 target ${f2(M6.netRecoveryTarget)} +-15%)`, recovery >= recLo && recovery <= recHi, `${f2(recovery)} s`);
+  if (N3) {
+    // N3: video events from the lead-foot push-off: b5 = first recovery step touchdown, b4 = next split-step landing
+    // (the second recovery step puts both feet down = split-ready); base arrival only has to respect MoveLimits
+    const push = pR.steps.find((st) => st.kind === 'push');
+    const second = pR.steps[pR.steps.indexOf(push) + 1];
+    const first = push.start + push.duration - pR.leadLiftAt;
+    const ready = second.start + second.duration - pR.leadLiftAt;
+    console.log(`    N3: push-off -> first recovery step down ${f2(first)} s, -> split-ready ${f2(ready)} s, -> base ${f2(pR.totalTime - pR.leadLiftAt)} s`);
+    check(`B2 ${pR.rearFoot}: first recovery step ${f2(firstLo)}-${f2(firstHi)} s (M6 b5 ${f2(M6.netRecoveryFirstStep)} +-15%)`, first >= firstLo && first <= firstHi, `${f2(first)} s`);
+    check(`B2 ${pR.rearFoot}: split-ready ${f2(recLo)}-${f2(recHi)} s (M6 b4 ${f2(M6.netRecoveryTarget)} +-15%)`, ready >= recLo && ready <= recHi, `${f2(ready)} s`);
+  } else {
+    check(`B2 ${pR.rearFoot}: recovery ${f2(recLo)}-${f2(recHi)} s (M6 target ${f2(M6.netRecoveryTarget)} +-15%)`, recovery >= recLo && recovery <= recHi, `${f2(recovery)} s`);
+  }
   check(`B2 ${pR.rearFoot}: start-up accel <= accel`, trR.startA <= LIM.accel + 1e-6, `${f2(trR.startA)}`);
   check(`B2 ${pR.rearFoot}: speed-up/braking within limits`, trR.aMax <= LIM.accel + 0.05 && trR.dMax <= LIM.decel + 0.05, `${f2(trR.aMax)}/${f2(trR.dMax)}`);
   // lunge tether 1.18 m while the stroke animation lasts (until contact + 0.32 s = recovery clock 0.16 s)

@@ -121,6 +121,7 @@ Plan: `motion-plan-r2/motion-model-plan-r2.md` sections 2-4. JSON: `main.motion.
 | overhead racket drop | overhead kinds: first frame after contact with the racket-head centre below the racket-shoulder joint; not within +600 ms = censored at 600 | median 110-160 ms (N3) |
 | lunge support (`run.lungeStanceS`) | front-foot plant -> push-off (unchanged definition) | median 354-480 ms = video 417 +-15 % (N3) |
 | split-step -> first step (`n0.splitToFirstStep`) | landing = the first foot planted again after the split-step hop lifted both feet (asymmetric landing, loaded foot first); first step = the next foot lift-off within 1 s. `fromBothFeetDownMedianMs` = from the second foot (info) | median 110-160 ms (N3) |
+| | N3 checked this against the video event `a2` (docs/timing/video-timing-sheet.md): the video codes the landing as the first foot to touch down (as `a1`) and the first step as the first lift-off, so the definition matches and is unchanged. Round 1 measured 25-54 ms because the split-step state (0.17 s) ended right after the loaded foot landed (0.15 s) and the first step started at once; N3 makes the state last landing + a2. N3 also stops counting split steps without an airborne hop (the state ended while a foot stayed down, `landedByStateEnd`): they have no landing, so they are not a2; with the longer N3 state the recorder also re-armed inside one split step and produced such entries (~20 ms). They are reported as `noHopN` / `noHopMedianMs` (info) | |
 | ready racket head (`n0.readyRacketHead`) | live `idle` + `split_step` time with racket-head centre >= racket shoulder - 0.25 m | >= 80 % (N5) |
 | overhead IR CV (`n0.overheadIrCv`) | `swing_overhead` shoulder-IR swing peak std / mean (`robustCv` = 1.4826 MAD / median, info) | 5-10 % (N7) |
 
@@ -130,6 +131,18 @@ The probe (`getMotionProbe`) carries `racketCenter` and `rShoulder` for these me
 `check-footwork.mjs` compiles with `node_modules/.bin/tsc` (no global `tsc` needed) and checks lunge stance and
 net recovery against `M6TimingParams` (`lungeStanceTarget`, `netRecoveryTarget`) +-15 % instead of the lab
 0.6-0.7 s / 0.8-1.0 s.
+
+N3 (round 2): `check-footwork.mjs --motion SPEC` checks another flag set (default: game defaults, n3 on;
+`--motion r1` reproduces the round-1 result). With n3 the net recovery is checked from the lead-foot push-off,
+like the video events: first recovery step touchdown vs `netRecoveryFirstStep` (b5) +-15 % and second step
+touchdown (split-ready) vs `netRecoveryTarget` (b4) +-15 %; base arrival is printed (only MoveLimits apply).
+
+Follow-through (N3): for overhead kinds (`swing_overhead`, `swing_smash`, `jump_smash`) only shoulder IR
+(`rShY`), pronation (`rElY`) and wrist flexion (`rWristX`) must have a lower peak after contact than in the
+contact window; shoulder flexion / adduction and the trunk may keep moving while the arm comes down
+(match video d3). Other kinds keep the full upper-body rule. The round-1 rule (all channels) stays in the
+JSON as `followThroughInfo.strokeWindowLowerAllChannels` and the info row `followThroughLowerAll`.
+The CSV has a `racketMinusShoulderY` column (m, racket-head centre minus racket shoulder; < 0 = below).
 
 ## Motion matching (M8)
 
