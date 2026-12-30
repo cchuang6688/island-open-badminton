@@ -22,7 +22,13 @@ import { ProceduralCharacter } from '../characters/ProceduralCharacter';
 import { planFootwork } from '../characters/FootworkPlanner';
 import { getRosterForDiscipline, DisciplineRoster } from '../characters/RosterPresets';
 import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
-import { QueuedShotCommand } from '../input/InputManager';
+import {
+  QueuedShotCommand,
+  TouchButtonId,
+  TouchControlElements,
+  TouchJoystickState,
+  TouchTimingGrade,
+} from '../input/InputManager';
 import { VenueManager } from '../scenes/VenueManager';
 import { DynamicCamera } from '../camera/DynamicCamera';
 import { InputManager } from '../input/InputManager';
@@ -58,7 +64,43 @@ export interface GameUIState {
     headline: string;
     canManualReplay: boolean;
   };
+  /** Mobile touch controls are enabled (coarse pointer, first touch, or ?touch=1) */
+  touchEnabled: boolean;
 }
+
+/** Per-frame state for the touch overlay (joystick, MOVE/SET label, timing ring) — polled by GameUI */
+export interface TouchHudState {
+  enabled: boolean;
+  /** Controls should be on screen (live match, human in control, no menu/replay) */
+  visible: boolean;
+  mode: 'move' | 'set';
+  joystick: TouchJoystickState;
+  /** Timing ring for the human's upcoming stroke, or null when nothing is incoming */
+  ring: {
+    /** Seconds until the ideal press moment (ring closes on the target at 0) */
+    toIdeal: number;
+    /** Half-width of the green "perfect" window in seconds */
+    perfectHalf: number;
+    /** Seconds of lead the ring shows before the ideal moment (outer radius) */
+    lead: number;
+    inPerfect: boolean;
+    /** A swing is already scheduled (press accepted) */
+    locked: boolean;
+  } | null;
+  /** Last touch press grade, for the PERFECT/GOOD popup */
+  lastGrade: TouchTimingGrade | null;
+  lastGradeAge: number;
+  /** Human player's feet in CSS px (for the world-space ring), null when off-screen */
+  playerScreen: { x: number; y: number } | null;
+  canServe: boolean;
+}
+
+/** Touch timing: seconds of lead shown by the ring, perfect / good half windows */
+const TOUCH_RING_LEAD = 0.75;
+const TOUCH_PERFECT_HALF = 0.085;
+const TOUCH_GOOD_HALF = 0.2;
+/** SET mode (joystick aims, footwork automatic) starts this long before the estimated contact */
+const TOUCH_SET_WINDOW = 1.05;
 
 const DEFAULT_CONFIG: MatchConfig = {
   discipline: 'WS',
@@ -86,6 +128,8 @@ interface ScheduledHit {
   began: boolean;
   /** Human auto-timing: aim is read from the input at contact */
   humanAim: boolean;
+  /** Touch press timing grade (green ring) carried to the contact quality */
+  timingGrade?: TouchTimingGrade | null;
 }
 
 const SHOT_LABELS: Record<ShotType, string> = {
@@ -152,6 +196,24 @@ export class BadmintonGame {
   public debugFrozen = false;
 
   private scheduledHits = new Map<string, ScheduledHit>();
+
+  /** Touch controls: estimated contact of the human's upcoming stroke + SET-mode / aim state */
+  private touchCtx = {
+    seq: -1,
+    contactT: 0,
+    contactY: 0,
+    ideal: 0.3,
+    hasContact: false,
+    setMode: false,
+    setSeq: -1,
+    aimX: 0,
+    /** 0 = shortest, 1 = deepest for the chosen shot type */
+    aimDepth: 0.55,
+    lastGrade: null as TouchTimingGrade | null,
+    lastGradeAt: -99,
+  };
+  private touchAimWorld = new THREE.Vector3(0, 0, -3.9);
+  private screenVec = new THREE.Vector3();
   private pendingServe: { server: ProceduralCharacter; short: boolean; timer: number } | null = null;
 
   private rafId = 0;
@@ -203,6 +265,11 @@ export class BadmintonGame {
 
     // Bind hotkeys
     this.input.onAnyInteract = () => this.audio.unlock();
+    this.input.onTouchDetected = () => {
+      this.applyTouchViewOffset();
+      this.emitUIState();
+    };
+    this.input.onTouchShot = (cmd, button) => this.gradeTouchPress(cmd, button);
     this.input.onToggleCamera = () => this.cycleCameraMode();
     this.input.onCycleVenue = () => this.cycleVenue();
     this.input.onToggleCinematic = () => this.setCinematicHud(!this.config.cinematicHud);
@@ -250,7 +317,23 @@ export class BadmintonGame {
       this.renderer.setSize(fullW, fullH);
       this.dynamicCam.resize(fullW / fullH);
     }
+    this.applyTouchViewOffset();
   };
+
+  /**
+   * Portrait phones with touch controls: the joystick/buttons cover the bottom of the screen where the near
+   * player stands, so shift the rendered view (asymmetric frustum, same framing/FOV) to lift the court up.
+   */
+  private applyTouchViewOffset(): void {
+    const cam = this.dynamicCam.camera;
+    const size = this.renderer.getSize(new THREE.Vector2());
+    const portrait = size.y > size.x * 1.2;
+    if (this.input.touchEnabled && portrait && !this.config.showcase45) {
+      cam.setViewOffset(size.x, size.y, 0, Math.round(size.y * 0.15), size.x, size.y);
+    } else if (cam.view && cam.view.enabled) {
+      cam.clearViewOffset();
+    }
+  }
 
   // --- Public UI Controls ---
   public startMatch(partial?: Partial<MatchConfig>): void {
@@ -606,9 +689,10 @@ export class BadmintonGame {
     targetZ: number;
     isJumpSmash: boolean;
     isDive: boolean;
+    timingGrade?: TouchTimingGrade | null;
   }): void {
     const { actor, shotType, targetX, targetZ, isJumpSmash, isDive } = params;
-    const quality = getHitQuality(actor, this.shuttlePhysics.pos, isDive);
+    const quality = this.applyTouchTiming(getHitQuality(actor, this.shuttlePhysics.pos, isDive), params.timingGrade, isDive);
 
     // Contact is where the shuttle really is: overhead/jump heights now come from body-height reach
     // and the contact planner instead of lifting the shuttle for jump smashes.
@@ -1052,6 +1136,7 @@ export class BadmintonGame {
     }
 
     // 3. Update Players (Human + Partner AI + Opponent AI)
+    if (this.input.touchEnabled) this.updateTouchContext(dt);
     const baseMoveSpeed = 5.45 * this.roster.speedScale;
     const allPlayers = [...this.nearPlayers, ...this.farPlayers];
 
@@ -1180,8 +1265,9 @@ export class BadmintonGame {
       !isAiVsAi &&
       !this.config.cinematicHud &&
       (this.phase === 'rally' || this.phase === 'serve_ready') &&
-      this.config.controlMode !== 'keyboard' &&
-      this.input.hasPointerMoved;
+      ((this.config.controlMode !== 'keyboard' && this.input.hasPointerMoved && !this.usingTouchAim()) ||
+        (this.usingTouchAim() && this.touchCtx.setMode));
+    const aimPoint = this.usingTouchAim() ? this.touchAimWorld : this.input.mouseAimWorld;
 
     this.shuttleVisuals.update({
       dt,
@@ -1196,8 +1282,8 @@ export class BadmintonGame {
       landZ: pred ? pred.interceptPoint.z : 3.5,
       timeToLand: pred ? Math.max(0, pred.interceptTime - this.shuttlePhysics.flightTime) : 0.5,
       showAimReticle: showAim,
-      aimX: this.input.mouseAimWorld.x,
-      aimZ: this.input.mouseAimWorld.z,
+      aimX: aimPoint.x,
+      aimZ: aimPoint.z,
       cameraPos: this.dynamicCam.camera.position,
     });
 
@@ -1233,7 +1319,9 @@ export class BadmintonGame {
     const limits = getMoveLimits(actor, this.config.realism ?? DEFAULT_REALISM, this.roster.speedScale);
     const maxSpeed = limits.vmax;
 
-    if (this.config.controlMode === 'mouse' && moveVec.x === 0 && moveVec.z === 0) {
+    // Touch SET mode reuses the mouse auto-footwork: the joystick is steering the shot instead
+    const touchSet = this.input.touchEnabled && this.touchCtx.setMode;
+    if ((this.config.controlMode === 'mouse' || touchSet) && moveVec.x === 0 && moveVec.z === 0) {
       // Pure mouse auto-footwork: guides character smoothly toward shuttle intercept or base recovery!
       let targetX = 0;
       let targetZ = 3.85;
@@ -1241,6 +1329,9 @@ export class BadmintonGame {
       if (this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === 'far' && pred && !pred.willHitNet) {
         targetX = pred.interceptPoint.x;
         targetZ = Math.max(0.45, pred.interceptPoint.z);
+      } else if (touchSet) {
+        targetX = actor.pos.x;
+        targetZ = actor.pos.z;
       } else if (this.input.mouseCourtRaw.z > 0.3) {
         targetX = THREE.MathUtils.clamp(this.input.mouseCourtRaw.x, -3.2, 3.2);
         targetZ = THREE.MathUtils.clamp(this.input.mouseCourtRaw.z, 0.5, 6.6);
@@ -1377,6 +1468,7 @@ export class BadmintonGame {
           targetZ: aim.z,
           isJumpSmash: resolved.isJumpSmash,
           isDive: false,
+          timingGrade: queued.timingGrade,
         });
       } else if (
         actor.diveCooldown <= 0 &&
@@ -1440,6 +1532,7 @@ export class BadmintonGame {
       isBackhand: relX < -0.18,
       began: false,
       humanAim: true,
+      timingGrade: queued.timingGrade,
     });
     return true;
   }
@@ -1500,16 +1593,23 @@ export class BadmintonGame {
       targetZ: aimZ,
       isJumpSmash: sh.isJumpSmash,
       isDive: false,
+      timingGrade: sh.timingGrade,
     });
   }
 
   private resolveHumanShotType(
     actor: ProceduralCharacter,
-    cmd: ShotType | 'auto_attack' | 'auto_soft',
+    cmd: QueuedShotCommand['shotType'],
     wantsJump: boolean,
     shuttleY: number
   ): { shotType: ShotType; isJumpSmash: boolean } {
     const isFrontCourt = actor.pos.z < 2.98;
+
+    // Touch LOB: overhead clear off a high shuttle, underhand lift otherwise
+    if (cmd === 'auto_lob') {
+      if (!(isFrontCourt && shuttleY < 1.85) && shuttleY >= 1.55) return { shotType: 'clear', isJumpSmash: false };
+      return { shotType: 'lift', isJumpSmash: false };
+    }
 
     // Front court below net-kill height is authentically underhand (下手放網 / 勾對角 / 下手挑球 / 推後場)!
     if (isFrontCourt && shuttleY < 1.85) {
@@ -1517,7 +1617,7 @@ export class BadmintonGame {
         return { shotType: 'net', isJumpSmash: false };
       }
       if (cmd === 'auto_attack') {
-        const aimDepth = Math.abs(this.input.mouseAimWorld.z);
+        const aimDepth = this.getHumanAimDepth();
         if (aimDepth < 2.3) return { shotType: 'net', isJumpSmash: false };
         if (aimDepth < 4.7 && shuttleY >= 1.2) return { shotType: 'drive', isJumpSmash: false };
         return { shotType: 'lift', isJumpSmash: false };
@@ -1532,7 +1632,7 @@ export class BadmintonGame {
     }
 
     if (cmd === 'auto_attack') {
-      const aimDepth = Math.abs(this.input.mouseAimWorld.z);
+      const aimDepth = this.getHumanAimDepth();
       if (shuttleY >= 1.82 && aimDepth < 5.15 && actor.pos.z < 5.5) {
         return { shotType: 'smash', isJumpSmash: wantsJump || (shuttleY >= 2.18 && actor.stamina > 35) };
       }
@@ -1573,6 +1673,22 @@ export class BadmintonGame {
     const doubles = this.rules.isDoubles();
     const halfW = doubles ? COURT.HALF_DOUBLES_WIDTH - 0.24 : COURT.HALF_SINGLES_WIDTH - 0.22;
 
+    if (this.usingTouchAim()) {
+      // Touch SET joystick: left/right = line, up = deeper / down = shorter within each shot's sensible range
+      const range: Record<ShotType, [number, number]> = {
+        net: [-0.7, -1.6],
+        drop: [-1.1, -2.5],
+        smash: [-2.4, -5.1],
+        drive: [-3.2, -5.4],
+        clear: [-5.0, -6.3],
+        lift: [-5.0, -6.3],
+        serve: [-2.0, -6.3],
+      };
+      const [shortZ, deepZ] = range[shotType];
+      const x = THREE.MathUtils.clamp(this.touchCtx.aimX, -halfW, halfW);
+      return { x, z: THREE.MathUtils.lerp(shortZ, deepZ, this.touchCtx.aimDepth) };
+    }
+
     if (this.config.controlMode !== 'keyboard' && this.input.hasPointerMoved) {
       const x = THREE.MathUtils.clamp(this.input.mouseAimWorld.x, -halfW, halfW);
       let z = this.input.mouseAimWorld.z;
@@ -1611,6 +1727,189 @@ export class BadmintonGame {
         break;
     }
     return { x: aimX, z: aimZ };
+  }
+
+  // --- Mobile touch controls (virtual joystick MOVE/SET + HIT/LOB/DROP/SMASH + timing ring) ---
+
+  /** Touch-steered aim is in charge (touch UI on, and the mouse has not taken the aim back) */
+  private usingTouchAim(): boolean {
+    return this.input.touchEnabled && (this.input.lastAimSource === 'touch' || !this.input.hasPointerMoved);
+  }
+
+  /** Intended shot depth (metres from the net) used to pick auto strokes */
+  private getHumanAimDepth(): number {
+    return Math.abs(this.usingTouchAim() ? this.touchAimWorld.z : this.input.mouseAimWorld.z);
+  }
+
+  private getHumanActor(): ProceduralCharacter | null {
+    const actor = this.nearPlayers[this.controlledNearIndex] ?? null;
+    return actor && actor.isHumanControlled ? actor : null;
+  }
+
+  /**
+   * Estimated contact of the human's upcoming stroke on the shuttle flight clock: the scheduled swing when
+   * one exists, else the sample the auto-timing would pick from here, else the predicted intercept (where
+   * the auto-footwork is heading).
+   */
+  private estimateHumanContact(actor: ProceduralCharacter): { t: number; y: number; z: number } | null {
+    const pred = this.shuttlePhysics.prediction;
+    const sh = this.scheduledHits.get(actor.id);
+    if (sh) {
+      const smp = pred?.samples.reduce((a, b) => (Math.abs(b.t - sh.contactT) < Math.abs(a.t - sh.contactT) ? b : a));
+      return { t: sh.contactT, y: smp?.y ?? 1.5, z: smp?.z ?? actor.pos.z };
+    }
+    if (!pred || pred.willHitNet) return null;
+    const now = this.shuttlePhysics.flightTime;
+    let best: { t: number; y: number; z: number } | null = null;
+    let bestScore = Infinity;
+    for (const smp of pred.samples) {
+      if (smp.t < now + 0.02 || smp.t > now + 0.7) continue;
+      if (smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) continue;
+      const dist = Math.hypot(smp.x - actor.pos.x, smp.z - actor.pos.z);
+      if (dist > 1.45) continue;
+      const score = dist + (smp.t - now) * 0.4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = smp;
+      }
+    }
+    if (best) return best;
+    return { t: pred.interceptTime, y: pred.interceptPoint.y, z: pred.interceptPoint.z };
+  }
+
+  /** Per frame: contact estimate, MOVE/SET joystick mode and the touch aim point */
+  private updateTouchContext(dt: number): void {
+    const ctx = this.touchCtx;
+    const actor = this.phase === 'rally' ? this.getHumanActor() : null;
+    const shuttle = this.shuttlePhysics;
+    const incoming = !!actor && shuttle.active && shuttle.lastHitterTeam === 'far';
+    const est = incoming && actor ? this.estimateHumanContact(actor) : null;
+
+    if (!est || !actor) {
+      ctx.hasContact = false;
+      ctx.setMode = false;
+    } else {
+      const scheduled = this.scheduledHits.has(actor.id);
+      if (!ctx.hasContact || ctx.seq !== this.shotSequence || scheduled) {
+        ctx.contactT = est.t;
+      } else {
+        ctx.contactT += (est.t - ctx.contactT) * Math.min(1, dt * 8);
+      }
+      ctx.contactY += (est.y - ctx.contactY) * Math.min(1, dt * 8);
+      ctx.seq = this.shotSequence;
+      ctx.hasContact = true;
+      // Overhead strokes need a longer wind-up: their ideal press comes earlier
+      ctx.ideal = est.y >= 1.6 && Math.abs(est.z) >= 2.98 ? 0.4 : 0.28;
+      const ttc = ctx.contactT - shuttle.flightTime;
+      const inWindow = (scheduled || ttc <= TOUCH_SET_WINDOW) && ttc > -0.15;
+      ctx.setMode = inWindow || (ctx.setSeq === this.shotSequence && ttc > -0.15);
+      if (ctx.setMode) ctx.setSeq = this.shotSequence;
+    }
+    this.input.joystickMode = ctx.setMode ? 'set' : 'move';
+
+    // Joystick -> aim (left/right line, up = deep / down = short); neutral = cross-court, mid depth
+    const j = this.input.getTouchAimVector();
+    const steer = Math.hypot(j.x, j.z) > 0.18;
+    const halfW = this.rules.isDoubles() ? COURT.HALF_DOUBLES_WIDTH - 0.24 : COURT.HALF_SINGLES_WIDTH - 0.22;
+    const ax = actor ? -actor.pos.x * 0.45 : 0;
+    ctx.aimX = steer ? THREE.MathUtils.clamp(j.x * 1.15, -1, 1) * halfW * 0.92 : ax;
+    ctx.aimDepth = steer ? THREE.MathUtils.clamp(0.55 - j.z * 0.5, 0, 1) : 0.55;
+    this.touchAimWorld.set(THREE.MathUtils.clamp(ctx.aimX, -halfW, halfW), 0, -(1.0 + ctx.aimDepth * 5.3));
+  }
+
+  /** Grade a touch button press against the ring (called synchronously on the press) */
+  private gradeTouchPress(cmd: QueuedShotCommand, button: TouchButtonId): void {
+    const ctx = this.touchCtx;
+    const actor = this.getHumanActor();
+    if (this.phase !== 'rally' || !actor || !ctx.hasContact || this.scheduledHits.has(actor.id)) return;
+    const toIdeal = ctx.contactT - this.shuttlePhysics.flightTime - ctx.ideal;
+    if (toIdeal > TOUCH_RING_LEAD + 0.4) return; // far too early to be a stroke attempt: just buffer it
+    const a = Math.abs(toIdeal);
+    const grade: TouchTimingGrade =
+      a <= TOUCH_PERFECT_HALF ? 'perfect' : a <= TOUCH_GOOD_HALF ? 'good' : toIdeal > 0 ? 'early' : 'late';
+    cmd.timingGrade = grade;
+    // A perfectly timed SMASH on a high shuttle becomes a jump smash (like L + Space)
+    if (button === 'smash' && grade === 'perfect' && ctx.contactY >= 1.95 && actor.stamina > 20) {
+      cmd.wantsJumpSmash = true;
+    }
+    ctx.lastGrade = grade;
+    ctx.lastGradeAt = this.elapsed;
+  }
+
+  /** Touch timing modifies the positional contact quality: green-window presses give the best quality */
+  private applyTouchTiming(q: HitQuality, grade: TouchTimingGrade | null | undefined, isDive: boolean): HitQuality {
+    if (!grade || isDive) return q;
+    if (grade === 'perfect') return q === 'late' ? 'good' : 'perfect';
+    if (grade === 'good') return q;
+    return q === 'perfect' ? 'good' : q;
+  }
+
+  /** Bind the touch overlay elements built by the UI */
+  public attachTouchControls(els: TouchControlElements): void {
+    this.input.attachTouchControls(els);
+  }
+
+  public releaseTouchControls(): void {
+    this.input.resetTouch();
+  }
+
+  public enableTouchControls(): void {
+    if (this.input.touchEnabled) return;
+    this.input.touchEnabled = true;
+    this.applyTouchViewOffset();
+    this.emitUIState();
+  }
+
+  public isTouchEnabled(): boolean {
+    return this.input.touchEnabled;
+  }
+
+  public getTouchHudState(): TouchHudState {
+    const ctx = this.touchCtx;
+    const enabled = this.input.touchEnabled;
+    const visible =
+      enabled &&
+      !this.isPaused &&
+      !this.replay.active &&
+      this.config.controlMode !== 'ai_vs_ai' &&
+      (this.phase === 'serve_ready' || this.phase === 'rally' || this.phase === 'point_celebration');
+    const actor = this.getHumanActor();
+    let ring: TouchHudState['ring'] = null;
+    if (visible && ctx.hasContact && this.phase === 'rally' && actor) {
+      const toIdeal = ctx.contactT - this.shuttlePhysics.flightTime - ctx.ideal;
+      if (toIdeal <= TOUCH_RING_LEAD && toIdeal > -0.45) {
+        ring = {
+          toIdeal,
+          perfectHalf: TOUCH_PERFECT_HALF,
+          lead: TOUCH_RING_LEAD,
+          inPerfect: Math.abs(toIdeal) <= TOUCH_PERFECT_HALF,
+          locked: this.scheduledHits.has(actor.id),
+        };
+      }
+    }
+    let playerScreen: TouchHudState['playerScreen'] = null;
+    if (visible && actor) {
+      this.screenVec.set(actor.pos.x, 0.03, actor.pos.z).project(this.dynamicCam.camera);
+      if (this.screenVec.z < 1) {
+        const rect = this.renderer.domElement.getBoundingClientRect();
+        playerScreen = {
+          x: rect.left + (this.screenVec.x * 0.5 + 0.5) * rect.width,
+          y: rect.top + (-this.screenVec.y * 0.5 + 0.5) * rect.height,
+        };
+      }
+    }
+    return {
+      enabled,
+      visible,
+      mode: this.input.joystickMode,
+      joystick: this.input.joystick,
+      ring,
+      lastGrade: ctx.lastGrade,
+      lastGradeAge: this.elapsed - ctx.lastGradeAt,
+      playerScreen,
+      canServe:
+        this.phase === 'serve_ready' && this.rules.servingTeam === 'near' && this.config.controlMode !== 'ai_vs_ai',
+    };
   }
 
   private updateAIPlayer(
@@ -1862,6 +2161,7 @@ export class BadmintonGame {
           this.replay.canReplay() &&
           this.phase !== 'menu',
       },
+      touchEnabled: this.input.touchEnabled,
     });
   }
 

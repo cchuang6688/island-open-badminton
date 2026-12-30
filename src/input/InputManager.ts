@@ -2,11 +2,40 @@ import * as THREE from 'three';
 import { ControlMode, ShotType } from '../types';
 import { COURT } from '../engine/CourtConstants';
 
+/** Touch timing grade of a button press relative to the ideal press moment (green ring window) */
+export type TouchTimingGrade = 'perfect' | 'good' | 'early' | 'late';
+
 export interface QueuedShotCommand {
-  shotType: ShotType | 'auto_attack' | 'auto_soft';
+  shotType: ShotType | 'auto_attack' | 'auto_soft' | 'auto_lob';
   wantsJumpSmash: boolean;
   timestamp: number;
+  /** Set for touch button presses: graded against the timing ring when the press happened */
+  timingGrade?: TouchTimingGrade | null;
+  source?: 'keyboard' | 'mouse' | 'touch';
 }
+
+export type TouchButtonId = 'hit' | 'lob' | 'drop' | 'smash';
+
+/** DOM elements of the on-screen touch controls (built by GameUI, driven here) */
+export interface TouchControlElements {
+  joystickZone: HTMLElement;
+  buttons: Partial<Record<TouchButtonId, HTMLElement>>;
+}
+
+/** Live state of the virtual joystick (screen-space, CSS px) for drawing */
+export interface TouchJoystickState {
+  active: boolean;
+  baseX: number;
+  baseY: number;
+  knobDx: number;
+  knobDy: number;
+  /** Joystick vector on the court plane: x = right, z = toward the net (screen up = -z); length <= 1 */
+  x: number;
+  z: number;
+}
+
+const JOYSTICK_RADIUS = 54;
+const JOYSTICK_DEADZONE = 0.14;
 
 /**
  * Unified Keyboard + Mouse input handler supporting all 3 modes simultaneously:
@@ -34,6 +63,22 @@ export class InputManager {
   public onToggleAiVsAi?: () => void;
   public onTogglePause?: () => void;
   public onAnyInteract?: () => void;
+  /** Fired once when the first touch is seen (enables the touch UI automatically) */
+  public onTouchDetected?: () => void;
+  /** Fired on every touch shot press so the game can grade timing before the command is buffered */
+  public onTouchShot?: (cmd: QueuedShotCommand, button: TouchButtonId) => void;
+
+  // --- Multi-touch controls ---
+  public touchEnabled = false;
+  /** 'move' = joystick drives footwork; 'set' = joystick steers shot aim (footwork automatic). Set by the game. */
+  public joystickMode: 'move' | 'set' = 'move';
+  /** Which device last steered the aim: a mouse move after touch play hands aim back to the mouse */
+  public lastAimSource: 'mouse' | 'touch' = 'mouse';
+  public joystick: TouchJoystickState = { active: false, baseX: 0, baseY: 0, knobDx: 0, knobDy: 0, x: 0, z: 0 };
+  private joystickPointerId: number | null = null;
+  private buttonPointers = new Map<number, TouchButtonId>();
+  private touchEls: TouchControlElements | null = null;
+  private touchUnbinders: Array<() => void> = [];
 
   private raycaster = new THREE.Raycaster();
   private mouseNdc = new THREE.Vector2();
@@ -54,9 +99,186 @@ export class InputManager {
     this.domElement.addEventListener('pointermove', this.handlePointerMove);
     this.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.domElement.addEventListener('contextmenu', this.handleContextMenu);
+    window.addEventListener('pointerdown', this.detectTouch, true);
+    window.addEventListener('touchstart', this.detectTouch, { capture: true, passive: true });
+  }
+
+  private detectTouch = (e: Event): void => {
+    const isTouch = e.type === 'touchstart' || (e as PointerEvent).pointerType === 'touch';
+    if (!isTouch) return;
+    window.removeEventListener('pointerdown', this.detectTouch, true);
+    window.removeEventListener('touchstart', this.detectTouch, true);
+    if (!this.touchEnabled) {
+      this.touchEnabled = true;
+      this.onTouchDetected?.();
+    }
+  };
+
+  // ---------------------------------------------------------------------------------------------
+  // Multi-touch virtual joystick + shot buttons (pointerId-tracked, so a thumb can hold the stick
+  // while the other thumb taps HIT/LOB/DROP/SMASH)
+  // ---------------------------------------------------------------------------------------------
+
+  /** Bind the on-screen controls built by the UI. Re-binding replaces previous elements. */
+  public attachTouchControls(els: TouchControlElements): void {
+    this.detachTouchControls();
+    this.touchEls = els;
+    const on = <K extends keyof HTMLElementEventMap>(
+      el: HTMLElement,
+      type: K,
+      fn: (e: HTMLElementEventMap[K]) => void
+    ): void => {
+      el.addEventListener(type, fn as EventListener, { passive: false });
+      this.touchUnbinders.push(() => el.removeEventListener(type, fn as EventListener));
+    };
+
+    const zone = els.joystickZone;
+    on(zone, 'pointerdown', (e) => this.joystickDown(e));
+    on(zone, 'pointermove', (e) => this.joystickMove(e));
+    on(zone, 'pointerup', (e) => this.joystickUp(e));
+    on(zone, 'pointercancel', (e) => this.joystickUp(e));
+    on(zone, 'lostpointercapture', (e) => this.joystickUp(e));
+    on(zone, 'contextmenu', (e) => e.preventDefault());
+
+    (Object.keys(els.buttons) as TouchButtonId[]).forEach((id) => {
+      const el = els.buttons[id];
+      if (!el) return;
+      on(el, 'pointerdown', (e) => this.buttonDown(e, id, el));
+      const release = (e: PointerEvent): void => {
+        if (!this.buttonPointers.has(e.pointerId)) return;
+        this.buttonPointers.delete(e.pointerId);
+        if (![...this.buttonPointers.values()].includes(id)) el.classList.remove('pressed');
+      };
+      on(el, 'pointerup', release);
+      on(el, 'pointercancel', release);
+      on(el, 'lostpointercapture', release);
+      on(el, 'contextmenu', (e) => e.preventDefault());
+    });
+  }
+
+  public detachTouchControls(): void {
+    this.touchUnbinders.forEach((fn) => fn());
+    this.touchUnbinders = [];
+    this.touchEls = null;
+    this.resetTouch();
+  }
+
+  /** Release every tracked touch (e.g. when the controls hide for a menu or replay) */
+  public resetTouch(): void {
+    this.joystickPointerId = null;
+    this.joystick.active = false;
+    this.joystick.knobDx = 0;
+    this.joystick.knobDy = 0;
+    this.joystick.x = 0;
+    this.joystick.z = 0;
+    this.buttonPointers.clear();
+    if (this.touchEls) {
+      Object.values(this.touchEls.buttons).forEach((el) => el?.classList.remove('pressed'));
+    }
+  }
+
+  private joystickDown(e: PointerEvent): void {
+    e.preventDefault();
+    e.stopPropagation();
+    this.onAnyInteract?.();
+    if (this.joystickPointerId !== null) return; // one thumb owns the stick
+    this.joystickPointerId = e.pointerId;
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      /* synthetic events may not be capturable */
+    }
+    // Floating stick: the base spawns under the thumb
+    this.joystick.active = true;
+    this.joystick.baseX = e.clientX;
+    this.joystick.baseY = e.clientY;
+    this.updateJoystickVector(e.clientX, e.clientY);
+    this.lastAimSource = 'touch';
+  }
+
+  private joystickMove(e: PointerEvent): void {
+    if (e.pointerId !== this.joystickPointerId) return;
+    e.preventDefault();
+    this.updateJoystickVector(e.clientX, e.clientY);
+  }
+
+  private joystickUp(e: PointerEvent): void {
+    if (e.pointerId !== this.joystickPointerId) return;
+    this.joystickPointerId = null;
+    this.joystick.active = false;
+    this.joystick.knobDx = 0;
+    this.joystick.knobDy = 0;
+    this.joystick.x = 0;
+    this.joystick.z = 0;
+  }
+
+  private updateJoystickVector(cx: number, cy: number): void {
+    let dx = cx - this.joystick.baseX;
+    let dy = cy - this.joystick.baseY;
+    const len = Math.hypot(dx, dy);
+    if (len > JOYSTICK_RADIUS) {
+      // Drag the base along when the thumb overshoots (keeps the stick responsive on reversals)
+      const over = len - JOYSTICK_RADIUS;
+      this.joystick.baseX += (dx / len) * over;
+      this.joystick.baseY += (dy / len) * over;
+      dx = (dx / len) * JOYSTICK_RADIUS;
+      dy = (dy / len) * JOYSTICK_RADIUS;
+    }
+    this.joystick.knobDx = dx;
+    this.joystick.knobDy = dy;
+    const mag = Math.min(1, Math.hypot(dx, dy) / JOYSTICK_RADIUS);
+    if (mag < JOYSTICK_DEADZONE) {
+      this.joystick.x = 0;
+      this.joystick.z = 0;
+      return;
+    }
+    // Rescale past the dead zone so small deflections still give fine analogue control
+    const scaled = (mag - JOYSTICK_DEADZONE) / (1 - JOYSTICK_DEADZONE);
+    const n = Math.hypot(dx, dy) || 1;
+    this.joystick.x = (dx / n) * scaled;
+    this.joystick.z = (dy / n) * scaled; // screen down = toward own baseline (+z)
+  }
+
+  private buttonDown(e: PointerEvent, id: TouchButtonId, el: HTMLElement): void {
+    e.preventDefault();
+    e.stopPropagation();
+    this.onAnyInteract?.();
+    this.buttonPointers.set(e.pointerId, id);
+    try {
+      el.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore */
+    }
+    el.classList.add('pressed');
+    this.pressTouchShot(id);
+  }
+
+  /** Queue a shot exactly like a click/key would, tagged as a touch press */
+  public pressTouchShot(id: TouchButtonId): void {
+    const now = performance.now() * 0.001;
+    const shotType: QueuedShotCommand['shotType'] =
+      id === 'hit' ? 'auto_attack' : id === 'lob' ? 'auto_lob' : id === 'drop' ? 'drop' : 'smash';
+    const cmd: QueuedShotCommand = {
+      shotType,
+      wantsJumpSmash: false,
+      timestamp: now,
+      timingGrade: null,
+      source: 'touch',
+    };
+    this.onTouchShot?.(cmd, id);
+    this.pendingShot = cmd;
+  }
+
+  /** Joystick vector for shot aim while in SET mode (zero otherwise) */
+  public getTouchAimVector(): { x: number; z: number } {
+    if (this.joystickMode !== 'set' || !this.joystick.active) return { x: 0, z: 0 };
+    return { x: this.joystick.x, z: this.joystick.z };
   }
 
   public dispose(): void {
+    this.detachTouchControls();
+    window.removeEventListener('pointerdown', this.detectTouch, true);
+    window.removeEventListener('touchstart', this.detectTouch, true);
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
     this.domElement.removeEventListener('pointermove', this.handlePointerMove);
@@ -142,6 +364,9 @@ export class InputManager {
   };
 
   private handlePointerMove = (e: PointerEvent): void => {
+    // Finger drags on the court never steer the mouse aim reticle
+    if (e.pointerType === 'touch') return;
+    this.lastAimSource = 'mouse';
     const rect = this.domElement.getBoundingClientRect();
     this.mouseNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.mouseNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
@@ -170,6 +395,12 @@ export class InputManager {
 
   private handlePointerDown = (e: PointerEvent): void => {
     this.onAnyInteract?.();
+    if (e.pointerType === 'touch') {
+      // A tap on the open court acts like the HIT button (aim stays on the joystick)
+      e.preventDefault();
+      this.pressTouchShot('hit');
+      return;
+    }
     this.handlePointerMove(e);
     const now = performance.now() * 0.001;
 
@@ -204,6 +435,14 @@ export class InputManager {
     const len = Math.hypot(x, z);
     if (len > 0) {
       return { x: x / len, z: z / len };
+    }
+    // Virtual joystick (analogue, length <= 1) moves the player only in MOVE mode
+    if (this.joystickMode === 'move' && this.joystick.active) {
+      const jl = Math.hypot(this.joystick.x, this.joystick.z);
+      if (jl > 1e-3) {
+        const k = jl > 1 ? 1 / jl : 1;
+        return { x: this.joystick.x * k, z: this.joystick.z * k };
+      }
     }
     return { x: 0, z: 0 };
   }

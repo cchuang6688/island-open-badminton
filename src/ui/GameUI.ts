@@ -1,5 +1,6 @@
 import { CameraMode, ControlMode, Difficulty, Discipline, VenueId } from '../types';
-import { BadmintonGame, GameUIState } from '../game/BadmintonGame';
+import { BadmintonGame, GameUIState, TouchHudState } from '../game/BadmintonGame';
+import { TouchButtonId } from '../input/InputManager';
 import { VENUES } from '../scenes/VenueManager';
 
 const DISCIPLINES: Array<{ id: Discipline; title: string; sub: string }> = [
@@ -73,15 +74,177 @@ export class GameUI {
   private elReplayShots: HTMLElement | null = null;
   private elReplayFill: HTMLElement | null = null;
 
+  // Mobile touch overlay (joystick + HIT/LOB/DROP/SMASH + timing rings), lives outside hudRoot so HUD
+  // remounts (cinematic / full) never drop an active touch
+  private touchRoot: HTMLElement | null = null;
+  private elJoyBase: HTMLElement | null = null;
+  private elJoyKnob: HTMLElement | null = null;
+  private elJoyLabel: HTMLElement | null = null;
+  private elRingSvg: SVGSVGElement | null = null;
+  private elRingMoving: SVGCircleElement | null = null;
+  private elRingTarget: SVGCircleElement | null = null;
+  private elWorldRing: HTMLElement | null = null;
+  private elWorldRingMoving: HTMLElement | null = null;
+  private elGrade: HTMLElement | null = null;
+  private touchVisible = false;
+  private touchRaf = 0;
+  private lastGradeShown = '';
+
   constructor(hudRoot: HTMLElement, menuRoot: HTMLElement, game: BadmintonGame) {
     this.hudRoot = hudRoot;
     this.menuRoot = menuRoot;
     this.game = game;
+
+    // Touch UI: automatic on coarse pointers (phones/tablets), forced with ?touch=1, off with ?touch=0;
+    // otherwise it switches on at the first real touch.
+    const force = new URLSearchParams(window.location.search).get('touch');
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    if (force === '1' || (force !== '0' && coarse)) {
+      this.game.enableTouchControls();
+    }
   }
 
   public render(state: GameUIState): void {
+    if (state.touchEnabled && !this.touchRoot) this.mountTouchControls();
     this.renderHUD(state);
     this.renderMenu(state);
+  }
+
+  // --- Mobile touch controls ---------------------------------------------------------------------
+
+  private mountTouchControls(): void {
+    document.body.classList.add('touch-mode');
+    const root = document.createElement('div');
+    root.id = 'touch-root';
+    root.className = 'touch-root';
+    root.style.display = 'none';
+    root.innerHTML = `
+      <div id="tc-world-ring" class="tc-world-ring">
+        <div class="tc-world-target"></div>
+        <div id="tc-world-moving" class="tc-world-moving"></div>
+      </div>
+      <div id="tc-joy-zone" class="tc-joy-zone"></div>
+      <div id="tc-joy-base" class="tc-joy-base">
+        <div id="tc-joy-knob" class="tc-joy-knob"></div>
+        <span id="tc-joy-label" class="tc-joy-label">MOVE</span>
+      </div>
+      <div class="tc-cluster">
+        <svg id="tc-ring" class="tc-ring" viewBox="-110 -110 220 220" width="220" height="220" aria-hidden="true">
+          <circle id="tc-ring-target" class="tc-ring-target" r="52" cx="0" cy="0"></circle>
+          <circle id="tc-ring-moving" class="tc-ring-moving" r="96" cx="0" cy="0"></circle>
+        </svg>
+        <button class="tc-btn tc-hit" data-tc="hit" aria-label="HIT 擊球"><b>HIT</b><small>擊球</small></button>
+        <button class="tc-btn tc-smash" data-tc="smash" aria-label="SMASH 殺球"><b>SMASH</b><small>殺球</small></button>
+        <button class="tc-btn tc-drop" data-tc="drop" aria-label="DROP 吊球"><b>DROP</b><small>吊 / 放網</small></button>
+        <button class="tc-btn tc-lob" data-tc="lob" aria-label="LOB 挑高"><b>LOB</b><small>高球</small></button>
+        <div id="tc-grade" class="tc-grade"></div>
+      </div>
+    `;
+    // Above the HUD, below the menu overlay
+    this.menuRoot.parentElement?.insertBefore(root, this.menuRoot);
+    this.touchRoot = root;
+    this.elJoyBase = root.querySelector('#tc-joy-base');
+    this.elJoyKnob = root.querySelector('#tc-joy-knob');
+    this.elJoyLabel = root.querySelector('#tc-joy-label');
+    this.elRingSvg = root.querySelector('#tc-ring');
+    this.elRingMoving = root.querySelector('#tc-ring-moving');
+    this.elRingTarget = root.querySelector('#tc-ring-target');
+    this.elWorldRing = root.querySelector('#tc-world-ring');
+    this.elWorldRingMoving = root.querySelector('#tc-world-moving');
+    this.elGrade = root.querySelector('#tc-grade');
+
+    const buttons: Partial<Record<TouchButtonId, HTMLElement>> = {};
+    root.querySelectorAll<HTMLElement>('[data-tc]').forEach((el) => {
+      buttons[el.dataset.tc as TouchButtonId] = el;
+    });
+    this.game.attachTouchControls({ joystickZone: root.querySelector('#tc-joy-zone')!, buttons });
+
+    const tick = (): void => {
+      this.touchRaf = requestAnimationFrame(tick);
+      this.updateTouchControls(this.game.getTouchHudState());
+    };
+    this.touchRaf = requestAnimationFrame(tick);
+  }
+
+  private updateTouchControls(t: TouchHudState): void {
+    if (!this.touchRoot) return;
+    if (t.visible !== this.touchVisible) {
+      this.touchVisible = t.visible;
+      this.touchRoot.style.display = t.visible ? 'block' : 'none';
+      if (!t.visible) this.game.releaseTouchControls();
+    }
+    if (!t.visible) return;
+
+    // Joystick: floats under the thumb while held, rests bottom-left otherwise
+    const j = t.joystick;
+    const isSet = t.mode === 'set';
+    if (this.elJoyBase) {
+      if (j.active) {
+        this.elJoyBase.style.left = `${j.baseX}px`;
+        this.elJoyBase.style.top = `${j.baseY}px`;
+        this.elJoyBase.style.bottom = '';
+      } else {
+        this.elJoyBase.style.left = '';
+        this.elJoyBase.style.top = '';
+      }
+      this.elJoyBase.classList.toggle('active', j.active);
+      this.elJoyBase.classList.toggle('set', isSet);
+    }
+    if (this.elJoyKnob) {
+      this.elJoyKnob.style.transform = `translate(calc(-50% + ${j.knobDx.toFixed(1)}px), calc(-50% + ${j.knobDy.toFixed(1)}px))`;
+    }
+    if (this.elJoyLabel) {
+      const label = isSet ? 'SET' : 'MOVE';
+      if (this.elJoyLabel.textContent !== label) this.elJoyLabel.textContent = label;
+    }
+
+    // Timing ring around HIT: closes onto the target at the ideal press moment, green inside the window
+    const ring = t.ring;
+    const state = !ring
+      ? 'idle'
+      : ring.locked
+        ? 'locked'
+        : ring.inPerfect
+          ? 'perfect'
+          : ring.toIdeal > 0
+            ? Math.abs(ring.toIdeal) <= 0.2
+              ? 'near'
+              : 'far'
+            : 'late';
+    if (this.elRingSvg) this.elRingSvg.setAttribute('data-state', state);
+    let radiusFrac = 1;
+    if (ring) {
+      const k = ring.toIdeal >= 0 ? ring.toIdeal / ring.lead : ring.toIdeal / 0.45;
+      radiusFrac = k >= 0 ? 1 + Math.min(1, k) * 0.85 : Math.max(0.72, 1 + k * 0.28);
+      if (this.elRingMoving) this.elRingMoving.setAttribute('r', (52 * radiusFrac).toFixed(1));
+    }
+    if (this.elRingTarget) this.elRingTarget.classList.toggle('hot', state === 'perfect');
+
+    // World-space ring under the player's feet (same timing, readable where the eyes are)
+    if (this.elWorldRing) {
+      const ps = t.playerScreen;
+      const show = !!ring && !!ps;
+      this.elWorldRing.style.display = show ? 'block' : 'none';
+      this.elWorldRing.setAttribute('data-state', state);
+      if (show && ps) {
+        this.elWorldRing.style.transform = `translate(${ps.x.toFixed(1)}px, ${ps.y.toFixed(1)}px)`;
+        if (this.elWorldRingMoving) {
+          this.elWorldRingMoving.style.transform = `translate(-50%, -50%) scale(${radiusFrac.toFixed(3)})`;
+        }
+      }
+    }
+
+    // PERFECT / GOOD / EARLY / LATE popup after a timed press
+    if (this.elGrade) {
+      const showGrade = t.lastGrade && t.lastGradeAge >= 0 && t.lastGradeAge < 0.75;
+      const key = showGrade ? `${t.lastGrade}` : '';
+      if (key !== this.lastGradeShown) {
+        this.lastGradeShown = key;
+        this.elGrade.className = `tc-grade ${key}`;
+        this.elGrade.textContent =
+          key === 'perfect' ? 'PERFECT!' : key === 'good' ? 'GOOD' : key === 'early' ? 'EARLY' : key === 'late' ? 'LATE' : '';
+      }
+    }
   }
 
   private mountFullHUD(): void {
@@ -113,15 +276,15 @@ export class GameUI {
       </div>
 
       <div id="hud-toolbar" class="hud-toolbar">
-        <select id="hud-venue-select" class="hud-select" title="即時切換場景 (V)">
+        <select id="hud-venue-select" class="hud-select tb-optional" title="即時切換場景 (V)">
           ${venueOptions}
         </select>
         <button id="hud-cam-btn" class="hud-btn" title="切換鏡頭 (C)"></button>
-        <button id="hud-ctrl-btn" class="hud-btn" title="切換操控模式"></button>
+        <button id="hud-ctrl-btn" class="hud-btn tb-optional" title="切換操控模式"></button>
         <button id="hud-aivsai-btn" class="hud-btn" title="一鍵切換雙 AI 自動對戰 / 玩家接手 (P)">雙 AI 對打</button>
         <button id="hud-replay-btn" class="hud-btn" title="慢動作重播上一分精華 (R)" style="display:none;">重播 (R)</button>
-        <button id="hud-45-btn" class="hud-btn" title="還原 Threads 影片 4:5 無介面劇場比例 (F)">4:5 劇場</button>
-        <button id="hud-cine-btn" class="hud-btn" title="純淨全螢幕無介面視角 (H)">純淨模式</button>
+        <button id="hud-45-btn" class="hud-btn tb-optional" title="還原 Threads 影片 4:5 無介面劇場比例 (F)">4:5 劇場</button>
+        <button id="hud-cine-btn" class="hud-btn tb-optional" title="純淨全螢幕無介面視角 (H)">純淨模式</button>
         <button id="hud-snd-btn" class="hud-btn"></button>
         <button id="hud-menu-btn" class="hud-btn">選單 (Esc)</button>
       </div>
@@ -374,6 +537,10 @@ export class GameUI {
 
     if (this.elServePrompt) {
       this.elServePrompt.style.display = state.canHumanServe ? 'block' : 'none';
+      const prompt = state.touchEnabled
+        ? '輪到你發球！點 HIT / LOB 發高遠球，DROP 發網前短球'
+        : '輪到你發球！按 左鍵 / J / Space 發高遠球，或 右鍵 / K 發網前短球';
+      if (state.canHumanServe && this.elServePrompt.textContent !== prompt) this.elServePrompt.textContent = prompt;
     }
 
     const staminaPct = Math.round(state.playerStamina);
