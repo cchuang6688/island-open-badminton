@@ -184,7 +184,7 @@ interface PlayerTrack {
   /** N0: previous valid omega (for angular acceleration) */
   prevOmega: Float32Array | null;
   /** N0: split-step landing -> first step tracker */
-  split: { phase: 'air' | 'landed'; sawUnlock: boolean; landT: number; bothT: number } | null;
+  split: { phase: 'air' | 'landed'; sawUnlock: boolean; landT: number; bothT: number; noHop?: boolean } | null;
   locoPrevState: string;
 }
 
@@ -369,6 +369,8 @@ export class MotionRecorder {
   private readyHighTime = 0;
   private readyByState = new Map<string, { t: number; high: number }>();
   private splitToStep: number[] = [];
+  /** N3: split-step states that ended without an airborne hop: state end -> first lift-off (info) */
+  private splitNoHopToStep: number[] = [];
   private splitBothToStep: number[] = [];
   private splitNoUnlock = 0;
   private postPending: Array<{ res: StrokeResult; playerId: string }> = [];
@@ -469,6 +471,7 @@ export class MotionRecorder {
     this.readyHighTime = 0;
     this.readyByState.clear();
     this.splitToStep = [];
+    this.splitNoHopToStep = [];
     this.splitBothToStep = [];
     this.splitNoUnlock = 0;
     this.postPending = [];
@@ -749,9 +752,12 @@ export class MotionRecorder {
           sp.phase = 'landed';
           sp.landT = t;
         } else if (s.state !== 'split_step') {
+          // the split-step state ended without both feet ever leaving the ground: there is no landing, so
+          // (N3, video a2 = split-step LANDING -> first step) it is not counted in the median; info only
           this.splitNoUnlock += 1;
           sp.phase = 'landed';
           sp.landT = t;
+          sp.noHop = true;
         }
       }
       if (sp.phase === 'landed' && !Number.isFinite(sp.bothT) && s.lLocked && s.rLocked) sp.bothT = t;
@@ -845,8 +851,13 @@ export class MotionRecorder {
       }
       if (!locked && ft.prevLocked) {
         if (tr.split && tr.split.phase === 'landed' && t > tr.split.landT) {
-          this.splitToStep.push(t - tr.split.landT);
-          if (this.splitToStep.length > MAX_RESULTS) this.splitToStep.shift();
+          if (tr.split.noHop) {
+            this.splitNoHopToStep.push(t - tr.split.landT);
+            if (this.splitNoHopToStep.length > MAX_RESULTS) this.splitNoHopToStep.shift();
+          } else {
+            this.splitToStep.push(t - tr.split.landT);
+            if (this.splitToStep.length > MAX_RESULTS) this.splitToStep.shift();
+          }
           if (Number.isFinite(tr.split.bothT)) this.splitBothToStep.push(t - tr.split.bothT);
           tr.split = null;
         }
@@ -1534,6 +1545,9 @@ export class MotionRecorder {
         p25Ms: ms(quantile(this.splitToStep, 0.25)),
         p75Ms: ms(quantile(this.splitToStep, 0.75)),
         landedByStateEnd: this.splitNoUnlock,
+        /** N3: those no-hop splits are excluded from the median; their state end -> first step (info) */
+        noHopN: this.splitNoHopToStep.length,
+        noHopMedianMs: ms(quantile(this.splitNoHopToStep, 0.5)),
         fromBothFeetDownMedianMs: ms(quantile(this.splitBothToStep, 0.5)),
       },
       lungeStanceMedianMs: ms(stanceMed),
