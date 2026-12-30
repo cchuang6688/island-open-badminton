@@ -2356,8 +2356,8 @@ export class ProceduralCharacter {
           [this.leftFoot, this.rightFoot, lIdeal, 'L'],
           [this.rightFoot, this.leftFoot, rIdeal, 'R'],
         ] as const) {
-          if (f.stepping || f.resid <= 0.015) continue;
-          if (other.stepping && other.progress < 0.6) continue;
+          if (f.stepping || f.resid <= 0.008) continue;
+          if (other.stepping && other.progress < 0.4) continue;
           if (plannedSoon(side)) continue;
           this.startFootStep(f, ideal, 0.13, 0.06);
           break;
