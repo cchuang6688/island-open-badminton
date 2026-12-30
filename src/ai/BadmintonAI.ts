@@ -4,6 +4,7 @@ import { COURT } from '../engine/CourtConstants';
 import { ShuttlePhysics } from '../engine/ShuttlePhysics';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
 import { MoveLimits, timeToCover } from '../engine/MovementModel';
+import { motionOn } from '../characters/MotionConfig';
 
 /** A stroke the AI commits to ahead of contact (the swing starts `lead` seconds before contactT) */
 export interface PlannedStroke {
@@ -48,7 +49,10 @@ interface DifficultyProfile {
   reactionDelay: number;
   aimError: number;
   smashChance: number;
+  /** Round-1 path (`?motion=-n1`): scaled by 0.42 and rolled EVERY frame the dive window is open */
   diveChance: number;
+  /** N1: chance of a diving save, rolled ONCE per incoming shuttle, only when a normal step / lunge cannot reach it */
+  diveChancePerBall: number;
   tacticalSmartness: number; // 0..1
 }
 
@@ -59,6 +63,7 @@ const DIFFICULTY_PROFILES: Record<Difficulty, DifficultyProfile> = {
     aimError: 0.55,
     smashChance: 0.22,
     diveChance: 0.18,
+    diveChancePerBall: 0.03,
     tacticalSmartness: 0.4,
   },
   club: {
@@ -67,6 +72,7 @@ const DIFFICULTY_PROFILES: Record<Difficulty, DifficultyProfile> = {
     aimError: 0.26,
     smashChance: 0.52,
     diveChance: 0.45,
+    diveChancePerBall: 0.05,
     tacticalSmartness: 0.74,
   },
   open: {
@@ -75,9 +81,18 @@ const DIFFICULTY_PROFILES: Record<Difficulty, DifficultyProfile> = {
     aimError: 0.11,
     smashChance: 0.74,
     diveChance: 0.72,
+    diveChancePerBall: 0.08,
     tacticalSmartness: 0.95,
   },
 };
+
+/**
+ * N1: racket reach of a stretched defensive lunge for a low shuttle (body-height defence / lifts).
+ * Used by the contact planner only when no sample is reachable with the normal reach, so the save the
+ * per-frame dive used to make is now a contact-timed stretch lunge; a dive is rolled only beyond this.
+ */
+const N1_STRETCH_REACH = 1.45;
+const N1_STRETCH_MAX_Y = 1.55;
 
 /**
  * Tactical Singles & Doubles AI Controller.
@@ -91,6 +106,8 @@ export class BadmintonAI {
   private netStreak = 0;
   private driveStreak = 0;
   private plans = new Map<string, ContactPlan>();
+  /** N1: per-actor dive roll for the current incoming shuttle (keyed on the shot sequence = one flight) */
+  private diveRolls = new Map<string, { seq: number; dive: boolean }>();
 
   /** Forget an actor's contact plan (e.g. the shuttle was not there at contact -> re-plan) */
   public clearPlan(actorId: string): void {
@@ -99,6 +116,7 @@ export class BadmintonAI {
 
   public reset(): void {
     this.plans.clear();
+    this.diveRolls.clear();
     this.reactionTimers.clear();
     this.lastShotSeq = -1;
     this.rallyShotCount = 0;
@@ -351,7 +369,7 @@ export class BadmintonAI {
     const myAbsZ = Math.abs(actor.pos.z);
 
     // Desperate horizontal diving save check when shuttle is about to drop just out of reach!
-    const wantsDive =
+    const diveWindow =
       shuttleOnMySide &&
       actor.diveCooldown <= 0 &&
       actor.hitCooldown <= 0 &&
@@ -359,8 +377,25 @@ export class BadmintonAI {
       shuttleHeight > 0.22 &&
       shuttleHeight < 1.18 &&
       distToShuttleXZ > 1.10 &&
-      distToShuttleXZ < 2.38 &&
-      Math.random() < profile.diveChance * 0.42;
+      distToShuttleXZ < 2.38;
+    let wantsDive: boolean;
+    if (motionOn('n1')) {
+      // N1: one roll per incoming shuttle, and only once the prediction says a normal step / lunge
+      // cannot get there; the result is kept until the next hit (a new shot sequence).
+      wantsDive = false;
+      if (diveWindow) {
+        const roll = this.diveRolls.get(actor.id);
+        if (roll && roll.seq === this.lastShotSeq) {
+          wantsDive = roll.dive;
+        } else if (!this.canReachNormally(actor, shuttle, moveLimits)) {
+          wantsDive = Math.random() < profile.diveChancePerBall;
+          this.diveRolls.set(actor.id, { seq: this.lastShotSeq, dive: wantsDive });
+        }
+      }
+    } else {
+      // Round 1: rolled every frame the window is open (~30% of strokes ended up as dives)
+      wantsDive = diveWindow && Math.random() < profile.diveChance * 0.42;
+    }
 
     // Authentic Rhythm Timing Gate:
     // - Fast flat drives/smashes -> instant crisp reflex block/counter!
@@ -450,6 +485,9 @@ export class BadmintonAI {
 
     let chosen: { t: number; x: number; y: number; z: number } | null = null;
     let bestScore = -Infinity;
+    // N1: second pass with the stretch-lunge reach for low shuttles when nothing is reachable normally
+    const passes = motionOn('n1') ? 2 : 1;
+    for (let pass = 0; pass < passes && !chosen; pass++)
     for (const smp of pred.samples) {
       const dtAvail = smp.t - now;
       if (dtAvail < 0.06) continue;
@@ -458,7 +496,11 @@ export class BadmintonAI {
       const absZ = Math.abs(smp.z);
       // Racket reach radius from the body centre: overhead contacts sit close above the shoulder,
       // side-arm / underhand contacts at arm + racket length (a lunge adds reach in the front court)
-      const reachR = smp.y >= 1.8 ? 0.55 : absZ < 2.9 && smp.y < 1.3 ? 1.05 : 0.9;
+      let reachR = smp.y >= 1.8 ? 0.55 : absZ < 2.9 && smp.y < 1.3 ? 1.05 : 0.9;
+      if (pass === 1) {
+        if (smp.y >= N1_STRETCH_MAX_Y) continue;
+        reachR = N1_STRETCH_REACH;
+      }
       const dist = Math.hypot(smp.x - actor.pos.x, smp.z - actor.pos.z);
       const need = timeToCover(Math.max(0, dist - reachR), limits) + startDelay;
       if (need > dtAvail) continue;
@@ -495,6 +537,29 @@ export class BadmintonAI {
     plan.point.set(chosen.x, chosen.y, chosen.z);
     this.plans.set(actor.id, plan);
     return plan;
+  }
+
+  /**
+   * N1: can the body still meet the shuttle without a dive (normal step / lunge, incl. the stretch
+   * lunge for low shuttles)? True when the shuttle is inside that reach now, or some later predicted
+   * sample at playable height is reachable in time with the shared movement model plus that reach.
+   */
+  private canReachNormally(actor: ProceduralCharacter, shuttle: ShuttlePhysics, limits: MoveLimits): boolean {
+    const reachFor = (y: number): number => (y >= 1.8 ? 0.55 : y < N1_STRETCH_MAX_Y ? N1_STRETCH_REACH : 0.9);
+    const now = shuttle.flightTime;
+    const nowDist = Math.hypot(shuttle.pos.x - actor.pos.x, shuttle.pos.z - actor.pos.z);
+    if (nowDist <= reachFor(shuttle.pos.y)) return true;
+    const pred = shuttle.prediction;
+    if (!pred) return false;
+    const topReach = actor.getOverheadReach();
+    for (const smp of pred.samples) {
+      const dtAvail = smp.t - now;
+      if (dtAvail <= 0) continue;
+      if (smp.y < 0.15 || smp.y > topReach) continue;
+      const dist = Math.hypot(smp.x - actor.pos.x, smp.z - actor.pos.z);
+      if (timeToCover(Math.max(0, dist - reachFor(smp.y)), limits) <= dtAvail) return true;
+    }
+    return false;
   }
 
   private computeStance(actor: ProceduralCharacter, contact: THREE.Vector3, signZ: number): { x: number; z: number } {
