@@ -1,0 +1,25 @@
+id,category,event,video_title,channel,url,timestamp,fps,slowmo_factor,player,gender,shot_type,frames,ms,uncertainty_ms,view,notes
+V001,a_split,a1,Christo Popov (FRA) [5] vs Koki Watanabe (JPN) | F,BWF TV,https://www.youtube.com/watch?v=o34W2SvMj2s,,50,1,Koki Watanabe,M,split_step,,,,broadcast_rear,待填 timestamp 與 frames（0.25x 逐格量測後執行 npm run timing:recalc）
+V002,a_split,a2,Christo Popov (FRA) [5] vs Koki Watanabe (JPN) | F,BWF TV,https://www.youtube.com/watch?v=o34W2SvMj2s,,50,1,Koki Watanabe,M,split_step,,,,broadcast_rear,待填 timestamp 與 frames
+V003,a_split,a1,Pusarla V. Sindhu (IND) vs Akane Yamaguchi (JPN) [3] | F,BWF TV,https://www.youtube.com/watch?v=VUOTqliXFs4,,50,1,Akane Yamaguchi,W,split_step,,,,broadcast_rear,待填 timestamp 與 frames
+V004,a_split,a2,Pusarla V. Sindhu (IND) vs Akane Yamaguchi (JPN) [3] | F,BWF TV,https://www.youtube.com/watch?v=VUOTqliXFs4,,50,1,Akane Yamaguchi,W,split_step,,,,broadcast_rear,待填 timestamp 與 frames
+V005,b_lunge,b1,Christo Popov (FRA) [5] vs Koki Watanabe (JPN) | F,BWF TV,https://www.youtube.com/watch?v=o34W2SvMj2s,,50,1,Christo Popov,M,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V006,b_lunge,b2,Christo Popov (FRA) [5] vs Koki Watanabe (JPN) | F,BWF TV,https://www.youtube.com/watch?v=o34W2SvMj2s,,50,1,Christo Popov,M,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V007,b_lunge,b3,Christo Popov (FRA) [5] vs Koki Watanabe (JPN) | F,BWF TV,https://www.youtube.com/watch?v=o34W2SvMj2s,,50,1,Christo Popov,M,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V008,b_lunge,b4,Christo Popov (FRA) [5] vs Koki Watanabe (JPN) | F,BWF TV,https://www.youtube.com/watch?v=o34W2SvMj2s,,50,1,Christo Popov,M,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V009,b_lunge,b1,An Se Young (KOR) [1] vs. Wang Zhi Yi (CHN) [2] | F,BWF TV,https://www.youtube.com/watch?v=I-a6rJ-bwFU,,50,1,An Se Young,W,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V010,b_lunge,b2,An Se Young (KOR) [1] vs. Wang Zhi Yi (CHN) [2] | F,BWF TV,https://www.youtube.com/watch?v=I-a6rJ-bwFU,,50,1,An Se Young,W,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V011,b_lunge,b3,An Se Young (KOR) [1] vs. Wang Zhi Yi (CHN) [2] | F,BWF TV,https://www.youtube.com/watch?v=I-a6rJ-bwFU,,50,1,An Se Young,W,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V012,b_lunge,b4,An Se Young (KOR) [1] vs. Wang Zhi Yi (CHN) [2] | F,BWF TV,https://www.youtube.com/watch?v=I-a6rJ-bwFU,,50,1,An Se Young,W,net_lift,,,,broadcast_rear,待填 timestamp 與 frames
+V013,c_rear,c1,Alex Lanier (FRA) vs. Chou Tien Chen (TPE) | F,BWF TV,https://www.youtube.com/watch?v=2WvKi5Iww-8,,50,1,Alex Lanier,M,jump_smash,,,,broadcast_rear,待填 timestamp 與 frames
+V014,c_rear,c2,Alex Lanier (FRA) vs. Chou Tien Chen (TPE) | F,BWF TV,https://www.youtube.com/watch?v=2WvKi5Iww-8,,50,1,Alex Lanier,M,jump_smash,,,,broadcast_rear,待填 timestamp 與 frames
+V015,c_rear,c1,Pusarla V. Sindhu (IND) vs Akane Yamaguchi (JPN) [3] | F,BWF TV,https://www.youtube.com/watch?v=VUOTqliXFs4,,50,1,Pusarla V. Sindhu,W,smash,,,,broadcast_rear,待填 timestamp 與 frames
+V016,c_rear,c2,Pusarla V. Sindhu (IND) vs Akane Yamaguchi (JPN) [3] | F,BWF TV,https://www.youtube.com/watch?v=VUOTqliXFs4,,50,1,Pusarla V. Sindhu,W,smash,,,,broadcast_rear,待填 timestamp 與 frames
+V017,d_overhead,d1,Alex Lanier (FRA) vs. Chou Tien Chen (TPE) | F,BWF TV,https://www.youtube.com/watch?v=2WvKi5Iww-8,,50,1,Chou Tien Chen,M,smash,,,,broadcast_rear,待填 timestamp 與 frames
+V018,d_overhead,d2,Alex Lanier (FRA) vs. Chou Tien Chen (TPE) | F,BWF TV,https://www.youtube.com/watch?v=2WvKi5Iww-8,,50,1,Chou Tien Chen,M,smash,,,,broadcast_rear,待填 timestamp 與 frames
+V019,d_overhead,d3,Alex Lanier (FRA) vs. Chou Tien Chen (TPE) | F,BWF TV,https://www.youtube.com/watch?v=2WvKi5Iww-8,,50,1,Chou Tien Chen,M,smash,,,,broadcast_rear,待填 timestamp 與 frames
+V020,d_overhead,d1,An Se Young (KOR) [1] vs. Wang Zhi Yi (CHN) [2] | F,BWF TV,https://www.youtube.com/watch?v=I-a6rJ-bwFU,,50,1,Wang Zhi Yi,W,clear,,,,broadcast_rear,待填 timestamp 與 frames
+V021,d_overhead,d2,An Se Young (KOR) [1] vs. Wang Zhi Yi (CHN) [2] | F,BWF TV,https://www.youtube.com/watch?v=I-a6rJ-bwFU,,50,1,Wang Zhi Yi,W,clear,,,,broadcast_rear,待填 timestamp 與 frames
+V022,d_overhead,d3,An Se Young (KOR) [1] vs. Wang Zhi Yi (CHN) [2] | F,BWF TV,https://www.youtube.com/watch?v=I-a6rJ-bwFU,,50,1,Wang Zhi Yi,W,clear,,,,broadcast_rear,待填 timestamp 與 frames
+V023,e_drive_bh_net,e1,Christo Popov (FRA) [5] vs Koki Watanabe (JPN) | F,BWF TV,https://www.youtube.com/watch?v=o34W2SvMj2s,,50,1,Koki Watanabe,M,drive,,,,broadcast_rear,待填 timestamp 與 frames
+V024,e_drive_bh_net,e1,Pusarla V. Sindhu (IND) vs Akane Yamaguchi (JPN) [3] | F,BWF TV,https://www.youtube.com/watch?v=VUOTqliXFs4,,50,1,Akane Yamaguchi,W,backhand_clear,,,,broadcast_rear,待填 timestamp 與 frames
