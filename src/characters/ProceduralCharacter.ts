@@ -126,6 +126,11 @@ function strokeSweep(tRel: number, fwd: number): number {
   return 1;
 }
 
+/** M5: head look-at limits relative to the thorax (yaw +-80 deg, pitch +-60 deg) */
+const M5_YAW_LIMIT = (80 * Math.PI) / 180;
+const M5_PITCH_LIMIT = (60 * Math.PI) / 180;
+const _m5v = new THREE.Vector3();
+
 function easeOutCubic(t: number): number {
   const x = THREE.MathUtils.clamp(t, 0, 1);
   return 1 - Math.pow(1 - x, 3);
@@ -275,6 +280,22 @@ export class ProceduralCharacter {
   private readonly ikMaxDuration = 0.14;
   private collapsedFromDive = false;
   private recentDiveTimer = 0;
+
+  // M5: head tracks the shuttle (set every frame by BadmintonGame via setLookTarget)
+  private lookTarget = new THREE.Vector3();
+  private hasLookTarget = false;
+  /** 0 = legacy head (faces the net), 1 = full look-at */
+  private lookW = 0;
+  private lookYaw = 0;
+  private lookPitch = 0;
+  private lookInit = false;
+  /** Smoothed world-space gaze point (smoothing in world space: no lag when the trunk whips) */
+  private lookPoint = new THREE.Vector3();
+  /** Head locked on the contact point ~100 ms before contact (world-stable through contact) */
+  private lookLocked = false;
+  private lookLockPoint = new THREE.Vector3();
+  /** Non-racket hand pointing at the shuttle during the overhead prep / coil */
+  private pointW = 0;
 
   private currentPose: JointPose;
   /** M1: time stretch of the stroke curves (women's forward swing ~15% slower) */
@@ -1816,6 +1837,9 @@ export class ProceduralCharacter {
 
     this.syncTransform();
 
+    if (motionOn('m5')) this.applyLookAtM5(dt);
+    else this.lookInit = false;
+
     if (this.strokeIkActive && STROKE_TIMING[this.animState]) {
       // Reach for the shuttle in a narrow window centred on contact
       const tRel = this.animTimer - this.strokeContactTime;
@@ -2200,6 +2224,109 @@ export class ProceduralCharacter {
     this.rightShoulder.rotation.z = THREE.MathUtils.lerp(this.rightShoulder.rotation.z, ikShZ, w);
     this.rightElbow.rotation.x = THREE.MathUtils.lerp(this.rightElbow.rotation.x, ikElX, w);
     this.root.updateMatrixWorld(true);
+  }
+
+  /**
+   * M5: shuttle position this frame (null = not in play -> head goes back to the legacy net-facing
+   * pose). Called by BadmintonGame before update().
+   */
+  public setLookTarget(pos: THREE.Vector3 | null): void {
+    if (pos) {
+      this.lookTarget.copy(pos);
+      this.hasLookTarget = true;
+    } else {
+      this.hasLookTarget = false;
+    }
+  }
+
+  /**
+   * M5 (motion-model-plan M5 / realism P1): head & eyes look at the shuttle (yaw +-80 deg,
+   * pitch +-60 deg, gaze point smoothed in world space with a 70 ms time constant, so the head
+   * does not lag when the trunk rotates), lock on the expected contact point ~100 ms before
+   * contact and stay world-stable through contact (the torso whips underneath), then resume
+   * tracking. The non-racket hand points at the shuttle during the overhead prep / coil and lets
+   * go before the left-arm pull-down of the kinetic chain starts. Works on the joint rotations
+   * after the pose is applied; the skinned avatar copies headGroup / leftShoulder quaternions.
+   */
+  private applyLookAtM5(dt: number): void {
+    const st = this.animState;
+    const free = st !== 'dive' && st !== 'celebrate' && st !== 'dejected';
+    const want = this.hasLookTarget && free;
+    this.lookW += ((want ? 1 : 0) - this.lookW) * (1 - Math.exp(-dt / 0.18));
+
+    const timing = STROKE_TIMING[st];
+    const tRel = this.animTimer - this.strokeContactTime;
+    const scale = this.strokeCurveScale;
+    const inLock = Boolean(timing) && tRel >= -0.1 * scale && tRel <= 0.06;
+    if (inLock && !this.lookLocked) {
+      this.lookLocked = true;
+      this.lookLockPoint.copy(this.strokeIkActive ? this.ikTargetWorld : this.lookTarget);
+    } else if (!inLock) {
+      this.lookLocked = false;
+    }
+    if (this.lookW < 1e-3 && !want) {
+      this.lookInit = false;
+      this.pointW = 0;
+      return;
+    }
+
+    this.root.updateMatrixWorld(true);
+    if (want || this.lookLocked) {
+      const aim = this.lookLocked ? this.lookLockPoint : this.lookTarget;
+      // smooth pursuit of the shuttle (tau 70 ms); quick settle onto the lock point (30 ms)
+      const tau = this.lookLocked ? 0.03 : 0.07;
+      if (this.lookInit) this.lookPoint.lerp(aim, 1 - Math.exp(-dt / tau));
+      else this.lookPoint.copy(aim);
+      const local = _m5v.copy(this.lookPoint);
+      this.torso.worldToLocal(local);
+      local.sub(this.headGroup.position);
+      const hor = Math.hypot(local.x, local.z);
+      let yaw = Math.atan2(local.x, local.z);
+      // Directly behind: keep turning to the side the head already favours (no left/right flip)
+      if (Math.abs(yaw) > 2.6 && this.lookInit) yaw = (this.lookYaw >= 0 ? 1 : -1) * Math.PI;
+      yaw = THREE.MathUtils.clamp(yaw, -M5_YAW_LIMIT, M5_YAW_LIMIT);
+      // YXZ head: negative pitch = looking up
+      const pitch = THREE.MathUtils.clamp(-Math.atan2(local.y, Math.max(1e-4, hor)), -M5_PITCH_LIMIT, M5_PITCH_LIMIT);
+      if (this.lookInit) {
+        // rate limit (25 rad/s): only bites on a left/right flip, never on trunk counter-rotation
+        const maxStep = 25 * dt;
+        this.lookYaw += THREE.MathUtils.clamp(yaw - this.lookYaw, -maxStep, maxStep);
+        this.lookPitch += THREE.MathUtils.clamp(pitch - this.lookPitch, -maxStep, maxStep);
+      } else {
+        this.lookYaw = yaw;
+        this.lookPitch = pitch;
+      }
+      this.lookInit = true;
+    }
+    const w = this.lookW;
+    const hr = this.headGroup.rotation;
+    hr.set(
+      THREE.MathUtils.lerp(hr.x, this.lookPitch, w),
+      THREE.MathUtils.lerp(hr.y, this.lookYaw, w),
+      0
+    );
+
+    // Non-racket hand points at the shuttle while the overhead coil builds
+    const overheadStroke = st === 'swing_overhead' || st === 'swing_smash' || st === 'jump_smash';
+    const pointing =
+      want &&
+      (st === 'prep_overhead' || (st === 'run' && this.upperPrep === 'overhead' && this.upperPrepBlend > 0.3) || overheadStroke);
+    this.pointW += ((pointing ? 1 : 0) - this.pointW) * (1 - Math.exp(-dt / 0.12));
+    // Let go before the left-arm pull-down (chain onset ~ -190 ms) so the kinetic chain is untouched
+    const strokeFade = overheadStroke ? 1 - THREE.MathUtils.smoothstep(tRel, -0.27 * scale, -0.2 * scale) : 1;
+    const wArm = this.pointW * strokeFade * 0.9;
+    if (wArm > 1e-3) {
+      const d = _m5v.copy(this.lookTarget);
+      this.torso.worldToLocal(d);
+      d.sub(this.leftShoulder.position).normalize();
+      // Arm hangs along -Y: lShZ abducts toward +X (character left), lShX raises it forward/up
+      const desX = THREE.MathUtils.clamp(Math.atan2(-d.z, -d.y), -3.05, -1.4);
+      const desZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(d.x, -0.9, 0.9)), -0.3, 1.0);
+      const ls = this.leftShoulder.rotation;
+      ls.x = THREE.MathUtils.lerp(ls.x, desX, wArm);
+      ls.z = THREE.MathUtils.lerp(ls.z, desZ, wArm);
+      this.leftElbow.rotation.x = THREE.MathUtils.lerp(this.leftElbow.rotation.x, -0.12, wArm);
+    }
   }
 
   /** M3: run-cycle increment that tracks the swing foot of the running pattern */
@@ -2941,6 +3068,9 @@ export class ProceduralCharacter {
     this.bodyPivot.position.y = p.bodyY;
     this.bodyPivot.rotation.set(p.bodyPitch, p.bodyYaw, p.bodyRoll);
     this.torso.rotation.set(p.torsoPitch, p.torsoYaw, p.torsoRoll);
+    // M5: yaw-then-pitch head order for the look-at (identical to 'XYZ' while headYaw = 0)
+    const headOrder = motionOn('m5') ? 'YXZ' : 'XYZ';
+    if (this.headGroup.rotation.order !== headOrder) this.headGroup.rotation.order = headOrder;
     this.headGroup.rotation.set(p.headPitch, p.headYaw, 0);
 
     this.leftShoulder.rotation.set(p.lShX, p.lShY, p.lShZ);

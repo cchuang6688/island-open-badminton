@@ -1231,6 +1231,8 @@ export class BadmintonGame {
         actor.setApproachPrep('none');
       }
 
+      // M5: head / eyes track the shuttle while it is in play (null -> legacy net-facing head)
+      actor.setLookTarget(this.shuttlePhysics.active ? this.shuttlePhysics.pos : null);
       const { shouldPant, steppedFoot, dustType } = actor.update(dt, isRallyLive);
       if (steppedFoot && !isMenuDemo && this.footstepCooldown <= 0) {
         this.audio.playFootstep(actor.team === 'near');
