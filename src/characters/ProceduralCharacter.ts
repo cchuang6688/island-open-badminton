@@ -7,6 +7,8 @@ import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
 import { getCharacterStyle, onCharacterStyleChange } from './CharacterStyle';
 import { motionOn } from './MotionConfig';
+import { createMMIntent, MMIntent, MotionMatchingDriver } from './MotionMatchingDriver';
+import type { MoveLimits } from '../engine/MovementModel';
 import {
   PoseInertializer,
   type StrokeKind,
@@ -2873,7 +2875,53 @@ export class ProceduralCharacter {
       }
     }
 
+    // M8 motion matching (off by default, ?mm=1): lower body of the run pose from the matcher
+    if (motionOn('m8')) this.applyMotionMatching(pose, dt);
+
     return pose;
+  }
+
+  // ---- M8 motion-matching hook (logic in MotionMatchingDriver.ts / MotionMatching.ts) ----------
+  private mmDriver: MotionMatchingDriver | null = null;
+  private readonly mmIntent: MMIntent = createMMIntent();
+
+  /**
+   * M8: movement intent for the matcher's desired trajectory, set by the game every frame
+   * ('goal' = AI move target, 'velocity' = human desired velocity). Only stored; nothing reads it
+   * while m8 is off.
+   */
+  public setMotionIntent(mode: 'goal' | 'velocity', x: number, z: number, limits: MoveLimits): void {
+    const it = this.mmIntent;
+    it.mode = mode;
+    it.x = x;
+    it.z = z;
+    it.limits = limits;
+    it.age = 0;
+  }
+
+  private applyMotionMatching(pose: JointPose, dt: number): void {
+    if (this.animState !== 'run') {
+      this.mmDriver?.deactivate();
+      return;
+    }
+    const drv = (this.mmDriver ??= new MotionMatchingDriver());
+    const c = drv.ctx;
+    c.dt = dt;
+    c.posX = this.pos.x;
+    c.posZ = this.pos.z;
+    c.velX = this.vel.x;
+    c.velZ = this.vel.z;
+    c.facingYaw = this.facingYaw;
+    c.baseYaw = this.team === 'near' ? Math.PI : 0;
+    c.heightScale = this.heightScale;
+    c.pattern = this.footPattern;
+    c.patternClock = this.patternClock;
+    c.lFootX = this.leftFoot.worldPos.x;
+    c.lFootZ = this.leftFoot.worldPos.z;
+    c.rFootX = this.rightFoot.worldPos.x;
+    c.rFootZ = this.rightFoot.worldPos.z;
+    c.intent = this.mmIntent;
+    drv.applyRun(pose as unknown as Record<string, number>);
   }
 
   /**

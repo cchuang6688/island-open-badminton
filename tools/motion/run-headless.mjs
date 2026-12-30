@@ -41,6 +41,7 @@ function parseArgs(argv) {
     noSandbox: typeof process.getuid === 'function' && process.getuid() === 0,
     chromeArgs: [],
     quiet: false,
+    seed: null,
   };
   const need = (i) => {
     if (i + 1 >= argv.length) throw new Error(`missing value for ${argv[i]}`);
@@ -68,6 +69,7 @@ function parseArgs(argv) {
       case '--extra': opts.extra = need(i); i++; break;
       case '--timeout': opts.timeout = Number(need(i)); i++; break;
       case '--chrome-arg': opts.chromeArgs.push(need(i)); i++; break;
+      case '--seed': opts.seed = Number(need(i)); i++; break;
       case '--headful': opts.headful = true; break;
       case '--no-sandbox': opts.noSandbox = true; break;
       case '--quiet': opts.quiet = true; break;
@@ -96,6 +98,7 @@ const USAGE = `usage: node tools/motion/run-headless.mjs --chrome <path> --url <
   --json PATH          write the full JSON report
   --extra "a=1&b"      extra URL query parameters
   --timeout S          wall-clock limit per run (default 900)
+  --seed N             replace Math.random by a seeded PRNG before the page loads (repeatable A/B runs)
   --no-sandbox, --headful, --chrome-arg ARG, --quiet`;
 
 function log(opts, ...a) {
@@ -296,6 +299,18 @@ async function runOnce(label, url, opts) {
     await cdp.send('Runtime.enable', {}, sessionId);
     await cdp.send('Log.enable', {}, sessionId);
     await cdp.send('Page.enable', {}, sessionId);
+    if (opts.seed != null && Number.isFinite(opts.seed)) {
+      // mulberry32: same random stream in every run -> main / compare differ only by the code paths
+      await cdp.send(
+        'Page.addScriptToEvaluateOnNewDocument',
+        {
+          source: `(() => { let a = ${Math.floor(opts.seed) >>> 0}; Math.random = () => { a = (a + 0x6d2b79f5) | 0;
+            let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; })();`,
+        },
+        sessionId
+      );
+    }
 
     const evaluate = async (expression) => {
       const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, sessionId);
@@ -401,6 +416,7 @@ async function runOnce(label, url, opts) {
         motion: I.motion.summary(${summaryOpts}),
         compact: I.motion.compact(),
         avatar: window.__avatarStats || null,
+        mm: I.mm && I.mm.stats ? I.mm.stats() : null, // M8 motion matching (only when ?mm=1)
       };
     })()`);
 

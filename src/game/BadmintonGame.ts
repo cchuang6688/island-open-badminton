@@ -1431,6 +1431,7 @@ export class BadmintonGame {
         desiredVx = actor.lungeRecoilDir.x * LUNGE_RECOIL_SPEED * 0.7 + desiredVx * 0.35;
         desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
       }
+      actor.setMotionIntent('velocity', desiredVx, desiredVz, limits); // M8 matcher trajectory (stored only)
       stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
@@ -2005,6 +2006,7 @@ export class BadmintonGame {
       moveLimits: limits,
       dt,
     });
+    actor.setMotionIntent('goal', decision.moveTargetX, decision.moveTargetZ, limits); // M8 matcher trajectory (stored only)
 
     // Footwork patterns: once the AI knows where & when it will hit, plan the textbook step sequence
     // for that corner and let the planned steps carry the body there.
