@@ -1476,6 +1476,7 @@ export class BadmintonGame {
         desiredVx = 0;
         desiredVz = 0;
       }
+      actor.setMotionIntent('velocity', desiredVx, desiredVz, limits); // M8 matcher trajectory (stored only)
       if (landPhase !== 1) stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
@@ -2084,6 +2085,7 @@ export class BadmintonGame {
       moveLimits: limits,
       dt,
     });
+    actor.setMotionIntent('goal', decision.moveTargetX, decision.moveTargetZ, limits); // M8 matcher trajectory (stored only)
 
     // Footwork patterns: once the AI knows where & when it will hit, plan the textbook step sequence
     // for that corner and let the planned steps carry the body there.

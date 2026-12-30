@@ -97,3 +97,30 @@ p95 start-up peak acceleration <= 1.05 x `MoveLimits.accel`; planted-foot (ankle
 travelled and <= 3 cm per plant; rallies happen.
 The report also lists the trunk-to-arm order (pelvis <= torso <= every arm channel), which matches the
 published clear data better (forearm pronation peaks ~15 ms before contact, before shoulder IR).
+
+## Motion matching (M8)
+
+`?mm=1` turns on footwork motion matching (off by default; `?motion=+m8` does the same). The run
+pose's lower body (hips, knees, ankles, pelvis height / pitch / roll) then comes from the matcher;
+upper body, M3 pattern root motion, foot-lock IK and arm IK are unchanged.
+
+| URL parameter | Effect |
+|---|---|
+| `?mm=1` | motion matching on |
+| `?mmdebug` | console line every 10 s of matched motion; `__island.mm.stats()` is available whenever m8 runs |
+| `?mmdb=demo` / `mocap` | database source (default: bundled demo + any mocap footwork clips) |
+| `?mmopt=switchRel:0.3,minSwitchInterval:0.25` | matcher option overrides for tuning |
+
+`__island.mm.stats()`: database size, searches/s, avg / max search time, frames evaluated per
+search, switches/s (with end-of-clip / trajectory-change counts), playing vs chosen cost, and the
+roughness of the matched lower-body pose vs the procedural pose it replaces. The headless runner
+copies it into its JSON report (`main.mm`).
+
+```sh
+node tools/motion/build-mm-db.mjs   # regenerate the demo database (src/characters/mm/) + self-check
+node tools/motion/run-headless.mjs --chrome ... --url file://$PWD/dist/index.html --motion +m8 \
+  --compare file://$PWD/dist/index.html --compare-motion new --seed 1 --seconds 90 --json m8.json
+```
+
+`--seed N` replaces `Math.random` with a seeded PRNG in the page, so main / compare runs see the
+same random stream (without it two runs of the same build already differ).

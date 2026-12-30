@@ -422,6 +422,7 @@ async function runOnce(label, url, opts) {
         motion: I.motion.summary(${summaryOpts}),
         compact: I.motion.compact(),
         avatar: window.__avatarStats || null,
+        mm: I.mm && I.mm.stats ? I.mm.stats() : null, // M8 motion matching (only when ?mm=1)
       };
     })()`);
 
