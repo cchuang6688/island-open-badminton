@@ -77,19 +77,21 @@ export class ShuttleVisuals {
     this.buildShuttleModel();
     this.group.add(this.shuttleGroup);
 
-    // Soft dark ground shadow under shuttle (scaled to true shuttle proportions)
-    const shadowGeo = new THREE.CircleGeometry(0.11, 16);
+    // High-contrast soft-edged radial ground contact shadow under shuttle
+    const shadowGeo = new THREE.PlaneGeometry(2, 2);
     shadowGeo.rotateX(-Math.PI / 2);
+    const shadowTex = this.createShadowDiscTexture();
     this.floorShadow = new THREE.Mesh(
       shadowGeo,
       new THREE.MeshBasicMaterial({
-        color: 0x000000,
+        map: shadowTex,
         transparent: true,
-        opacity: 0.34,
+        opacity: 0.68,
         depthWrite: false,
       })
     );
-    this.floorShadow.position.y = 0.012;
+    this.floorShadow.position.y = 0.016;
+    this.floorShadow.renderOrder = 2;
     this.group.add(this.floorShadow);
 
     // Tapered ribbon trail
@@ -211,6 +213,25 @@ export class ShuttleVisuals {
     skirt.rotation.x = Math.PI / 2;
     skirt.position.z = -0.032;
     this.shuttleGroup.add(skirt);
+  }
+
+  private createShadowDiscTexture(): THREE.CanvasTexture {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d')!;
+    const half = size * 0.5;
+    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0.0, 'rgba(0, 0, 0, 1.0)');
+    grad.addColorStop(0.38, 'rgba(0, 0, 0, 0.88)');
+    grad.addColorStop(0.68, 'rgba(0, 0, 0, 0.34)');
+    grad.addColorStop(1.0, 'rgba(0, 0, 0, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.needsUpdate = true;
+    return tex;
   }
 
   public bindNetMesh(mesh: THREE.Mesh | null): void {
@@ -492,14 +513,22 @@ export class ShuttleVisuals {
       this.shuttleGroup.rotation.set(Math.PI * 0.5, 0, 0);
     }
 
-    // Floor shadow scales & fades with altitude
-    this.floorShadow.position.set(pos.x, 0.014, pos.z);
-    const shadowScale = Math.max(0.45, 1.35 - pos.y * 0.14);
-    this.floorShadow.scale.setScalar(shadowScale);
-    (this.floorShadow.material as THREE.MeshBasicMaterial).opacity = Math.max(
-      0.08,
-      0.38 - pos.y * 0.055
-    );
+    // Dynamic ground contact shadow: tight & dark near court floor, wider & softer high in the air
+    this.floorShadow.visible = active || pos.y > 0.01;
+    const h = Math.max(0, pos.y);
+    const lowT = THREE.MathUtils.clamp(h / 1.2, 0, 1);
+    const highT = THREE.MathUtils.clamp((h - 1.2) / 4.6, 0, 1);
+    const shadowRadius =
+      h < 1.2
+        ? THREE.MathUtils.lerp(0.125, 0.155, lowT)
+        : THREE.MathUtils.lerp(0.155, 0.34, highT);
+    const shadowOpacity =
+      h < 1.2
+        ? THREE.MathUtils.lerp(0.74, 0.64, lowT)
+        : THREE.MathUtils.lerp(0.64, 0.22, highT);
+    this.floorShadow.position.set(pos.x, 0.016, pos.z);
+    this.floorShadow.scale.setScalar(shadowRadius);
+    (this.floorShadow.material as THREE.MeshBasicMaterial).opacity = shadowOpacity;
 
     // Update tapered white motion trail
     const posAttr = this.trailGeo.getAttribute('position') as THREE.BufferAttribute;

@@ -146,9 +146,9 @@ export class DynamicCamera {
 
   /**
    * Dramatic courtside telephoto highlight replay camera (matching Badminton 27's REPLAY mode):
-   * - Sweeps smoothly at elevated courtside height (2.65-3.20m, cleanly above perimeter boards)
-   * - Always looks slightly downward toward the highlight player & green court (y = 0.85-1.35m)
-   *   so the player, court lines, net, and shuttle remain heroically framed!
+   * - Sweeps smoothly at intimate courtside height (1.78-2.28m, cleanly above 0.9m perimeter LED boards)
+   * - Always looks slightly downward toward the hero player & green court (y = 0.68-1.32m)
+   *   so the full body, racket, shuttle, ground shadow, and glowing LED ad boards remain heroically framed!
    */
   public updateReplay(params: {
     dt: number;
@@ -158,29 +158,27 @@ export class DynamicCamera {
     sideSign: number;
     isPortrait45?: boolean;
   }): void {
-    const { dt, focusPos, shuttlePos, progress, sideSign, isPortrait45 } = params;
-    const sweepAngle = (progress - 0.5) * 0.46;
-    const radius = isPortrait45 ? 7.4 : 6.4;
+    const { dt, focusPos, progress, sideSign, isPortrait45 } = params;
+    const sweepAngle = (progress - 0.5) * 0.44;
+    const radius = isPortrait45 ? 6.4 : 5.35;
 
-    // Anchor target on the highlight player / court center, blending gently toward shuttle XZ (never chasing high lobs into ceiling!)
+    // Anchor directly on focusPos (already 76% hero + 24% clamped shuttle) with strict Y clamp
     const targetLook = new THREE.Vector3(
-      THREE.MathUtils.clamp(THREE.MathUtils.lerp(focusPos.x, shuttlePos.x, 0.28), -3.2, 3.2),
-      THREE.MathUtils.clamp(THREE.MathUtils.lerp(focusPos.y, Math.min(shuttlePos.y, 1.9), 0.22), 0.82, 1.38),
-      THREE.MathUtils.clamp(THREE.MathUtils.lerp(focusPos.z, shuttlePos.z, 0.28), -5.6, 5.6)
+      THREE.MathUtils.clamp(focusPos.x, -3.2, 3.2),
+      THREE.MathUtils.clamp(focusPos.y, 0.68, 1.32),
+      THREE.MathUtils.clamp(focusPos.z, -5.8, 5.8)
     );
 
     const camX = THREE.MathUtils.clamp(
-      targetLook.x + sideSign * Math.cos(sweepAngle) * radius * 0.88,
+      targetLook.x + sideSign * Math.cos(sweepAngle) * radius * 0.84,
       -6.2,
       6.2
     );
-    const zBackSign = targetLook.z >= 0 ? 1 : -1;
-    const camZ = THREE.MathUtils.clamp(
-      targetLook.z + zBackSign * (3.6 + Math.sin(sweepAngle) * 1.4),
-      -8.8,
-      8.8
-    );
-    const camY = THREE.MathUtils.lerp(2.65, 3.22, Math.sin(progress * Math.PI));
+    // Position on the opposite/diagonal Z side of the hero so we see their front and the LED boards behind them
+    const zOppositeSign = targetLook.z >= 0 ? -1 : 1;
+    const zOffset = zOppositeSign * (radius * 0.54 + Math.sin(sweepAngle) * 1.15);
+    const camZ = THREE.MathUtils.clamp(targetLook.z + zOffset, -8.4, 8.4);
+    const camY = THREE.MathUtils.lerp(1.78, 2.28, Math.sin(progress * Math.PI));
 
     const targetPos = new THREE.Vector3(camX, camY, camZ);
 
@@ -188,7 +186,7 @@ export class DynamicCamera {
     this.currentPos.lerp(targetPos, smooth);
     this.currentLook.lerp(targetLook, smooth);
 
-    const replayFov = isPortrait45 ? 36 : 32;
+    const replayFov = isPortrait45 ? 35 : 31;
     if (Math.abs(this.camera.fov - replayFov) > 0.05) {
       this.camera.fov += (replayFov - this.camera.fov) * Math.min(1, dt * 8);
       this.camera.updateProjectionMatrix();

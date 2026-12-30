@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CharacterPalette } from '../types';
-import { createCelMat } from './CelMaterial';
+import { AthleteMatOptions, createAthleteMat } from './CelMaterial';
 import { AvatarClipKey, LAYER_BONES, LayerBone, buildAvatarClips } from './AvatarClips';
 
 /**
@@ -93,6 +93,7 @@ type MatKey =
   | 'skin'
   | 'jersey'
   | 'trim'
+  | 'wristband'
   | 'bottom'
   | 'bottomTrim'
   | 'sock'
@@ -100,8 +101,16 @@ type MatKey =
   | 'sole'
   | 'accent';
 
+interface UvRange {
+  u0?: number;
+  u1?: number;
+  v0?: number;
+  v1?: number;
+}
+
 interface GeoAccum {
   pos: number[];
+  uv: number[];
   idx: number[];
   si: number[];
   sw: number[];
@@ -154,7 +163,9 @@ export class SkinnedAvatar {
   private readonly bones = new Map<BoneName, THREE.Bone>();
   private readonly boneOrder: BoneName[] = [];
   private readonly meshes: THREE.SkinnedMesh[] = [];
+  private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly materials: THREE.Material[] = [];
+  private readonly textures: THREE.Texture[] = [];
   private readonly accum = new Map<MatKey, GeoAccum>();
   private headClone: THREE.Object3D | null = null;
   private ponytailClone: THREE.Object3D | null = null;
@@ -221,7 +232,9 @@ export class SkinnedAvatar {
 
   public dispose(): void {
     for (const m of this.meshes) m.geometry.dispose();
+    for (const g of this.geometries) g.dispose();
     for (const m of this.materials) m.dispose();
+    for (const t of this.textures) t.dispose();
     this.mixer.stopAllAction();
   }
 
@@ -291,7 +304,7 @@ export class SkinnedAvatar {
   private acc(key: MatKey): GeoAccum {
     let a = this.accum.get(key);
     if (!a) {
-      a = { pos: [], idx: [], si: [], sw: [] };
+      a = { pos: [], uv: [], idx: [], si: [], sw: [] };
       this.accum.set(key, a);
     }
     return a;
@@ -301,6 +314,7 @@ export class SkinnedAvatar {
    * Loft a closed tube through rings lying in the (u, v) plane. Rings are superellipses (exponent n)
    * with independent +/- radii so chest, buttocks, calves etc. can bulge to one side only.
    * Vertex skin weights come from `weightFn(position)`.
+   * Emits seam-free cylindrical UVs (seg + 1 vertices per ring) so textures wrap without stretching.
    */
   private loft(
     key: MatKey,
@@ -309,14 +323,25 @@ export class SkinnedAvatar {
     vAxis: THREE.Vector3,
     seg: number,
     weightFn: (p: THREE.Vector3) => Influence,
-    n = 2
+    n = 2,
+    uvRange?: UvRange
   ): void {
     const a = this.acc(key);
     const base = a.pos.length / 3;
     const e = 2 / n;
-    for (const ring of rings) {
-      for (let j = 0; j < seg; j++) {
-        const th = (j / seg) * Math.PI * 2;
+    const stride = seg + 1;
+    const u0 = uvRange?.u0 ?? 0;
+    const u1 = uvRange?.u1 ?? 1;
+    const v0 = uvRange?.v0 ?? 0;
+    const v1 = uvRange?.v1 ?? 1;
+    const denom = Math.max(1, rings.length - 1);
+
+    for (let i = 0; i < rings.length; i++) {
+      const ring = rings[i];
+      const vCoord = THREE.MathUtils.lerp(v0, v1, i / denom);
+      for (let j = 0; j <= seg; j++) {
+        const jWrap = j === seg ? 0 : j;
+        const th = (jWrap / seg) * Math.PI * 2;
         const c = Math.cos(th);
         const s = Math.sin(th);
         const cu = Math.sign(c) * Math.pow(Math.abs(c), e);
@@ -328,25 +353,26 @@ export class SkinnedAvatar {
           .addScaledVector(u, cu * ru)
           .addScaledVector(vAxis, sv * rv);
         a.pos.push(p.x, p.y, p.z);
+        // Flip horizontal fraction (1 - j/seg) so both front (+Z, u~0.75) and back (-Z, u~0.25) read left-to-right
+        a.uv.push(THREE.MathUtils.lerp(u0, u1, 1 - j / seg), vCoord);
         this.pushWeights(a, weightFn(p));
       }
     }
     // Winding: decide once so faces point away from the ring centre
     const mid = Math.floor(rings.length / 2);
     const i0 = Math.min(mid, rings.length - 2);
-    const pa = _v2.fromArray(a.pos, (base + i0 * seg) * 3);
-    const pb = _v3.fromArray(a.pos, (base + i0 * seg + 1) * 3);
-    const pc = _v4.fromArray(a.pos, (base + (i0 + 1) * seg) * 3);
+    const pa = _v2.fromArray(a.pos, (base + i0 * stride) * 3);
+    const pb = _v3.fromArray(a.pos, (base + i0 * stride + 1) * 3);
+    const pc = _v4.fromArray(a.pos, (base + (i0 + 1) * stride) * 3);
     const nrm = new THREE.Vector3().subVectors(pb, pa).cross(new THREE.Vector3().subVectors(pc, pa));
     const outward = _v5.subVectors(pa, rings[i0].c);
     const flip = nrm.dot(outward) < 0;
     for (let i = 0; i < rings.length - 1; i++) {
       for (let j = 0; j < seg; j++) {
-        const j1 = (j + 1) % seg;
-        const ia = base + i * seg + j;
-        const ib = base + i * seg + j1;
-        const ic = base + (i + 1) * seg + j;
-        const id = base + (i + 1) * seg + j1;
+        const ia = base + i * stride + j;
+        const ib = base + i * stride + j + 1;
+        const ic = base + (i + 1) * stride + j;
+        const id = base + (i + 1) * stride + j + 1;
         if (flip) a.idx.push(ia, ic, ib, ib, ic, id);
         else a.idx.push(ia, ib, ic, ib, id, ic);
       }
@@ -359,11 +385,11 @@ export class SkinnedAvatar {
       const ci = a.pos.length / 3;
       const cc = rings[end].c;
       a.pos.push(cc.x, cc.y, cc.z);
+      a.uv.push(0.5 * (u0 + u1), end === 0 ? v0 : v1);
       this.pushWeights(a, weightFn(cc));
       for (let j = 0; j < seg; j++) {
-        const j1 = (j + 1) % seg;
-        const ia = base + end * seg + j;
-        const ib = base + end * seg + j1;
+        const ia = base + end * stride + j;
+        const ib = base + end * stride + j + 1;
         // Cap faces outward along the loft axis (orientation derived from the side winding)
         const iaFirst = (end !== 0) !== flip;
         if (iaFirst) a.idx.push(ci, ia, ib);
@@ -397,7 +423,8 @@ export class SkinnedAvatar {
     weightFn: (yRel: number, p: THREE.Vector3) => Influence,
     radiusScale = 1,
     sideScale: [number, number] = [1, 1],
-    endTaper: 'both' | 'start' | 'end' | 'none' = 'both'
+    endTaper: 'both' | 'start' | 'end' | 'none' = 'both',
+    uvRange?: UvRange
   ): void {
     const rings: Ring[] = [];
     const X = new THREE.Vector3(1, 0, 0);
@@ -422,7 +449,7 @@ export class SkinnedAvatar {
       });
     }
     const o = origin;
-    this.loft(key, rings, X, Z, seg, (p) => weightFn(p.y - o.y, p));
+    this.loft(key, rings, X, Z, seg, (p) => weightFn(p.y - o.y, p), 2, uvRange);
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -596,11 +623,63 @@ export class SkinnedAvatar {
           [hand, f * h],
         ];
       };
-      this.limb('jersey', sh, sleeveT, 0.058, -0.135, 9, 16, armW, armScale, [1, 1], 'none');
+      // Map sleeves onto the jersey's clean shoulder/side weave band (avoiding chest/back text)
+      this.limb('jersey', sh, sleeveT, 0.058, -0.135, 9, 16, armW, armScale, [1, 1], 'none', {
+        u0: 0.44,
+        u1: 0.56,
+        v0: 0.96,
+        v1: 0.72,
+      });
       this.limb('trim', sh, [[-0.14, 0.0485], [-0.11, 0.0485]], -0.116, -0.138, 2, 16, armW, armScale, [1, 1], 'none');
       this.limb('skin', sh, armT, -0.06, -0.525, 18, 14, armW, armScale, [1, 1], 'none');
+
+      // Plush terrycloth wristbands skinned to fore/hand on both wrists (longer pro sweatband on racket hand)
       if (side === 'R') {
-        this.limb('trim', sh, [[-0.5, 0.03], [-0.45, 0.0305]], -0.452, -0.5, 2, 14, armW, armScale, [1, 1], 'none');
+        const bandR = [
+          [-0.502, 0.0285],
+          [-0.496, 0.035],
+          [-0.484, 0.0365],
+          [-0.456, 0.0365],
+          [-0.444, 0.035],
+          [-0.438, 0.0295],
+        ];
+        this.limb('wristband', sh, bandR, -0.438, -0.502, 6, 16, armW, armScale, [1, 1], 'none');
+        this.limb(
+          'trim',
+          sh,
+          [[-0.476, 0.0372], [-0.464, 0.0372]],
+          -0.464,
+          -0.476,
+          2,
+          16,
+          armW,
+          armScale,
+          [1, 1],
+          'none'
+        );
+      } else {
+        const bandL = [
+          [-0.498, 0.0285],
+          [-0.493, 0.034],
+          [-0.482, 0.0355],
+          [-0.462, 0.0355],
+          [-0.453, 0.034],
+          [-0.448, 0.0295],
+        ];
+        this.limb('wristband', sh, bandL, -0.448, -0.498, 6, 16, armW, armScale, [1, 1], 'none');
+        this.limb(
+          'trim',
+          sh,
+          [[-0.478, 0.0362], [-0.468, 0.0362]],
+          -0.468,
+          -0.478,
+          2,
+          16,
+          armW,
+          armScale,
+          [1, 1],
+          'none'
+        );
       }
     }
 
@@ -666,15 +745,249 @@ export class SkinnedAvatar {
   // Rigid parts parented to bones (head, hands, shoes, skirt)
   // ---------------------------------------------------------------------------------------------
 
-  private mat(color: number): THREE.MeshToonMaterial {
-    const m = createCelMat(color);
+  private athleteMat(options: AthleteMatOptions): THREE.Material {
+    const m = createAthleteMat(options);
     this.materials.push(m);
     return m;
   }
 
+  private trackGeo<T extends THREE.BufferGeometry>(geo: T): T {
+    this.geometries.push(geo);
+    return geo;
+  }
+
+  /**
+   * Procedural 512x512 BWF / Japan Open tournament jersey texture:
+   * - Horizontal UV: left half (x = 0..256, center 128) = BACK, right half (x = 256..512, center 384) = FRONT
+   * - Vertical UV (flipY=true): top (y = 0) = collar/shoulders, bottom (y = 512) = hem
+   */
+  private createJerseyTexture(p: CharacterPalette): THREE.CanvasTexture | null {
+    if (typeof document === 'undefined') return null;
+    const W = 512;
+    const H = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    const base = new THREE.Color(p.jersey);
+    const trim = new THREE.Color(p.jerseyTrim);
+    const bottom = new THREE.Color(p.bottom);
+
+    const dark = base.clone().multiplyScalar(0.68);
+    const deep = base.clone().lerp(bottom, 0.45).multiplyScalar(0.62);
+    const light = base.clone().lerp(new THREE.Color(0xffffff), 0.24);
+    const luma = 0.299 * base.r + 0.587 * base.g + 0.114 * base.b;
+    const inkHex = luma > 0.64 ? '#0f172a' : '#f8fafc';
+    const subtleInk = luma > 0.64 ? 'rgba(15, 23, 42, 0.22)' : 'rgba(248, 250, 252, 0.22)';
+
+    const baseHex = `#${base.getHexString()}`;
+    const darkHex = `#${dark.getHexString()}`;
+    const deepHex = `#${deep.getHexString()}`;
+    const lightHex = `#${light.getHexString()}`;
+    const trimHex = `#${trim.getHexString()}`;
+
+    // 1. Vertical athletic base gradient (subtle lift at shoulders, deeper tone toward hem)
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, H);
+    bgGrad.addColorStop(0, lightHex);
+    bgGrad.addColorStop(0.22, baseHex);
+    bgGrad.addColorStop(0.72, baseHex);
+    bgGrad.addColorStop(1, darkHex);
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, W, H);
+
+    // 2. Dynamic BWF / Japan Open diagonal chevron & feather-speed bands (front + back)
+    const drawChevronPanel = (cx: number, isFront: boolean) => {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(cx - 128, 0, 256, H);
+      ctx.clip();
+
+      // Deep asymmetric lower diagonal block
+      ctx.fillStyle = deepHex;
+      ctx.beginPath();
+      ctx.moveTo(cx - 132, H * 0.54);
+      ctx.lineTo(cx + 18, H * 0.72);
+      ctx.lineTo(cx + 132, H * 0.48);
+      ctx.lineTo(cx + 132, H);
+      ctx.lineTo(cx - 132, H);
+      ctx.closePath();
+      ctx.fill();
+
+      // Mid-tone energetic diagonal speed slash
+      ctx.fillStyle = darkHex;
+      ctx.globalAlpha = 0.75;
+      ctx.beginPath();
+      ctx.moveTo(cx - 132, H * 0.41);
+      ctx.lineTo(cx + 12, H * 0.6);
+      ctx.lineTo(cx + 132, H * 0.36);
+      ctx.lineTo(cx + 132, H * 0.46);
+      ctx.lineTo(cx + 14, H * 0.68);
+      ctx.lineTo(cx - 132, H * 0.51);
+      ctx.closePath();
+      ctx.fill();
+
+      // Bright tonal highlight chevron
+      ctx.fillStyle = lightHex;
+      ctx.globalAlpha = isFront ? 0.45 : 0.32;
+      ctx.beginPath();
+      ctx.moveTo(cx - 132, H * 0.35);
+      ctx.lineTo(cx + 8, H * 0.53);
+      ctx.lineTo(cx + 132, H * 0.3);
+      ctx.lineTo(cx + 132, H * 0.35);
+      ctx.lineTo(cx + 10, H * 0.58);
+      ctx.lineTo(cx - 132, H * 0.4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Crisp jerseyTrim accent slashes
+      ctx.globalAlpha = 0.95;
+      ctx.fillStyle = trimHex;
+      ctx.beginPath();
+      ctx.moveTo(cx - 132, H * 0.515);
+      ctx.lineTo(cx + 15, H * 0.695);
+      ctx.lineTo(cx + 132, H * 0.455);
+      ctx.lineTo(cx + 132, H * 0.478);
+      ctx.lineTo(cx + 16, H * 0.722);
+      ctx.lineTo(cx - 132, H * 0.542);
+      ctx.closePath();
+      ctx.fill();
+
+      // Secondary thin speed pinstripe
+      ctx.globalAlpha = 0.72;
+      ctx.beginPath();
+      ctx.moveTo(cx - 132, H * 0.575);
+      ctx.lineTo(cx + 18, H * 0.755);
+      ctx.lineTo(cx + 132, H * 0.515);
+      ctx.lineTo(cx + 132, H * 0.528);
+      ctx.lineTo(cx + 19, H * 0.768);
+      ctx.lineTo(cx - 132, H * 0.588);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.restore();
+    };
+    drawChevronPanel(384, true); // Front (+Z)
+    drawChevronPanel(128, false); // Back (-Z)
+
+    // 3. Side athletic ventilation panels & vertical piping (at u = 0, 0.5, 1.0)
+    for (const sx of [0, 256, 512]) {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.14)';
+      ctx.fillRect(sx - 18, 80, 36, H - 80);
+      ctx.fillStyle = trimHex;
+      ctx.fillRect(sx - 20, 74, 3, H - 74);
+      ctx.fillRect(sx + 17, 74, 3, H - 74);
+    }
+
+    // 4. Shoulder yoke trim stripes (clean region also sampled by sleeves)
+    ctx.fillStyle = trimHex;
+    ctx.fillRect(0, 0, W, 16);
+    ctx.fillStyle = darkHex;
+    ctx.globalAlpha = 0.5;
+    ctx.fillRect(0, 16, W, 22);
+    ctx.globalAlpha = 0.9;
+    ctx.fillStyle = trimHex;
+    ctx.fillRect(0, 38, W, 7);
+    ctx.globalAlpha = 1;
+
+    // 5. Crisp V-neck collar accent on the front (center x = 384)
+    ctx.fillStyle = trimHex;
+    ctx.beginPath();
+    ctx.moveTo(384 - 44, 0);
+    ctx.lineTo(384 + 44, 0);
+    ctx.lineTo(384, 72);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = deepHex;
+    ctx.beginPath();
+    ctx.moveTo(384 - 32, 0);
+    ctx.lineTo(384 + 32, 0);
+    ctx.lineTo(384, 54);
+    ctx.closePath();
+    ctx.fill();
+
+    // 6. Subtle breathable athletic fabric micro-weave overlay
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.045)';
+    for (let y = 0; y < H; y += 6) {
+      const offset = (y / 6) % 2 === 0 ? 0 : 3;
+      for (let x = offset; x < W; x += 6) {
+        ctx.fillRect(x, y, 2, 2);
+      }
+    }
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.04)';
+    ctx.lineWidth = 1;
+    for (let y = 0; y < H; y += 8) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(W, y);
+      ctx.stroke();
+    }
+
+    // 7. Front chest emblem, team accent bar & tournament wordmark (center x = 384)
+    // Geometric shuttle-wing crest on left chest (viewer's right: x = 426, y = 122)
+    ctx.save();
+    ctx.translate(426, 122);
+    ctx.fillStyle = inkHex;
+    ctx.beginPath();
+    ctx.moveTo(0, -10);
+    ctx.lineTo(13, 3);
+    ctx.lineTo(5, 8);
+    ctx.lineTo(0, 0);
+    ctx.lineTo(-5, 8);
+    ctx.lineTo(-13, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = trimHex;
+    ctx.beginPath();
+    ctx.arc(0, 7, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Team accent bar on right chest (viewer's left: x = 342, y = 122)
+    ctx.fillStyle = trimHex;
+    ctx.fillRect(326, 117, 26, 5);
+    ctx.fillStyle = inkHex;
+    ctx.fillRect(326, 125, 18, 3);
+
+    // Bold tournament wordmark across upper chest
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = inkHex;
+    ctx.font = '800 22px system-ui, -apple-system, "Segoe UI", sans-serif';
+    ctx.fillText('ISLAND OPEN', 384, 174);
+    ctx.fillStyle = trimHex;
+    ctx.fillRect(384 - 46, 191, 92, 4);
+    ctx.fillStyle = subtleInk;
+    ctx.font = '700 11px system-ui, -apple-system, "Segoe UI", sans-serif';
+    ctx.fillText('PRO TOUR', 384, 206);
+
+    // 8. Upper back athlete name (center x = 128, visible from behind-player broadcast camera)
+    const backName = (p.shortName || p.name || 'PLAYER').toUpperCase().slice(0, 12);
+    ctx.fillStyle = inkHex;
+    ctx.font = '800 24px system-ui, -apple-system, "Segoe UI", sans-serif';
+    ctx.fillText(backName, 128, 128);
+    ctx.fillStyle = trimHex;
+    ctx.fillRect(128 - 42, 147, 84, 4);
+
+    // Bottom hem trim band
+    ctx.fillStyle = trimHex;
+    ctx.fillRect(0, H - 10, W, 10);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.anisotropy = 4;
+    tex.needsUpdate = true;
+    this.textures.push(tex);
+    return tex;
+  }
+
   private buildRigidParts(): void {
     const p = this.palette;
-    const skinMat = this.mat(p.skin);
+    const skinMat = this.athleteMat({ color: p.skin, surface: 'skin' });
 
     // Head: reuse the procedural head (face, hair style, headband) and add a jaw, ears and nose
     const head = this.rig.headGroup.clone(true);
@@ -682,26 +995,36 @@ export class SkinnedAvatar {
     head.rotation.set(0, 0, 0);
     head.traverse((o) => {
       o.visible = true;
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.castShadow = true;
+        const mat = mesh.material as THREE.MeshToonMaterial | undefined;
+        if (mat && mat.color && mat.color.getHex() === p.skin) {
+          mesh.material = skinMat;
+        }
+      }
     });
     this.headClone = head;
     if (this.rig.ponytailPivot) {
       this.ponytailClone = head.getObjectByName('ponytail-pivot') ?? null;
     }
-    const jaw = new THREE.Mesh(new THREE.SphereGeometry(1, 18, 12), skinMat);
+    const jawGeo = this.trackGeo(new THREE.SphereGeometry(1, 18, 12));
+    const jaw = new THREE.Mesh(jawGeo, skinMat);
     jaw.scale.set(0.088, 0.062, 0.088);
     jaw.position.set(0, -0.058, 0.026);
-    const nose = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 8), skinMat);
+    const noseGeo = this.trackGeo(new THREE.SphereGeometry(1, 10, 8));
+    const nose = new THREE.Mesh(noseGeo, skinMat);
     nose.scale.set(0.012, 0.016, 0.014);
     nose.position.set(0, -0.022, 0.124);
-    const mouth = new THREE.Mesh(
-      new THREE.BoxGeometry(0.03, 0.005, 0.006),
-      new THREE.MeshBasicMaterial({ color: 0x7f1d1d })
-    );
-    this.materials.push(mouth.material as THREE.Material);
+    const mouthGeo = this.trackGeo(new THREE.BoxGeometry(0.03, 0.005, 0.006));
+    const mouthMat = new THREE.MeshBasicMaterial({ color: 0x7f1d1d });
+    this.materials.push(mouthMat);
+    const mouth = new THREE.Mesh(mouthGeo, mouthMat);
     mouth.position.set(0, -0.07, 0.108);
     head.add(jaw, nose, mouth);
+    const earGeo = this.trackGeo(new THREE.SphereGeometry(1, 10, 8));
     for (const sx of [-1, 1]) {
-      const ear = new THREE.Mesh(new THREE.SphereGeometry(1, 10, 8), skinMat);
+      const ear = new THREE.Mesh(earGeo, skinMat);
       ear.scale.set(0.012, 0.026, 0.02);
       ear.position.set(sx * 0.121, -0.012, -0.006);
       head.add(ear);
@@ -712,8 +1035,8 @@ export class SkinnedAvatar {
     this.bone('head').add(head);
 
     // Hands (closed fist around the grip on the racket side)
-    const fistGeo = new THREE.SphereGeometry(1, 14, 10);
-    const thumbGeo = new THREE.CapsuleGeometry(0.011, 0.03, 4, 8);
+    const fistGeo = this.trackGeo(new THREE.SphereGeometry(1, 14, 10));
+    const thumbGeo = this.trackGeo(new THREE.CapsuleGeometry(0.011, 0.03, 4, 8));
     for (const side of ['L', 'R'] as const) {
       const hb = this.bone(side === 'L' ? 'handL' : 'handR');
       const fist = new THREE.Mesh(fistGeo, skinMat);
@@ -733,45 +1056,99 @@ export class SkinnedAvatar {
       hb.add(fist, thumb);
     }
 
-    // Court shoes (foot-local: ankle pivot origin, sole bottom at y = -0.056 like the procedural sole marker)
-    const shoeMat = this.mat(p.shoes);
-    const soleMat = this.mat(0xd99b52);
-    const accentMat = this.mat(p.jersey);
+    // Court shoes (foot-local: ankle pivot origin, gum outsole bottom at y = -0.056)
+    const shoeMat = this.athleteMat({ color: p.shoes, surface: 'shoe' });
+    const midsoleMat = this.athleteMat({ color: 0xf8fafc, surface: 'shoe' });
+    const outsoleMat = this.athleteMat({ color: 0xd49448, surface: 'shoe' });
+    const heelMat = this.athleteMat({ color: p.jersey, surface: 'shoe' });
+    const stripeMat = this.athleteMat({ color: p.jerseyTrim, surface: 'shoe' });
+    const toeGuardMat = this.athleteMat({ color: p.bottom, surface: 'shoe' });
+
     const shoeUpper = this.buildShoePart([
-      [-0.072, -0.01, 0.004, 0.004, 0.004],
-      [-0.066, -0.008, 0.032, 0.03, 0.028],
-      [-0.048, -0.006, 0.04, 0.04, 0.032],
-      [-0.012, -0.012, 0.043, 0.036, 0.028],
-      [0.04, -0.02, 0.046, 0.029, 0.022],
-      [0.1, -0.026, 0.045, 0.023, 0.016],
-      [0.14, -0.03, 0.04, 0.018, 0.012],
-      [0.165, -0.034, 0.028, 0.011, 0.008],
-      [0.176, -0.036, 0.004, 0.004, 0.004],
+      [-0.072, -0.009, 0.004, 0.004, 0.004],
+      [-0.066, -0.007, 0.032, 0.031, 0.025],
+      [-0.048, -0.005, 0.04, 0.04, 0.028],
+      [-0.012, -0.011, 0.043, 0.036, 0.025],
+      [0.04, -0.019, 0.046, 0.029, 0.019],
+      [0.1, -0.025, 0.045, 0.023, 0.014],
+      [0.14, -0.029, 0.04, 0.018, 0.01],
+      [0.165, -0.033, 0.028, 0.012, 0.007],
+      [0.176, -0.035, 0.004, 0.004, 0.004],
     ], 2);
-    const sole = this.buildShoePart([
-      [-0.074, -0.048, 0.004, 0.004, 0.004],
-      [-0.07, -0.048, 0.036, 0.008, 0.008],
-      [-0.05, -0.048, 0.044, 0.008, 0.008],
-      [0.03, -0.048, 0.048, 0.008, 0.008],
-      [0.12, -0.048, 0.049, 0.008, 0.008],
-      [0.165, -0.048, 0.036, 0.008, 0.008],
-      [0.18, -0.048, 0.004, 0.004, 0.004],
+    // Contrast white cushioned EVA midsole between upper and gum outsole
+    const midsole = this.buildShoePart([
+      [-0.076, -0.041, 0.004, 0.004, 0.004],
+      [-0.071, -0.041, 0.037, 0.009, 0.007],
+      [-0.05, -0.041, 0.045, 0.009, 0.007],
+      [0.025, -0.042, 0.047, 0.008, 0.006],
+      [0.115, -0.042, 0.049, 0.008, 0.006],
+      [0.165, -0.042, 0.036, 0.007, 0.006],
+      [0.181, -0.043, 0.004, 0.004, 0.004],
+    ], 3.5);
+    // Non-marking gum rubber court outsole (bottom reaches y = -0.056)
+    const outsole = this.buildShoePart([
+      [-0.074, -0.051, 0.004, 0.004, 0.004],
+      [-0.07, -0.051, 0.036, 0.005, 0.005],
+      [-0.05, -0.051, 0.044, 0.005, 0.005],
+      [0.03, -0.051, 0.048, 0.005, 0.005],
+      [0.12, -0.051, 0.049, 0.005, 0.005],
+      [0.165, -0.051, 0.036, 0.005, 0.005],
+      [0.18, -0.051, 0.004, 0.004, 0.004],
     ], 4);
+    // Molded heel counter / stabilizer cup
     const heel = this.buildShoePart([
-      [-0.075, -0.012, 0.004, 0.004, 0.004],
-      [-0.069, -0.01, 0.034, 0.031, 0.029],
-      [-0.05, -0.008, 0.042, 0.041, 0.033],
-      [-0.03, -0.01, 0.043, 0.038, 0.03],
-      [-0.024, -0.01, 0.004, 0.004, 0.004],
+      [-0.075, -0.011, 0.004, 0.004, 0.004],
+      [-0.069, -0.009, 0.034, 0.031, 0.027],
+      [-0.05, -0.007, 0.042, 0.04, 0.03],
+      [-0.028, -0.01, 0.043, 0.035, 0.027],
+      [-0.022, -0.012, 0.004, 0.004, 0.004],
     ], 2);
+    // Reinforced toe-drag guard cap for badminton lunges
+    const toeCap = this.buildShoePart([
+      [0.128, -0.03, 0.004, 0.004, 0.004],
+      [0.136, -0.03, 0.0415, 0.0185, 0.011],
+      [0.164, -0.033, 0.0295, 0.0125, 0.008],
+      [0.178, -0.036, 0.004, 0.004, 0.004],
+    ], 2.2);
+    const stripeGeo = this.trackGeo(new THREE.BoxGeometry(0.006, 0.01, 0.088));
+    const stripeSubGeo = this.trackGeo(new THREE.BoxGeometry(0.005, 0.006, 0.062));
+    const tongueGeo = this.trackGeo(new THREE.BoxGeometry(0.04, 0.008, 0.064));
+    const laceGeo = this.trackGeo(new THREE.BoxGeometry(0.036, 0.0045, 0.0065));
+
     for (const side of ['L', 'R'] as const) {
       const fb = this.bone(side === 'L' ? 'footL' : 'footR');
       const u = new THREE.Mesh(shoeUpper, shoeMat);
-      const s = new THREE.Mesh(sole, soleMat);
-      const h = new THREE.Mesh(heel, accentMat);
+      const ms = new THREE.Mesh(midsole, midsoleMat);
+      const os = new THREE.Mesh(outsole, outsoleMat);
+      const h = new THREE.Mesh(heel, heelMat);
       h.scale.setScalar(1.03);
-      for (const m of [u, s, h]) m.castShadow = true;
-      fb.add(u, s, h);
+      const tc = new THREE.Mesh(toeCap, toeGuardMat);
+
+      // Contrast instep tongue & crisp athletic lace bars
+      const tongue = new THREE.Mesh(tongueGeo, heelMat);
+      tongue.position.set(0, 0.009, 0.038);
+      tongue.rotation.x = 0.28;
+      fb.add(tongue);
+      for (let li = 0; li < 3; li++) {
+        const lace = new THREE.Mesh(laceGeo, midsoleMat);
+        lace.position.set(0, 0.014 - li * 0.0055, 0.022 + li * 0.019);
+        lace.rotation.x = 0.28;
+        fb.add(lace);
+      }
+
+      // Dynamic lateral upper accent stripes on both flanks
+      for (const sx of [-1, 1]) {
+        const s1 = new THREE.Mesh(stripeGeo, stripeMat);
+        s1.position.set(sx * 0.0445, -0.018, 0.034);
+        s1.rotation.set(-0.22, sx * 0.05, 0);
+        const s2 = new THREE.Mesh(stripeSubGeo, midsoleMat);
+        s2.position.set(sx * 0.045, -0.027, 0.042);
+        s2.rotation.set(-0.18, sx * 0.05, 0);
+        fb.add(s1, s2);
+      }
+
+      for (const m of [u, ms, os, h, tc]) m.castShadow = true;
+      fb.add(u, ms, os, h, tc);
     }
 
     // Skirt (rigid, follows the procedural skirt flare)
@@ -781,7 +1158,7 @@ export class SkinnedAvatar {
         const t = i / 8;
         pts.push(new THREE.Vector2(THREE.MathUtils.lerp(0.13, 0.236, Math.pow(t, 0.85)), 0.1375 - t * 0.275));
       }
-      const geo = new THREE.LatheGeometry(pts, 42);
+      const geo = this.trackGeo(new THREE.LatheGeometry(pts, 42));
       const pos = geo.getAttribute('position') as THREE.BufferAttribute;
       for (let i = 0; i < pos.count; i++) {
         const x = pos.getX(i);
@@ -793,12 +1170,14 @@ export class SkinnedAvatar {
         pos.setXYZ(i, x * k, y, z * k * 0.88);
       }
       geo.computeVertexNormals();
-      const bottomMat = this.mat(p.bottom);
-      bottomMat.side = THREE.DoubleSide;
+      const bottomMat = this.athleteMat({ color: p.bottom, surface: 'fabric', side: THREE.DoubleSide });
       const skirt = new THREE.Mesh(geo, bottomMat);
       skirt.castShadow = true;
-      const hem = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.258, 0.026, 42, 1, true), this.mat(p.bottomTrim));
-      (hem.material as THREE.Material).side = THREE.DoubleSide;
+      const hemGeo = this.trackGeo(new THREE.CylinderGeometry(0.25, 0.258, 0.026, 42, 1, true));
+      const hem = new THREE.Mesh(
+        hemGeo,
+        this.athleteMat({ color: p.bottomTrim, surface: 'fabric', side: THREE.DoubleSide })
+      );
       hem.scale.set(1, 1, 0.88);
       hem.position.y = -0.128;
       this.bone('skirt').add(skirt, hem);
@@ -819,8 +1198,9 @@ export class SkinnedAvatar {
     const a = this.accum.get('accent')!;
     this.accum.delete('accent');
     if (saved) this.accum.set('accent', saved);
-    const geo = new THREE.BufferGeometry();
+    const geo = this.trackGeo(new THREE.BufferGeometry());
     geo.setAttribute('position', new THREE.Float32BufferAttribute(a.pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(a.uv, 2));
     geo.setIndex(a.idx);
     geo.computeVertexNormals();
     return geo;
@@ -828,16 +1208,22 @@ export class SkinnedAvatar {
 
   private finalizeMeshes(): void {
     const p = this.palette;
-    const colors: Record<MatKey, number> = {
-      skin: p.skin,
-      jersey: p.jersey,
-      trim: p.jerseyTrim,
-      bottom: p.bottom,
-      bottomTrim: p.bottomTrim,
-      sock: 0xf8fafc,
-      shoe: p.shoes,
-      sole: 0xd99b52,
-      accent: p.jersey,
+    const jerseyTex = this.createJerseyTexture(p);
+    const matConfig: Record<MatKey, AthleteMatOptions> = {
+      skin: { color: p.skin, surface: 'skin' },
+      jersey: {
+        color: jerseyTex ? 0xffffff : p.jersey,
+        map: jerseyTex ?? undefined,
+        surface: 'fabric',
+      },
+      trim: { color: p.jerseyTrim, surface: 'fabric' },
+      wristband: { color: 0xf8fafc, surface: 'fabric' },
+      bottom: { color: p.bottom, surface: 'fabric' },
+      bottomTrim: { color: p.bottomTrim, surface: 'fabric' },
+      sock: { color: 0xf8fafc, surface: 'fabric' },
+      shoe: { color: p.shoes, surface: 'shoe' },
+      sole: { color: 0xd49448, surface: 'shoe' },
+      accent: { color: p.jersey, surface: 'shoe' },
     };
     const bonesArr = this.boneOrder.map((n) => this.bone(n));
     this.group.updateMatrixWorld(true);
@@ -845,11 +1231,12 @@ export class SkinnedAvatar {
     for (const [key, a] of this.accum) {
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(a.pos, 3));
+      geo.setAttribute('uv', new THREE.Float32BufferAttribute(a.uv, 2));
       geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(a.si, 4));
       geo.setAttribute('skinWeight', new THREE.Float32BufferAttribute(a.sw, 4));
       geo.setIndex(a.idx);
       geo.computeVertexNormals();
-      const mat = this.mat(colors[key]);
+      const mat = this.athleteMat(matConfig[key]);
       const mesh = new THREE.SkinnedMesh(geo, mat);
       mesh.name = `avatar-${key}`;
       mesh.castShadow = true;

@@ -39,6 +39,19 @@ body,
   box-shadow: 0 0 48px rgba(0, 0, 0, 0.75);
 }
 
+#canvas-container::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at 50% 52%,
+    rgba(0, 0, 0, 0) 56%,
+    rgba(4, 8, 16, 0.14) 82%,
+    rgba(2, 5, 12, 0.34) 100%
+  );
+}
+
 #hud-root,
 #menu-root {
   position: fixed;

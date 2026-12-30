@@ -14,6 +14,7 @@ export interface ReplayFrame {
   players: PlayerReplaySnapshot[];
   highlightEvent?: ReplayEventKind;
   highlightPos?: THREE.Vector3;
+  highlightPlayerId?: string;
 }
 
 export interface ReplayPlaybackState {
@@ -37,12 +38,12 @@ export interface ReplayPlaybackState {
  * - Records ~3.6 s of live rally frames (shuttle + exact post-IK player poses)
  * - Auto-triggers on highlight points (Jump Smash, Diving Save, Black Flash, Net-Cord Winner, or Rally >= 6)
  * - Also supports manual instant replay via hotkey `R`
- * - Plays back with dramatic variable slow-motion (0.22x right through the highlight contact, 0.38x elsewhere)
+ * - Plays back with dramatic variable slow-motion (0.20x right through the highlight contact, 0.40x elsewhere)
  */
 export class ReplayManager {
   private frames: ReplayFrame[] = [];
   private readonly maxFrames = 220; // ~3.65 s at 60 fps
-  private pendingEvent: { kind: ReplayEventKind; pos: THREE.Vector3 } | null = null;
+  private pendingEvent: { kind: ReplayEventKind; pos: THREE.Vector3; playerId?: string } | null = null;
   private rallyHadHighlight: ReplayEventKind | null = null;
 
   public active = false;
@@ -52,6 +53,7 @@ export class ReplayManager {
   private rallyShots = 0;
   private headline = 'RALLY HIGHLIGHTS';
   private focusAnchor = new THREE.Vector3(0, 1.1, 0);
+  private heroPlayerId: string | null = null;
   private cameraSideSign = 1;
   private trailBuf: THREE.Vector3[] = [];
 
@@ -59,11 +61,12 @@ export class ReplayManager {
     this.frames.length = 0;
     this.pendingEvent = null;
     this.rallyHadHighlight = null;
+    this.heroPlayerId = null;
     this.active = false;
   }
 
-  public markHighlight(kind: ReplayEventKind, pos: THREE.Vector3): void {
-    this.pendingEvent = { kind, pos: pos.clone() };
+  public markHighlight(kind: ReplayEventKind, pos: THREE.Vector3, playerId?: string): void {
+    this.pendingEvent = { kind, pos: pos.clone(), playerId };
     // Priority: black_flash > dive > jump_smash > net_cord > smash
     const prio: Record<ReplayEventKind, number> = {
       black_flash: 5,
@@ -99,6 +102,7 @@ export class ReplayManager {
     if (this.pendingEvent) {
       frame.highlightEvent = this.pendingEvent.kind;
       frame.highlightPos = this.pendingEvent.pos.clone();
+      frame.highlightPlayerId = this.pendingEvent.playerId;
       this.pendingEvent = null;
     }
     this.frames.push(frame);
@@ -128,8 +132,8 @@ export class ReplayManager {
     if (!this.canReplay()) return false;
     const lastFrame = this.frames[this.frames.length - 1];
     this.endT = lastFrame.t;
-    // Play back the decisive last ~2.2 seconds of the rally
-    const windowSec = 2.25;
+    // Play back the decisive last ~2.55 seconds of the rally
+    const windowSec = 2.55;
     this.startT = Math.max(this.frames[0].t, this.endT - windowSec);
     this.playTime = this.startT;
     this.rallyShots = Math.max(1, rallyLength);
@@ -151,9 +155,34 @@ export class ReplayManager {
       }
     }
 
+    // Determine heroPlayerId: prefer bestFrame.highlightPlayerId, else scan window for any
+    // isHighlightPose === true, else pick the player closest to the shuttle on the penultimate frame
+    this.heroPlayerId = bestFrame?.highlightPlayerId ?? null;
+    if (!this.heroPlayerId) {
+      for (let i = this.frames.length - 1; i >= 0; i--) {
+        const f = this.frames[i];
+        if (f.t < this.startT) break;
+        const hp = f.players.find((s) => s.isHighlightPose);
+        if (hp) {
+          this.heroPlayerId = hp.id;
+          break;
+        }
+      }
+    }
+    if (!this.heroPlayerId) {
+      const refFrame = bestFrame ?? this.frames[Math.max(0, this.frames.length - 2)];
+      let bestDist = Infinity;
+      for (const p of refFrame.players) {
+        const d = Math.hypot(p.x - refFrame.shuttlePos.x, p.z - refFrame.shuttlePos.z);
+        if (d < bestDist) {
+          bestDist = d;
+          this.heroPlayerId = p.id;
+        }
+      }
+    }
+
     if (bestFrame?.highlightEvent && bestFrame.highlightPos) {
       this.focusAnchor.copy(bestFrame.highlightPos);
-      this.cameraSideSign = bestFrame.highlightPos.x >= 0 ? -1 : 1;
       switch (bestFrame.highlightEvent) {
         case 'black_flash':
           this.headline = 'BLACK FLASH HIGHLIGHT';
@@ -173,9 +202,17 @@ export class ReplayManager {
       }
     } else {
       this.focusAnchor.set(lastFrame.shuttlePos.x * 0.5, 1.0, lastFrame.shuttlePos.z * 0.5);
-      this.cameraSideSign = lastFrame.shuttlePos.x >= 0 ? -1 : 1;
       this.headline = 'RALLY HIGHLIGHTS';
     }
+
+    // Set initial cameraSideSign from hero player's X side so the camera looks across toward the LED boards behind them
+    const sideRefFrame = bestFrame ?? lastFrame;
+    const heroRefSnap = this.heroPlayerId
+      ? sideRefFrame.players.find((s) => s.id === this.heroPlayerId)
+      : undefined;
+    const sideRefX = heroRefSnap ? heroRefSnap.x : this.focusAnchor.x;
+    this.cameraSideSign = sideRefX >= 0 ? -1 : 1;
+
     return true;
   }
 
@@ -186,15 +223,15 @@ export class ReplayManager {
   public step(dt: number, players: ProceduralCharacter[]): ReplayPlaybackState | null {
     if (!this.active || this.frames.length < 2) return null;
 
-    // Variable dramatic slow-motion: dip to 0.22x around highlight moments, 0.42x elsewhere!
+    // Variable dramatic slow-motion: dip to 0.20x around highlight moments, 0.40x elsewhere!
     let nearHighlight = false;
     for (const f of this.frames) {
-      if (f.highlightEvent && Math.abs(f.t - this.playTime) < 0.28) {
+      if (f.highlightEvent && Math.abs(f.t - this.playTime) < 0.32) {
         nearHighlight = true;
         break;
       }
     }
-    const timeScale = nearHighlight ? 0.22 : 0.42;
+    const timeScale = nearHighlight ? 0.20 : 0.40;
     this.playTime += dt * timeScale;
 
     if (this.playTime >= this.endT) {
@@ -238,12 +275,34 @@ export class ReplayManager {
     }
     if (a.shuttleActive) this.trailBuf.push(shuttlePos);
 
-    // Smoothly track the highlight player (if diving/jumping) or shuttle midpoint
-    const focus = this.focusAnchor.clone().lerp(shuttlePos, 0.35);
-    const highlightSnap = a.players.find((s) => s.isHighlightPose);
-    if (highlightSnap) {
-      focus.lerp(new THREE.Vector3(highlightSnap.x, Math.max(0.45, highlightSnap.bodyY), highlightSnap.z), 0.72);
+    // Lock focusPos smoothly onto the hero player throughout the entire replay:
+    // 76% hero player + 24% clamped shuttlePos (high lobs never pull camera into the ceiling)
+    const heroA = this.heroPlayerId ? a.players.find((s) => s.id === this.heroPlayerId) : undefined;
+    const heroB = this.heroPlayerId ? b.players.find((s) => s.id === this.heroPlayerId) : undefined;
+    let heroPos: THREE.Vector3;
+    if (heroA && heroB) {
+      heroPos = new THREE.Vector3(
+        THREE.MathUtils.lerp(heroA.x, heroB.x, k),
+        Math.max(0.75, THREE.MathUtils.lerp(heroA.bodyY, heroB.bodyY, k) + 0.12),
+        THREE.MathUtils.lerp(heroA.z, heroB.z, k)
+      );
+    } else if (heroA) {
+      heroPos = new THREE.Vector3(heroA.x, Math.max(0.75, heroA.bodyY + 0.12), heroA.z);
+    } else {
+      heroPos = this.focusAnchor.clone();
     }
+
+    // Keep cameraSideSign aligned with the hero player's X side (with deadzone to avoid center-line flip)
+    if (Math.abs(heroPos.x) > 0.35) {
+      this.cameraSideSign = heroPos.x >= 0 ? -1 : 1;
+    }
+
+    const clampedShuttle = new THREE.Vector3(
+      shuttlePos.x,
+      THREE.MathUtils.clamp(shuttlePos.y, 0.45, 1.85),
+      shuttlePos.z
+    );
+    const focus = heroPos.clone().lerp(clampedShuttle, 0.24);
 
     const progress = THREE.MathUtils.clamp(
       (this.playTime - this.startT) / Math.max(0.05, this.endT - this.startT),

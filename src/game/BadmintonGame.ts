@@ -785,10 +785,10 @@ export class BadmintonGame {
     const isTumblingNet = faceContact.isUnderhand && (shotType === 'net' || shotType === 'drop');
     this.shuttlePhysics.launch(origin, vel, actor.team, shotType, faceContact.sliceFactor, isTumblingNet);
     if (this.phase !== 'menu' && !this.stats) {
-      if (isBlackFlash) this.replay.markHighlight('black_flash', origin);
-      else if (isDive) this.replay.markHighlight('dive', origin);
-      else if (isJumpSmash) this.replay.markHighlight('jump_smash', origin);
-      else if (shotType === 'smash' && quality === 'perfect') this.replay.markHighlight('smash', origin);
+      if (isBlackFlash) this.replay.markHighlight('black_flash', origin, actor.id);
+      else if (isDive) this.replay.markHighlight('dive', origin, actor.id);
+      else if (isJumpSmash) this.replay.markHighlight('jump_smash', origin, actor.id);
+      else if (shotType === 'smash' && quality === 'perfect') this.replay.markHighlight('smash', origin, actor.id);
     }
     this.shuttleVisuals.spawnHitShockwave(
       origin,
