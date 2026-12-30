@@ -5,6 +5,12 @@ import { ShuttlePhysics } from '../engine/ShuttlePhysics';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
 import { MoveLimits, timeToCover } from '../engine/MovementModel';
 import { motionOn } from '../characters/MotionConfig';
+import {
+  ContactMotionKind,
+  contactMotionTravel,
+  makeContactMotion,
+  overheadArrivalLead,
+} from '../characters/ContactMotion';
 
 /** A stroke the AI commits to ahead of contact (the swing starts `lead` seconds before contactT) */
 export interface PlannedStroke {
@@ -42,6 +48,11 @@ export interface AIDecision {
   aimZ: number;
   isJumpSmash: boolean;
   wantsDive: boolean;
+  /**
+   * N2: contact-anchored pelvis profile for the last part of the approach. The move target is then
+   * the profile START (stance minus the profile travel); the body ends at (stopX, stopZ).
+   */
+  n2?: { kind: ContactMotionKind; lead: number; dirX: number; dirZ: number; stopX: number; stopZ: number };
 }
 
 interface DifficultyProfile {
@@ -339,9 +350,44 @@ export class BadmintonAI {
       // Hitting stance: stand so the contact sits at the racket-side reach (forehand to the right,
       // overheads slightly in front & to the racket side) instead of running onto the shuttle itself.
       const stance = this.computeStance(actor, plan.point, signZ);
+      let n2: AIDecision['n2'];
+      let tgtX = stance.x;
+      let tgtZ = stance.z;
+      if (motionOn('n2')) {
+        // N2: arrive "just in time": the move target is the start of the contact-anchored pelvis
+        // profile (behind the stance), the profile itself carries the body through contact
+        const jump = plan.shot?.isJumpSmash ?? false;
+        const isOh = plan.point.y >= 1.8 && !jump;
+        const isLunge = Math.abs(plan.point.z) < 2.9 && plan.point.y < 1.3;
+        if (isOh || isLunge) {
+          let dirX = 0;
+          let dirZ = -signZ; // toward the net
+          let lead = 0;
+          if (isOh) {
+            const smp = pred.samples.length
+              ? pred.samples.reduce((a, b) => (Math.abs(b.t - plan.t) < Math.abs(a.t - plan.t) ? b : a))
+              : undefined;
+            lead = overheadArrivalLead(plan.point.y, smp?.hSpeed ?? 6);
+          } else {
+            const ex = stance.x - actor.pos.x;
+            const ez = stance.z - actor.pos.z;
+            const el = Math.hypot(ex, ez);
+            if (el > 0.05) {
+              dirX = ex / el;
+              dirZ = ez / el;
+            }
+          }
+          const kind: ContactMotionKind = isOh ? 'oh' : 'lunge';
+          const travel = contactMotionTravel(makeContactMotion(kind, lead));
+          tgtX = stance.x - dirX * travel;
+          tgtZ = stance.z - dirZ * travel;
+          n2 = { kind, lead, dirX, dirZ, stopX: stance.x, stopZ: stance.z };
+        }
+      }
       return {
-        moveTargetX: THREE.MathUtils.clamp(stance.x, -halfW - 0.5, halfW + 0.5),
-        moveTargetZ: stance.z,
+        moveTargetX: THREE.MathUtils.clamp(tgtX, -halfW - 0.5, halfW + 0.5),
+        moveTargetZ: tgtZ,
+        n2,
         beginStroke,
         contactT: plan.t,
         contactPos: plan.point,
