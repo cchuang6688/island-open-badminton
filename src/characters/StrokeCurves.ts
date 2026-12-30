@@ -336,7 +336,10 @@ function roundHeadTable(smash: boolean): StrokeTable {
       rShX: seq(
         K(start, -1.9),
         K(-0.24, -2.42),
-        smash ? pulse(-2.92, -0.62, 0.005, 11, 0.105, 0.33333) : pulse(-2.92, -1.0, 0.005, 10, 0.11, 0.33637)
+        // peak just before contact with explosive (1/3) braking, as the standard overhead: the old +5 ms
+        // peak with linear braking left the follow-through within 3% of the swing peak, and the contact
+        // IK onset pushed it over (follow-through faster than the swing on round-the-head strokes)
+        smash ? pulse(-2.92, -0.62, -0.012, 11, 0.105, 0.33333, 1 / 3) : pulse(-2.92, -1.0, -0.012, 10, 0.11, 0.33637, 1 / 3)
       ),
       // Relative to the bent thorax the arm keeps the standard overhead abduction: the side bend
       // alone carries the racket over the head to above the left shoulder
@@ -901,8 +904,10 @@ export class PoseInertializer {
 
   /** Mark a transition: the next update() captures the offset to the new target and blends it out over `duration` s */
   requestTransition(duration: number): void {
+    // several requests in one frame (state change + contact face change): the longest blend wins
+    const d = Math.max(MIN_BLEND, duration);
+    this.pendingDuration = this.pending ? Math.max(this.pendingDuration, d) : d;
     this.pending = true;
-    this.pendingDuration = Math.max(MIN_BLEND, duration);
   }
 
   /**

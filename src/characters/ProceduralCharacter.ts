@@ -1271,11 +1271,14 @@ export class ProceduralCharacter {
       stepping: f.stepping,
       dragging: f.dragging,
       locked: planted && !f.stepping && !f.dragging,
+      resid: f.resid,
     });
     return {
       state: this.animState as AnimState,
       animTimer: this.animTimer,
       tRelToContact: STROKE_TIMING[this.animState] ? this.animTimer - this.strokeContactTime : null,
+      pattern: this.footPattern !== null,
+      legIkBlend: this.legIkBlend,
       facingYaw: this.facingYaw,
       pose,
       pelvis: wp(this.bodyPivot),
@@ -1655,7 +1658,22 @@ export class ProceduralCharacter {
     this.swingTrailActive = true;
     this.swingTrailColor.setHex(isBlackFlash && (res.state === 'jump_smash' || res.state === 'swing_smash') ? 0xf43f5e : res.trail);
     if (res.state === 'jump_smash' || res.state === 'swing_smash') this.pendingDust = 'jump';
+    const prevAim = this.strokeAimYawRad;
+    const prevPitch = this.strokeFacePitchRad;
     this.applyStrokeFace(faceContact);
+    if (
+      syncedSchedule &&
+      motionOn('m1') &&
+      motionOn('m2') &&
+      this.poseInz &&
+      this.poseInzLive &&
+      (Math.abs(this.strokeAimYawRad - prevAim) > 1e-4 || Math.abs(this.strokeFacePitchRad - prevPitch) > 1e-4)
+    ) {
+      // The real racket face at contact differs from the one the stroke was scheduled with: the curve
+      // offsets (aim / face, net-lunge rElY mirror) would change in one frame (up to 0.6 rad rElY pops),
+      // so blend into the new face
+      this.poseInz.requestTransition(0.12);
+    }
 
     if (contactWorldPos) {
       this.ikTargetWorld.copy(contactWorldPos);
@@ -2310,6 +2328,36 @@ export class ProceduralCharacter {
         this.startFootStep(this.leftFoot, lIdeal, stepDur, liftH);
       } else if (rightReady && (rErr > triggerDist || rOut)) {
         this.startFootStep(this.rightFoot, rIdeal, stepDur, liftH);
+      }
+    }
+
+    // M3 catch-up step: a planted foot the leg can no longer reach (body ran / turned past it) skated
+    // along with the hip wherever the reactive stepping above is off (footwork patterns, overhead lock,
+    // split step) -- ~80% of the planted-foot slide. Step it under the body instead. Not the lunge feet
+    // (lead foot stays planted, the rear foot is dragged) and not during a scissor swap.
+    if (m3 && !this.scissorInFlight && !(isLungeState && this.lungeRecoilTimer <= 0)) {
+      const freeRun = !this.footPattern && !isOverheadLock && this.animState !== 'split_step';
+      const pat = this.footPattern;
+      const plannedSoon = (side: 'L' | 'R'): boolean => {
+        if (!pat) return false;
+        for (let i = this.patternNextStep; i < pat.steps.length; i++) {
+          const st = pat.steps[i];
+          if (st.start - this.patternClock > 0.1) break;
+          if (st.foot === side) return true;
+        }
+        return false;
+      };
+      if (!freeRun) {
+        for (const [f, other, ideal, side] of [
+          [this.leftFoot, this.rightFoot, lIdeal, 'L'],
+          [this.rightFoot, this.leftFoot, rIdeal, 'R'],
+        ] as const) {
+          if (f.stepping || f.resid <= 0.015) continue;
+          if (other.stepping && other.progress < 0.6) continue;
+          if (plannedSoon(side)) continue;
+          this.startFootStep(f, ideal, 0.13, 0.06);
+          break;
+        }
       }
     }
 

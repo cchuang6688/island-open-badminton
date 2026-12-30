@@ -226,6 +226,8 @@ export class MotionRecorder {
   private ankleSlide = 0;
   private anchorDrift = 0;
   private maxSlidePerLock = 0;
+  /** debug: locked-ankle slide by cause | pattern | state */
+  private slideBy = new Map<string, number>();
   private maxIkErr = 0;
   private lockedTime = 0;
   private pelvisTravel = 0;
@@ -313,6 +315,7 @@ export class MotionRecorder {
     this.ankleSlide = 0;
     this.anchorDrift = 0;
     this.maxSlidePerLock = 0;
+    this.slideBy.clear();
     this.maxIkErr = 0;
     this.lockedTime = 0;
     this.pelvisTravel = 0;
@@ -597,6 +600,13 @@ export class MotionRecorder {
       if (locked && ft.prevLocked && ft.prevAnkle && ft.prevAnchor) {
         const slide = Math.hypot(ankle.x - ft.prevAnkle.x, ankle.z - ft.prevAnkle.z);
         this.ankleSlide += slide;
+        {
+          const pr = probe as unknown as { pattern?: boolean; legIkBlend?: number };
+          const resid = Number((f as { resid?: number }).resid ?? 0);
+          const cause = resid > 0.012 ? 'outOfReach' : Number(pr.legIkBlend ?? 1) < 0.98 ? 'ikBlend' : 'inReach';
+          const key = `${cause}|${pr.pattern ? 'pattern' : 'free'}|${probe.state}`;
+          this.slideBy.set(key, (this.slideBy.get(key) ?? 0) + slide);
+        }
         ft.lockSlide += slide;
         this.anchorDrift += Math.hypot(anchor.x - ft.prevAnchor.x, anchor.z - ft.prevAnchor.z);
         this.lockedTime += dt;
@@ -1029,6 +1039,7 @@ export class MotionRecorder {
           dragM: r3(this.dragSlide, 3),
           dragPerMeter: r3(this.pelvisTravel > 0.5 ? this.dragSlide / this.pelvisTravel : null, 5),
           anchorDriftPerMeter: r3(this.pelvisTravel > 0.5 ? this.anchorDrift / this.pelvisTravel : null, 5),
+          slideBy: Object.fromEntries([...this.slideBy.entries()].sort((a, b) => b[1] - a[1]).slice(0, 16).map(([k, v]) => [k, r3(v, 3)])),
         },
         lungeStanceS: {
           n: this.lungeStance.length,
