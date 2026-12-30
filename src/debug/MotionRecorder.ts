@@ -154,6 +154,11 @@ interface FootTrack {
   prevAnchor: XYZ | null;
   lockStartT: number;
   lockSlide: number;
+  /** N4 diagnostics: state at the lock start, largest resid, slide per cause|state within this plant */
+  lockState0?: string;
+  lockMaxResid?: number;
+  lockBy?: Record<string, number>;
+  lockTrace?: number[][];
 }
 
 interface StartTrack {
@@ -336,6 +341,12 @@ export class MotionRecorder {
   private maxSlidePerLock = 0;
   /** debug: locked-ankle slide by cause | pattern | state */
   private slideBy = new Map<string, number>();
+  /** N4 diagnostics: plants that slid > 5 cm (count, slide by cause|state, worst few) */
+  private bigPlantN = 0;
+  private plantN = 0;
+  private bigPlantSlide = 0;
+  private bigPlantBy = new Map<string, number>();
+  private bigPlants: Array<Record<string, unknown>> = [];
   private maxIkErr = 0;
   private lockedTime = 0;
   private pelvisTravel = 0;
@@ -443,6 +454,11 @@ export class MotionRecorder {
     this.anchorDrift = 0;
     this.maxSlidePerLock = 0;
     this.slideBy.clear();
+    this.bigPlantN = 0;
+    this.plantN = 0;
+    this.bigPlantSlide = 0;
+    this.bigPlantBy.clear();
+    this.bigPlants = [];
     this.maxIkErr = 0;
     this.lockedTime = 0;
     this.pelvisTravel = 0;
@@ -832,8 +848,26 @@ export class MotionRecorder {
           const cause = resid > 0.012 ? 'outOfReach' : Number(pr.legIkBlend ?? 1) < 0.98 ? 'ikBlend' : 'inReach';
           const key = `${cause}|${pr.pattern ? 'pattern' : 'free'}|${probe.state}`;
           this.slideBy.set(key, (this.slideBy.get(key) ?? 0) + slide);
+          ft.lockBy = ft.lockBy ?? {};
+          ft.lockBy[key] = (ft.lockBy[key] ?? 0) + slide;
+          ft.lockMaxResid = Math.max(ft.lockMaxResid ?? 0, resid);
         }
         ft.lockSlide += slide;
+        if (ft.lockTrace && ft.lockTrace.length < 300) {
+          const pv = probe.pelvis as unknown as XYZ;
+          const other = side === 'l' ? probe.feet.r : probe.feet.l;
+          ft.lockTrace.push([
+            Math.round((t - ft.lockStartT) * 1000),
+            Math.round(Number((f as { resid?: number }).resid ?? 0) * 1000),
+            Math.round(Math.hypot(pv.x - anchor.x, pv.z - anchor.z) * 1000),
+            Math.round(Math.hypot(Number(probe.vel.x), Number(probe.vel.z)) * 100) / 100,
+            Math.round(Number(pv.y) * 1000),
+            other.stepping ? 1 : 0,
+            Math.round(slide * 10000) / 10,
+            Number((f as { ikClamp?: number }).ikClamp ?? 0),
+            ['run', 'idle', 'split_step', 'swing_net_touch', 'swing_underhand_lunge', 'prep_lunge', 'swing_overhead', 'swing_forehand', 'swing_backhand'].indexOf(String(probe.state)),
+          ]);
+        }
         this.anchorDrift += Math.hypot(anchor.x - ft.prevAnchor.x, anchor.z - ft.prevAnchor.z);
         this.lockedTime += dt;
         const ikErr = Math.hypot(ankle.x - anchor.x, ankle.z - anchor.z);
@@ -844,6 +878,10 @@ export class MotionRecorder {
       if (locked && !ft.prevLocked) {
         ft.lockStartT = t;
         ft.lockSlide = 0;
+        ft.lockState0 = `${side}:${probe.state}${(probe as unknown as { pattern?: boolean }).pattern ? '/pat' : ''}`;
+        ft.lockMaxResid = 0;
+        ft.lockBy = {};
+        ft.lockTrace = [];
         this.onTouchdown(tr, t);
         if (side === 'r' && tr.lunge && tr.lunge.lockStart == null && t - tr.lunge.contactT < 0.3) {
           tr.lunge.lockStart = t;
@@ -862,6 +900,21 @@ export class MotionRecorder {
           tr.split = null;
         }
         this.maxSlidePerLock = Math.max(this.maxSlidePerLock, ft.lockSlide);
+        this.plantN += 1;
+        if (ft.lockSlide > 0.05) {
+          this.bigPlantN += 1;
+          this.bigPlantSlide += ft.lockSlide;
+          for (const [k, v] of Object.entries(ft.lockBy ?? {})) this.bigPlantBy.set(k, (this.bigPlantBy.get(k) ?? 0) + v);
+          this.bigPlants.push({
+            t: Math.round(t * 1000) / 1000,
+            start: ft.lockState0,
+            end: probe.state,
+            dur: Math.round((t - ft.lockStartT) * 1000) / 1000,
+            slide: Math.round(ft.lockSlide * 1000) / 1000,
+            maxResid: Math.round((ft.lockMaxResid ?? 0) * 1000) / 1000,
+            trace: ft.lockTrace,
+          });
+        }
         if (side === 'r' && tr.lunge) {
           if (tr.lunge.lockStart != null && t > tr.lunge.contactT) {
             this.lungeStance.push(t - tr.lunge.lockStart);
@@ -1594,6 +1647,11 @@ export class MotionRecorder {
           dragM: r3(this.dragSlide, 3),
           dragPerMeter: r3(this.pelvisTravel > 0.5 ? this.dragSlide / this.pelvisTravel : null, 5),
           anchorDriftPerMeter: r3(this.pelvisTravel > 0.5 ? this.anchorDrift / this.pelvisTravel : null, 5),
+          plants: this.plantN,
+          plantsOver5cm: this.bigPlantN,
+          slideInPlantsOver5cmM: r3(this.bigPlantSlide, 3),
+          over5cmBy: Object.fromEntries([...this.bigPlantBy.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => [k, r3(v, 3)])),
+          worstPlants: [...this.bigPlants].sort((a, b) => Number(b.slide) - Number(a.slide)).slice(0, 12).map((w, i) => (i < 4 ? w : { ...w, trace: undefined })),
           slideBy: Object.fromEntries([...this.slideBy.entries()].sort((a, b) => b[1] - a[1]).slice(0, 16).map(([k, v]) => [k, r3(v, 3)])),
         },
         lungeStanceS: {
