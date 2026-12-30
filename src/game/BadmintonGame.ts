@@ -1433,7 +1433,13 @@ export class BadmintonGame {
         desiredVx = actor.lungeRecoilDir.x * LUNGE_RECOIL_SPEED * 0.7 + desiredVx * 0.35;
         desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
       }
-      stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
+      // M10: jump-smash flight keeps its velocity, the landing absorption brakes
+      const landPhase = actor.getLandingHoldPhase();
+      if (landPhase === 2) {
+        desiredVx = 0;
+        desiredVz = 0;
+      }
+      if (landPhase !== 1) stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
     }
@@ -1619,11 +1625,14 @@ export class BadmintonGame {
     }
     const ttc = sh.contactT - shuttle.flightTime;
     if (!sh.began) {
-      const lead = actor.getLeadTimeFor(sh.shotType, sh.isBackhand, sh.isJumpSmash, sh.isUnderhand);
+      const pred = shuttle.prediction;
+      const smp = pred?.samples.length
+        ? pred.samples.reduce((a, b) => (Math.abs(b.t - sh.contactT) < Math.abs(a.t - sh.contactT) ? b : a))
+        : undefined;
+      // M10: the contact height picks round-the-head (forehand overhead timing) on the backhand side
+      const lead = actor.getLeadTimeFor(sh.shotType, sh.isBackhand, sh.isJumpSmash, sh.isUnderhand, smp?.y);
       if (ttc <= lead) {
         sh.began = true;
-        const pred = shuttle.prediction;
-        const smp = pred?.samples.reduce((a, b) => (Math.abs(b.t - sh.contactT) < Math.abs(a.t - sh.contactT) ? b : a));
         actor.beginStroke({
           shotType: sh.shotType,
           isBackhand: sh.isBackhand,
@@ -2113,7 +2122,9 @@ export class BadmintonGame {
       const dz = decision.moveTargetZ - actor.pos.z;
       const dist = Math.hypot(dx, dz);
       // M3: hold the net lunge (absorption) until the recovery push may start
-      const lungeHold = m3 && actor.isInLungeHold();
+      // M10: no steering in the air after a jump smash, brake through the landing absorption
+      const landPhase = actor.getLandingHoldPhase();
+      const lungeHold = (m3 && actor.isInLungeHold()) || landPhase === 2;
       const sp = dist > 0.08 && !lungeHold ? approachSpeed(dist, limits) : 0;
       let desiredVx = dist > 0.08 ? (dx / dist) * sp : 0;
       let desiredVz = dist > 0.08 ? (dz / dist) * sp : 0;
@@ -2124,7 +2135,7 @@ export class BadmintonGame {
         desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
       }
 
-      stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
+      if (landPhase !== 1) stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
     }

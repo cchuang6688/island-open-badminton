@@ -37,6 +37,9 @@ export type AnimState =
 
 export type FootDustType = 'none' | 'step' | 'brake' | 'lunge' | 'jump';
 
+/** M10: stroke variant ('round_head' = round-the-head forehand overhead on the backhand side) */
+type StrokeVariant = 'std' | 'round_head';
+
 interface JointPose {
   bodyY: number;
   bodyPitch: number;
@@ -130,6 +133,49 @@ function strokeSweep(tRel: number, fwd: number): number {
 const M5_YAW_LIMIT = (80 * Math.PI) / 180;
 const M5_PITCH_LIMIT = (60 * Math.PI) / 180;
 const _m5v = new THREE.Vector3();
+
+/** M10: backhand-side contacts at least this x stature high are played round-the-head */
+const ROUND_HEAD_MIN_HEIGHT = 1.08;
+/** M10 (realism P4): knee / hip absorption after a jump-smash landing before recovery starts (s) */
+const JUMP_LAND_BUFFER = 0.13;
+/** M10 (realism S7): racket rotation about the handle for the backhand (thumb) grip (rad, ~24 deg) */
+const GRIP_BACKHAND_ROT = 0.42;
+/** M10 contact IK: half-width of the bell around contact (s, male timing) */
+const IK10_HALF = 0.11;
+/** M10 contact IK: the elbow only covers the last few cm (m) */
+const IK10_ELBOW_MAX = 0.03;
+const _ikV1 = new THREE.Vector3();
+const _ikV2 = new THREE.Vector3();
+const _ikV3 = new THREE.Vector3();
+const _ikV4 = new THREE.Vector3();
+const _ikQ1 = new THREE.Quaternion();
+const _ikQ2 = new THREE.Quaternion();
+const _UNIT = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
+
+/**
+ * World axis about which changing `obj.rotation[comp]` rotates the joint (three.js Euler: the
+ * matrix is R_order[0] * R_order[1] * R_order[2], so outer components act about parent axes).
+ */
+function eulerAxisWorld(obj: THREE.Object3D, comp: 'x' | 'y' | 'z', out: THREE.Vector3): THREE.Vector3 {
+  const q = obj.parent ? obj.parent.getWorldQuaternion(_ikQ1) : _ikQ1.identity();
+  for (const ch of obj.rotation.order.toLowerCase() as string) {
+    if (ch === comp) break;
+    const c = ch as 'x' | 'y' | 'z';
+    q.multiply(_ikQ2.setFromAxisAngle(_UNIT[c], obj.rotation[c]));
+  }
+  return out.copy(_UNIT[comp]).applyQuaternion(q).normalize();
+}
+
+/** Signed rotation (rad) about unit axis `a` through `o` that best moves point `p` toward `t` */
+function ccdAngle(a: THREE.Vector3, o: THREE.Vector3, p: THREE.Vector3, t: THREE.Vector3): number {
+  const vp = _ikV3.subVectors(p, o);
+  const vt = _ikV4.subVectors(t, o);
+  vp.addScaledVector(a, -vp.dot(a));
+  vt.addScaledVector(a, -vt.dot(a));
+  if (vp.lengthSq() < 1e-8 || vt.lengthSq() < 1e-8) return 0;
+  const cross = vp.clone().cross(vt);
+  return Math.atan2(a.dot(cross), vp.dot(vt));
+}
 
 function easeOutCubic(t: number): number {
   const x = THREE.MathUtils.clamp(t, 0, 1);
@@ -297,6 +343,24 @@ export class ProceduralCharacter {
   /** Non-racket hand pointing at the shuttle during the overhead prep / coil */
   private pointW = 0;
 
+  // M10: grip state (0 = forehand grip, 1 = backhand thumb grip), racket holder inside the hand
+  private gripBlend = 0;
+  private gripApplied = 0;
+  private racketHolder: THREE.Group | null = null;
+  // M10: contact IK as an additive, velocity-preserving correction (solved for the contact pose)
+  private ik10 = {
+    init: false,
+    ramp: 0,
+    torsoRoll: 0,
+    torsoPitch: 0,
+    shX: 0,
+    shZ: 0,
+    wrX: 0,
+    wrZ: 0,
+    elX: 0,
+    residual: 0,
+  };
+
   private currentPose: JointPose;
   /** M1: time stretch of the stroke curves (women's forward swing ~15% slower) */
   private strokeCurveScale = 1;
@@ -363,6 +427,8 @@ export class ProceduralCharacter {
   private avatarActive = false;
   /** Shot type of the current stroke (picks the clear / drop / ... clip variant) */
   private strokeShot: ShotType | null = null;
+  /** M10: variant of the current stroke ('round_head' = round-the-head overhead on the backhand side) */
+  private strokeVariant: StrokeVariant = 'std';
 
   constructor(id: string, team: TeamSide, slotIndex: 0 | 1, palette: CharacterPalette) {
     this.id = id;
@@ -886,6 +952,7 @@ export class ProceduralCharacter {
 
     const holder = new THREE.Group();
     holder.rotation.x = -0.35;
+    this.racketHolder = holder;
 
     const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.017, 0.17, 10), gripMat);
     grip.position.y = -0.05;
@@ -970,7 +1037,7 @@ export class ProceduralCharacter {
       case 'swing_smash':
         return 'rear';
       case 'jump_smash':
-        return tRel > this.jumpRise + 0.04 ? 'rear' : null;
+        return tRel > this.jumpRise + (motionOn('m10') ? JUMP_LAND_BUFFER : 0.04) ? 'rear' : null;
       case 'swing_forehand':
       case 'swing_backhand':
         return 'side';
@@ -983,6 +1050,18 @@ export class ProceduralCharacter {
   public isInLungeHold(): boolean {
     if (this.animState !== 'swing_net_touch' && this.animState !== 'swing_underhand_lunge') return false;
     return this.animTimer - this.strokeContactTime < 0.16;
+  }
+
+  /**
+   * M10 (realism P4): 1 = airborne after the jump-smash contact (no steering: keep the take-off
+   * velocity), 2 = landing absorption (brake, recovery may not start yet), 0 = free.
+   */
+  public getLandingHoldPhase(): 0 | 1 | 2 {
+    if (!motionOn('m10') || this.animState !== 'jump_smash') return 0;
+    const tRel = this.animTimer - this.strokeContactTime;
+    if (tRel <= 0) return 0;
+    if (tRel < this.jumpRise) return 1;
+    return tRel < this.jumpRise + JUMP_LAND_BUFFER ? 2 : 0;
   }
 
   /** M3: seconds spent in the current net-lunge stance since the heel strike */
@@ -1225,6 +1304,10 @@ export class ProceduralCharacter {
     }
     if (STROKE_TIMING[this.animState]) {
       // Locked from the coil until just after contact, then free to flow into recovery footwork
+      // M10 (P4): a jump smash stays locked through the flight and the landing absorption
+      if (this.animState === 'jump_smash' && motionOn('m10')) {
+        return this.animTimer < this.strokeContactTime + this.jumpRise + JUMP_LAND_BUFFER;
+      }
       return this.animTimer < this.strokeContactTime + 0.12;
     }
     return this.animTimer < this.animDuration * 0.72;
@@ -1315,30 +1398,73 @@ export class ProceduralCharacter {
     return true;
   }
 
+  /**
+   * M10 (realism S6): a high contact on the backhand side is played round-the-head (forehand
+   * overhead, racket behind the head, trunk bent to the left) instead of a high backhand.
+   * Needs the contact height: without it (callers that do not know it) the legacy choice stays.
+   */
+  private wantsRoundHead(shotType: ShotType, isBackhand: boolean, isUnderhand: boolean, contactY?: number): boolean {
+    if (!motionOn('m10') || !isBackhand || isUnderhand || contactY === undefined) return false;
+    if (shotType !== 'smash' && shotType !== 'clear' && shotType !== 'drop') return false;
+    return contactY >= this.getStature() * ROUND_HEAD_MIN_HEIGHT;
+  }
+
   /** Pick the stroke animation for a shot (shared by scheduled and immediate swings) */
   private resolveStrokeState(
     shotType: ShotType,
     isBackhand: boolean,
     isJumpSmash: boolean,
-    isUnderhand: boolean
-  ): { state: AnimState; trail: number; dust: FootDustType } {
-    if (isJumpSmash && !isUnderhand) return { state: 'jump_smash', trail: 0xfef9c3, dust: 'jump' };
-    if (shotType === 'serve') return { state: 'swing_serve', trail: 0xffffff, dust: 'none' };
+    isUnderhand: boolean,
+    contactY?: number
+  ): { state: AnimState; trail: number; dust: FootDustType; variant: StrokeVariant } {
+    if (isJumpSmash && !isUnderhand) return { state: 'jump_smash', trail: 0xfef9c3, dust: 'jump', variant: 'std' };
+    if (shotType === 'serve') return { state: 'swing_serve', trail: 0xffffff, dust: 'none', variant: 'std' };
     if (isUnderhand) {
       return shotType === 'net' || shotType === 'drop'
-        ? { state: 'swing_net_touch', trail: 0xf8fafc, dust: 'lunge' }
-        : { state: 'swing_underhand_lunge', trail: 0xffffff, dust: 'lunge' };
+        ? { state: 'swing_net_touch', trail: 0xf8fafc, dust: 'lunge', variant: 'std' }
+        : { state: 'swing_underhand_lunge', trail: 0xffffff, dust: 'lunge', variant: 'std' };
     }
-    if (shotType === 'smash') return { state: 'swing_smash', trail: 0xffffff, dust: 'jump' };
+    const variant: StrokeVariant = this.wantsRoundHead(shotType, isBackhand, isUnderhand, contactY) ? 'round_head' : 'std';
+    if (shotType === 'smash') return { state: 'swing_smash', trail: 0xffffff, dust: 'jump', variant };
     if (shotType === 'clear' || shotType === 'drop') {
-      return { state: isBackhand ? 'swing_backhand' : 'swing_overhead', trail: 0xffffff, dust: 'none' };
+      // Round-the-head is a forehand overhead: swing_overhead timing (contact 0.46 s) for the AI lead
+      return {
+        state: isBackhand && variant === 'std' ? 'swing_backhand' : 'swing_overhead',
+        trail: 0xffffff,
+        dust: 'none',
+        variant,
+      };
     }
-    return { state: isBackhand ? 'swing_backhand' : 'swing_forehand', trail: 0xffffff, dust: 'brake' };
+    return { state: isBackhand ? 'swing_backhand' : 'swing_forehand', trail: 0xffffff, dust: 'brake', variant: 'std' };
   }
 
-  /** Lead time (s) the stroke for this shot needs before contact */
-  public getLeadTimeFor(shotType: ShotType, isBackhand: boolean, isJumpSmash: boolean, isUnderhand: boolean): number {
-    return getStrokeLeadTime(this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand).state);
+  /**
+   * Lead time (s) the stroke for this shot needs before contact. `contactY` (contact height, m)
+   * lets M10 pick the round-the-head variant (its timing is swing_overhead's).
+   */
+  public getLeadTimeFor(
+    shotType: ShotType,
+    isBackhand: boolean,
+    isJumpSmash: boolean,
+    isUnderhand: boolean,
+    contactY?: number
+  ): number {
+    return getStrokeLeadTime(this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand, contactY).state);
+  }
+
+  /** M10: the current overhead is played round-the-head */
+  private isRoundHead(): boolean {
+    return (
+      this.strokeVariant === 'round_head' &&
+      motionOn('m10') &&
+      (this.animState === 'swing_overhead' || this.animState === 'swing_smash')
+    );
+  }
+
+  /** Curve table of the current stroke (M10 variants map onto their own tables) */
+  private curveKind(): StrokeKind {
+    if (this.isRoundHead()) return this.animState === 'swing_smash' ? 'swing_round_head_smash' : 'swing_round_head';
+    return this.animState as StrokeKind;
   }
 
   private applyStrokeFace(faceContact?: RacketFaceContact): void {
@@ -1350,10 +1476,13 @@ export class ProceduralCharacter {
       : 0;
   }
 
-  private startStrokeAnim(state: AnimState, isBackhand: boolean): void {
+  private startStrokeAnim(state: AnimState, isBackhand: boolean, variant: StrokeVariant = 'std'): void {
     const tm = STROKE_TIMING[state]!;
     const femaleSlow = this.palette.gender === 'F' ? 1.1 : 1.0;
     this.animState = state;
+    this.strokeVariant = variant;
+    this.ik10.init = false;
+    this.ik10.ramp = 0;
     this.animDuration = tm.duration;
     this.strokeContactTime = tm.contact;
     this.strokeFwd = tm.fwd * femaleSlow;
@@ -1381,8 +1510,14 @@ export class ProceduralCharacter {
     faceContact?: RacketFaceContact;
     contactWorldPos?: THREE.Vector3;
   }): void {
-    const res = this.resolveStrokeState(opts.shotType, opts.isBackhand, opts.isJumpSmash, opts.isUnderhand);
-    this.startStrokeAnim(res.state, opts.isBackhand);
+    const res = this.resolveStrokeState(
+      opts.shotType,
+      opts.isBackhand,
+      opts.isJumpSmash,
+      opts.isUnderhand,
+      opts.contactWorldPos?.y
+    );
+    this.startStrokeAnim(res.state, opts.isBackhand, res.variant);
     this.strokeShot = opts.shotType;
     this.animTimer = Math.max(0, this.strokeContactTime - Math.max(0, opts.timeToContact));
     this.strokeScheduled = true;
@@ -1428,7 +1563,7 @@ export class ProceduralCharacter {
     this.hitCooldown = 0.25;
     this.strokeShot = shotType;
     const isUnderhand = faceContact ? faceContact.isUnderhand : contactY < 1.28;
-    const res = this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand);
+    const res = this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand, contactY);
 
     const syncedSchedule =
       this.strokeScheduled &&
@@ -1440,7 +1575,7 @@ export class ProceduralCharacter {
 
     if (!syncedSchedule) {
       // Unscheduled (late reflex / fallback): enter the stroke just before contact so the whip still reads
-      this.startStrokeAnim(res.state, isBackhand);
+      this.startStrokeAnim(res.state, isBackhand, res.variant);
       this.animTimer = Math.max(0, this.strokeContactTime - this.strokeFwd * 0.35);
       this.swingSamples.length = 0;
       if (res.dust !== 'none') this.pendingDust = res.dust;
@@ -1837,18 +1972,25 @@ export class ProceduralCharacter {
 
     this.syncTransform();
 
-    if (motionOn('m5')) this.applyLookAtM5(dt);
-    else this.lookInit = false;
-
     if (this.strokeIkActive && STROKE_TIMING[this.animState]) {
       // Reach for the shuttle in a narrow window centred on contact
       const tRel = this.animTimer - this.strokeContactTime;
-      const w = THREE.MathUtils.clamp(1 - Math.abs(tRel) / 0.1, 0, 1);
-      if (w > 0) this.applyRacketContactIK(w);
-      if (tRel > 0.1) this.strokeIkActive = false;
+      if (motionOn('m10') && motionOn('m1')) {
+        // M10: additive bell-weighted correction that keeps the curves' velocity profile
+        this.applyContactIKM10(tRel, dt);
+        if (tRel > IK10_HALF * this.strokeCurveScale) this.strokeIkActive = false;
+      } else {
+        const w = THREE.MathUtils.clamp(1 - Math.abs(tRel) / 0.1, 0, 1);
+        if (w > 0) this.applyRacketContactIK(w);
+        if (tRel > 0.1) this.strokeIkActive = false;
+      }
     } else if (this.ikTimer > 0) {
       this.applyRacketContactIK(this.ikTimer / this.ikMaxDuration);
     }
+
+    if (motionOn('m5')) this.applyLookAtM5(dt);
+    else this.lookInit = false;
+    this.updateGripM10(dt);
 
     // Apply Dual-Leg Analytical 2-Bone Leg IK + World-Space Foot-Lock (ZERO ice-skating!)
     const steppedFoot = this.updateFootLockIK(dt, horizSpeed);
@@ -2329,6 +2471,155 @@ export class ProceduralCharacter {
     }
   }
 
+  /**
+   * M10 (realism S7): forehand grip vs backhand (thumb) grip. The racket turns ~24 deg about the
+   * handle inside the hand (and the skinned thumb moves onto the back bevel) while a backhand is
+   * prepared; the grip never changes in the last 80 ms before / 100 ms after contact.
+   */
+  private updateGripM10(dt: number): void {
+    const on = motionOn('m10');
+    let target = 0;
+    if (on) {
+      const st = this.animState;
+      const tRel = this.animTimer - this.strokeContactTime;
+      const lungeBh = this.lungeSide < 0;
+      const backhandStroke =
+        st === 'swing_backhand' || ((st === 'swing_net_touch' || st === 'swing_underhand_lunge') && lungeBh);
+      const backhandPrep =
+        st === 'prep_backhand' ||
+        (st === 'prep_lunge' && lungeBh) ||
+        (st === 'run' && this.upperPrepBlend > 0.2 && (this.upperPrep === 'backhand' || (this.upperPrep === 'lunge' && lungeBh)));
+      target = backhandPrep || (backhandStroke && tRel < 0.2) ? 1 : 0;
+      if (STROKE_TIMING[st] && tRel > -0.08 && tRel < 0.1) target = this.gripBlend; // hold through contact
+    }
+    this.gripBlend += (target - this.gripBlend) * (1 - Math.exp(-dt / 0.06));
+    if (Math.abs(this.gripBlend - target) < 1e-4) this.gripBlend = target;
+    if (this.gripBlend === this.gripApplied) return;
+    this.gripApplied = this.gripBlend;
+    if (this.racketHolder) this.racketHolder.rotation.y = GRIP_BACKHAND_ROT * this.gripBlend;
+    this.avatar?.setGripBlend(this.gripBlend);
+  }
+
+  /**
+   * M10 contact IK. The M1 curves already bring the racket close to the shuttle; this adds the
+   * remaining correction as an additive offset  delta * bell(tRel)  (bell = cos^2, 1 at contact
+   * with zero slope), so every curve channel keeps its velocity profile (shoulder IR / elbow
+   * extension peaks are not flattened). The correction is solved on the predicted CONTACT pose
+   * (curves sampled at tRel = 0, root advanced by the current velocity) and distributed
+   * proximal -> distal: thorax side bend (and a little trunk pitch) first, then the shoulder,
+   * the wrist, and the elbow only covers the last <= 3 cm.
+   */
+  private applyContactIKM10(tRel: number, dt: number): void {
+    const ik = this.ik10;
+    const H = IK10_HALF * this.strokeCurveScale;
+    ik.ramp = Math.min(1, ik.ramp + dt / 0.05);
+    if (tRel <= 0.004 && tRel > -H - 0.03) this.solveContactCorrectionM10(tRel);
+    if (!ik.init) return;
+    const x = THREE.MathUtils.clamp(tRel / H, -1, 1);
+    const c = Math.cos(x * Math.PI * 0.5);
+    const w = c * c * ik.ramp;
+    if (w < 1e-4) return;
+    this.torso.rotation.z += ik.torsoRoll * w;
+    this.torso.rotation.x += ik.torsoPitch * w;
+    this.rightShoulder.rotation.x += ik.shX * w;
+    this.rightShoulder.rotation.z += ik.shZ * w;
+    this.rightWrist.rotation.x += ik.wrX * w;
+    this.rightWrist.rotation.z += ik.wrZ * w;
+    this.rightElbow.rotation.x += ik.elX * w;
+    this.root.updateMatrixWorld(true);
+  }
+
+  private solveContactCorrectionM10(tRel: number): void {
+    const ik = this.ik10;
+    const c0 = sampleStroke(this.curveKind(), 0, this.strokeCurveOpts(), {});
+    const bp = this.bodyPivot;
+    const to = this.torso.rotation;
+    const sh = this.rightShoulder.rotation;
+    const el = this.rightElbow.rotation;
+    const wr = this.rightWrist.rotation;
+    const saved = [bp.rotation.y, bp.position.y, to.x, to.y, to.z, sh.x, sh.y, sh.z, el.x, el.y, wr.x, wr.y, wr.z];
+    const rootX = this.root.position.x;
+    const rootZ = this.root.position.z;
+
+    // Predicted contact pose
+    const lead = Math.max(0, -tRel);
+    this.root.position.x += this.vel.x * lead;
+    this.root.position.z += this.vel.z * lead;
+    if (this.animState === 'jump_smash' && lead < this.jumpRise) {
+      const q = lead / this.jumpRise;
+      bp.position.y += this.jumpHeight * q * q;
+    }
+    if (c0.bodyYaw !== undefined) bp.rotation.y = c0.bodyYaw;
+    to.set(c0.torsoPitch ?? to.x, c0.torsoYaw ?? to.y, c0.torsoRoll ?? to.z);
+    sh.set(c0.rShX ?? sh.x, c0.rShY ?? sh.y, c0.rShZ ?? sh.z);
+    el.set(c0.rElX ?? el.x, c0.rElY ?? el.y, 0);
+    wr.set(c0.rWristX ?? wr.x, c0.rWristY ?? wr.y, wr.z);
+    this.root.updateMatrixWorld(true);
+
+    const T = this.ikTargetWorld;
+    const P = this.racketCenterMarker.getWorldPosition(_ikV1);
+    const out = { torsoRoll: 0, torsoPitch: 0, shX: 0, shZ: 0, wrX: 0, wrZ: 0, elX: 0 };
+    const axis = new THREE.Vector3();
+    const pivot = _ikV2;
+    const err0 = P.distanceTo(T);
+    if (err0 > 0.004) {
+      const step = (
+        obj: THREE.Object3D,
+        comp: 'x' | 'y' | 'z',
+        key: keyof typeof out,
+        gain: number,
+        limit: number,
+        subtree: THREE.Object3D
+      ) => {
+        eulerAxisWorld(obj, comp, axis);
+        obj.getWorldPosition(pivot);
+        let a = ccdAngle(axis, pivot, P, T) * gain;
+        if (key === 'elX') {
+          // the elbow only closes the last few cm, and never hyper-extends
+          const lever = Math.max(0.05, P.distanceTo(pivot));
+          const lim = Math.min(limit, IK10_ELBOW_MAX / lever);
+          a = THREE.MathUtils.clamp(a, -lim, Math.min(lim, -0.02 - obj.rotation.x));
+        } else {
+          a = THREE.MathUtils.clamp(a, -limit, limit);
+        }
+        obj.rotation[comp] += a;
+        out[key] = a;
+        subtree.updateMatrixWorld(true);
+        this.racketCenterMarker.getWorldPosition(P);
+      };
+      // proximal -> distal: thorax side bend > trunk pitch > shoulder > wrist > elbow (last cm)
+      step(this.torso, 'z', 'torsoRoll', 0.6, 0.3, this.torso);
+      step(this.torso, 'x', 'torsoPitch', 0.3, 0.15, this.torso);
+      step(this.rightShoulder, 'z', 'shZ', 0.55, 0.35, this.rightShoulder);
+      step(this.rightShoulder, 'x', 'shX', 0.55, 0.35, this.rightShoulder);
+      step(this.rightWrist, 'z', 'wrZ', 0.6, 0.3, this.rightWrist);
+      step(this.rightWrist, 'x', 'wrX', 0.6, 0.3, this.rightWrist);
+      step(this.rightElbow, 'x', 'elX', 1, 0.2, this.rightElbow);
+    }
+    ik.residual = P.distanceTo(T);
+
+    // restore the actual (current-frame) pose
+    this.root.position.x = rootX;
+    this.root.position.z = rootZ;
+    bp.rotation.y = saved[0];
+    bp.position.y = saved[1];
+    to.set(saved[2], saved[3], saved[4]);
+    sh.set(saved[5], saved[6], saved[7]);
+    el.set(saved[8], saved[9], 0);
+    wr.set(saved[10], saved[11], saved[12]);
+    this.root.updateMatrixWorld(true);
+
+    const k = ik.init ? 0.5 : 1;
+    ik.torsoRoll += (out.torsoRoll - ik.torsoRoll) * k;
+    ik.torsoPitch += (out.torsoPitch - ik.torsoPitch) * k;
+    ik.shX += (out.shX - ik.shX) * k;
+    ik.shZ += (out.shZ - ik.shZ) * k;
+    ik.wrX += (out.wrX - ik.wrX) * k;
+    ik.wrZ += (out.wrZ - ik.wrZ) * k;
+    ik.elX += (out.elX - ik.elX) * k;
+    ik.init = true;
+  }
+
   /** M3: run-cycle increment that tracks the swing foot of the running pattern */
   private footPhaseDelta(): number {
     const lf = this.leftFoot;
@@ -2667,6 +2958,16 @@ export class ProceduralCharacter {
           pose.rAnkleX = -0.32;
           pose.lAnkleX = -0.34;
         }
+        if (this.isRoundHead()) {
+          // M10 round-the-head: trunk bends to the left, head back, arm over the head (the curve
+          // table overrides torsoRoll / rShZ when M1 is on; bodyRoll / headPitch stay from here)
+          const rw =
+            tRel < 0 ? THREE.MathUtils.smoothstep(tRel, -0.3, -0.02) : 1 - THREE.MathUtils.smoothstep(tRel, 0.1, 0.4);
+          pose.torsoRoll = -0.33 * rw;
+          pose.bodyRoll -= 0.07 * rw;
+          pose.headPitch -= 0.12 * rw;
+          pose.rShZ += 0.12 * rw;
+        }
         if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
@@ -2677,6 +2978,7 @@ export class ProceduralCharacter {
         const takeoffT = this.strokeContactTime - this.jumpRise;
         const landT = this.strokeContactTime + this.jumpRise;
         let airArch = 0;
+        let landBend = 0;
         if (this.animTimer < takeoffT) {
           pose.bodyY -= 0.24 * easeOutCubic(this.animTimer / Math.max(0.05, takeoffT));
         } else if (this.animTimer < landT) {
@@ -2685,6 +2987,13 @@ export class ProceduralCharacter {
           pose.bodyY += this.jumpHeight * airFrac;
           // Peak back-arch right as the player rises into the trophy coil before contact!
           airArch = tRel < 0.04 ? airFrac : airFrac * Math.max(0, 1 - tRel / 0.14);
+        } else if (motionOn('m10')) {
+          // M10 (P4): fast knee / hip absorption (~45 ms), held low through the landing buffer,
+          // then a slower rise while the recovery steps start
+          const u = (this.animTimer - landT) / JUMP_LAND_BUFFER;
+          landBend =
+            u < 0.35 ? Math.sin((u / 0.35) * Math.PI * 0.5) : u < 1.6 ? 0.5 + 0.5 * Math.cos(((u - 0.35) / 1.25) * Math.PI) : 0;
+          pose.bodyY -= (0.1 + 0.25 * this.jumpHeight) * landBend;
         } else {
           const c = (this.animTimer - landT) / 0.15;
           pose.bodyY -= c < 1 ? 0.18 * Math.sin(c * Math.PI) : 0;
@@ -2721,6 +3030,14 @@ export class ProceduralCharacter {
         pose.rKneeX = THREE.MathUtils.lerp(1.66, 0.82, strike);
         pose.lAnkleX = THREE.MathUtils.lerp(0.64, -0.32, recov);
         pose.rAnkleX = THREE.MathUtils.lerp(0.64, -0.34, recov);
+        if (landBend > 0) {
+          // landing: trunk folds forward over the flexed knees / hips
+          pose.bodyPitch += 0.16 * landBend;
+          pose.lKneeX += 0.5 * landBend;
+          pose.rKneeX += 0.5 * landBend;
+          pose.lHipX -= 0.3 * landBend;
+          pose.rHipX -= 0.3 * landBend;
+        }
         if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
@@ -3008,15 +3325,19 @@ export class ProceduralCharacter {
    * (StrokeCurves.ts). Legs, bodyY / bodyPitch / bodyRoll and the head stay on the legacy pose.
    */
   private overlayStrokeCurves(pose: JointPose): void {
-    const vals = sampleStroke(this.animState as StrokeKind, this.animTimer - this.strokeContactTime, {
+    const vals = sampleStroke(this.curveKind(), this.animTimer - this.strokeContactTime, this.strokeCurveOpts());
+    const target = pose as unknown as Record<string, number>;
+    for (const k in vals) target[k] = vals[k as keyof typeof vals]!;
+  }
+
+  private strokeCurveOpts() {
+    return {
       timeScale: this.strokeCurveScale,
       aimYaw: this.strokeAimYawRad,
       facePitch: this.strokeFacePitchRad,
       stretch: this.lateralStretch,
       side: this.lungeSide,
-    });
-    const target = pose as unknown as Record<string, number>;
-    for (const k in vals) target[k] = vals[k as keyof typeof vals]!;
+    };
   }
 
   /** M2: blend duration (s) for a transition into the current state / stroke time */
@@ -3025,7 +3346,7 @@ export class ProceduralCharacter {
     const ttc = this.strokeContactTime - this.animTimer;
     if (ttc < 0) return 0.08;
     // Stroke entry: the offset must be gone when the forward swing starts (kinetic chain intact)
-    const lead = ttc + strokeForwardOnset(this.animState as StrokeKind) * this.strokeCurveScale;
+    const lead = ttc + strokeForwardOnset(this.curveKind()) * this.strokeCurveScale;
     return lead > 0.05 ? Math.min(0.25, lead) : THREE.MathUtils.clamp(ttc * 0.7, 0.03, 0.08);
   }
 
@@ -3050,7 +3371,7 @@ export class ProceduralCharacter {
       inz.requestTransition(this.chooseInertialBlend());
     }
     const unfiltered =
-      STROKE_TIMING[this.animState] && motionOn('m1') ? strokeCurveChannelSet(this.animState as StrokeKind) : null;
+      STROKE_TIMING[this.animState] && motionOn('m1') ? strokeCurveChannelSet(this.curveKind()) : null;
     inz.update(target as unknown as Record<string, number>, dt, alpha, unfiltered, cur);
     this.poseInzLive = true;
     this.inzLastState = this.animState;

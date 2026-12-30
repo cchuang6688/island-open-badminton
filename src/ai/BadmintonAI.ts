@@ -310,7 +310,8 @@ export class BadmintonAI {
           plan.shot.shotType,
           plan.shot.isBackhand,
           plan.shot.isJumpSmash,
-          plan.shot.isUnderhand
+          plan.shot.isUnderhand,
+          plan.point.y
         );
         if (!replanned && ttc <= lead && actor.hitCooldown <= 0) {
           plan.committed = true;
