@@ -188,6 +188,8 @@ export class SkinnedAvatar {
   private readonly textures: THREE.Texture[] = [];
   private readonly accum = new Map<MatKey, GeoAccum>();
   private headClone: THREE.Object3D | null = null;
+  /** M10: racket-hand thumb (moves onto the back bevel for the backhand grip) */
+  private rightThumb: THREE.Mesh | null = null;
   private ponytailClone: THREE.Object3D | null = null;
   private proceduralMeshes: THREE.Mesh[] = [];
 
@@ -1109,6 +1111,7 @@ export class SkinnedAvatar {
         fist.position.set(0, -0.032, 0.006);
         thumb.position.set(0.012, -0.038, 0.03);
         thumb.rotation.set(0.5, 0, 0.3);
+        this.rightThumb = thumb;
       } else {
         fist.scale.set(0.029, 0.05, 0.035);
         fist.position.set(0, -0.042, 0.004);
@@ -1383,6 +1386,19 @@ export class SkinnedAvatar {
       return target.fromArray(this.replayLayer, i);
     }
     return target.copy(this.layerNodes.get(name)!.quaternion);
+  }
+
+  /**
+   * M10 (realism S7): 0 = forehand grip (thumb wrapped round the handle), 1 = backhand thumb
+   * grip (thumb extended flat along the back bevel). The racket itself turns in the procedural
+   * racket holder, which the skinned hand matches exactly.
+   */
+  public setGripBlend(b: number): void {
+    const t = this.rightThumb;
+    if (!t) return;
+    const k = Math.max(0, Math.min(1, b));
+    t.position.set(0.012 + 0.006 * k, -0.038 - 0.014 * k, 0.03 - 0.01 * k);
+    t.rotation.set(0.5 - 0.32 * k, 0, 0.3 - 0.26 * k);
   }
 
   /**

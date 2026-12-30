@@ -202,10 +202,12 @@ const NEUTRAL = {
 const CONTACT = {
   swing_overhead: 0.46, swing_smash: 0.46, jump_smash: 0.44, swing_forehand: 0.25, swing_backhand: 0.25,
   swing_net_touch: 0.3, swing_underhand_lunge: 0.3, swing_serve: 0.3,
+  swing_round_head: 0.46, swing_round_head_smash: 0.46,
 };
 const DURATION = {
   swing_overhead: 0.76, swing_smash: 0.76, jump_smash: 0.96, swing_forehand: 0.54, swing_backhand: 0.54,
   swing_net_touch: 0.62, swing_underhand_lunge: 0.66, swing_serve: 0.54,
+  swing_round_head: 0.76, swing_round_head_smash: 0.76,
 };
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 /** Same rule as ProceduralCharacter.chooseInertialBlend(): blend duration (s) of a transition */

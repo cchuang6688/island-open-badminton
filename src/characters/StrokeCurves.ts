@@ -42,7 +42,11 @@ export type StrokeKind =
   | 'swing_backhand'
   | 'swing_net_touch'
   | 'swing_underhand_lunge'
-  | 'swing_serve';
+  | 'swing_serve'
+  /** M10 (realism S6): round-the-head forehand overhead on the backhand side (clear / drop) */
+  | 'swing_round_head'
+  /** M10: round-the-head smash */
+  | 'swing_round_head_smash';
 
 export const STROKE_KINDS: readonly StrokeKind[] = [
   'swing_overhead',
@@ -53,12 +57,16 @@ export const STROKE_KINDS: readonly StrokeKind[] = [
   'swing_net_touch',
   'swing_underhand_lunge',
   'swing_serve',
+  'swing_round_head',
+  'swing_round_head_smash',
 ];
 
 export type CurveChannel =
   | 'bodyYaw'
   | 'torsoYaw'
   | 'torsoPitch'
+  /** M10: thorax side bend (rotation.z; NEGATIVE = bend to the character's left) */
+  | 'torsoRoll'
   | 'lShX'
   | 'lShZ'
   | 'lElX'
@@ -277,6 +285,86 @@ function overheadTable(smash: boolean): StrokeTable {
         R(0.36, 0.2)
       ),
       // Wrist flexion 0.7 rad (smash 1.0), peak -3 ms
+      rWristX: seq(
+        K(start, 0.3),
+        R(-0.2, smash ? 0.62 : 0.55),
+        smash ? pulse(0.62, -0.38, -0.003, 27, 0.039) : pulse(0.55, -0.2, -0.003, 22, 0.041),
+        R(0.18, smash ? -0.95 : -0.55),
+        R(0.36, -0.25)
+      ),
+      rWristY: seq(R(start, 0), R(end, 0)),
+    },
+    aim: seq(R(start, 0), R(-0.12, 0), R(0.0, 1), R(0.1, 1), R(0.36, 0)),
+    face: seq(R(start, 0.4), R(-0.12, 0.4), R(-0.02, 1), R(0.08, 1), R(0.36, 0)),
+    hold: seq(R(start, 1), R(end, 1)),
+  };
+}
+
+/**
+ * M10 (realism-plan S6): round-the-head overhead. A FOREHAND overhead hit on the backhand side:
+ * the racket drops behind the head (deeper elbow flexion, stronger back arch), the thorax bends
+ * strongly to the left (torsoRoll -0.33 rad ~ 19 deg at contact, plus ~4 deg pelvis roll from the
+ * legacy layer) so the arm, with its usual abduction relative to the thorax, reaches over the head
+ * and contact is above the LEFT shoulder. Same STROKE_TIMING as
+ * swing_overhead / swing_smash (contact 0.46, duration 0.76) and the same proximal -> distal
+ * chain (shoulder IR 30 / 33 rad/s at contact).
+ */
+function roundHeadTable(smash: boolean): StrokeTable {
+  const start = -0.46;
+  const end = 0.3;
+  return {
+    start,
+    end,
+    onset: -0.185,
+    overhead: true,
+    chain: OVERHEAD_CHAIN,
+    tracks: {
+      // Pelvis: a little less side-on than the standard overhead (shuttle is on the left)
+      bodyYaw: seq(K(start, -0.7), R(-0.24, -0.95), pulse(-0.95, 0.45, -0.085, smash ? 10.5 : 10, 0.1), R(0.34, 0.02)),
+      torsoYaw: seq(K(start, -0.22), R(-0.22, -0.36), pulse(-0.36, 0.7, -0.055, smash ? 9.5 : 9, 0.08), R(0.34, -0.12)),
+      // Side bend to the left builds through the forward swing, held through contact
+      torsoRoll: seq(R(start, 0), R(-0.24, -0.08), pulse(-0.08, -0.33, -0.03, 4, 0.1), R(0.14, -0.33), R(0.44, -0.06)),
+      // Stronger back arch (head and chest back under the shuttle)
+      torsoPitch: seq(
+        K(start, 0.0),
+        R(-0.2, -0.36),
+        pulse(-0.36, smash ? 0.42 : 0.2, -0.03, smash ? 6.5 : 5, 0.09),
+        R(0.36, 0.1)
+      ),
+      lShX: seq(K(start, -1.7), R(-0.22, -2.42), pulse(-2.42, 0.3, -0.07, 13, 0.12), R(0.4, -0.1)),
+      lElX: seq(R(start, -0.3), R(-0.1, -0.22), R(0.1, -1.5), R(0.4, -0.96)),
+      rShX: seq(
+        K(start, -1.9),
+        K(-0.24, -2.42),
+        smash ? pulse(-2.92, -0.62, 0.005, 11, 0.105, 0.33333) : pulse(-2.92, -1.0, 0.005, 10, 0.11, 0.33637)
+      ),
+      // Relative to the bent thorax the arm keeps the standard overhead abduction: the side bend
+      // alone carries the racket over the head to above the left shoulder
+      rShZ: seq(K(start, -0.6), R(-0.24, -0.95), pulse(-0.95, 0.8, -0.01, 11, 0.16), R(0.34, -0.2)),
+      rShY: seq(
+        K(start, -0.2),
+        K(-0.24, -1.0),
+        smash
+          ? pulse(-1.6, 0.7, -0.003, 33, 0.11, 0.4466, 1 / 3)
+          : pulse(-1.6, 0.65, -0.003, 30, 0.122, 0.4429, 1 / 3),
+        R(0.36, 0.1)
+      ),
+      // Deeper elbow flexion (racket hangs behind the head), explosive extension into contact
+      rElX: seq(
+        K(start, -1.55),
+        R(-0.22, -2.05),
+        pulse(-2.05, -0.38, -0.022, 61, 0.028),
+        R(0.05, -0.38),
+        R(0.2, -0.85),
+        R(0.36, -1.1)
+      ),
+      rElY: seq(
+        K(start, 0.05),
+        R(-0.22, -0.1),
+        pulse(-0.1, 0.25, -0.015, smash ? 20 : 18, 0.022),
+        R(0.18, 0.58),
+        R(0.36, 0.2)
+      ),
       rWristX: seq(
         K(start, 0.3),
         R(-0.2, smash ? 0.62 : 0.55),
@@ -546,6 +634,8 @@ const TABLES: Record<StrokeKind, StrokeTable> = {
   swing_net_touch: lungeTable(true),
   swing_underhand_lunge: lungeTable(false),
   swing_serve: serveTable(),
+  swing_round_head: roundHeadTable(false),
+  swing_round_head_smash: roundHeadTable(true),
 };
 
 const COMPILED = {} as Record<StrokeKind, CompiledStroke>;
@@ -642,6 +732,8 @@ function sampleInto(
   switch (kind) {
     case 'swing_overhead':
     case 'swing_smash':
+    case 'swing_round_head':
+    case 'swing_round_head_smash':
     case 'jump_smash': {
       // Same aim / face adjustments as the legacy pose (faceYaw = -aimYaw * 0.95)
       const faceYaw = -aimYaw * 0.95;
