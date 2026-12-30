@@ -1,0 +1,86 @@
+name: M6 Timing Calibration & Regression CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/timing/**'
+      - 'src/characters/mocap/**'
+      - 'src/characters/M6TimingParams.ts'
+      - 'scripts/calibrate-timing.mjs'
+      - 'scripts/m6-pipeline.mjs'
+      - 'scripts/m6-auto.mjs'
+      - 'tools/m6-auto/**'
+      - '.github/workflows/m6-calibrate-ci.yml'
+  pull_request:
+    paths:
+      - 'docs/timing/**'
+      - 'src/characters/mocap/**'
+      - 'src/characters/M6TimingParams.ts'
+      - 'scripts/calibrate-timing.mjs'
+      - 'scripts/m6-pipeline.mjs'
+      - 'scripts/m6-auto.mjs'
+      - 'tools/m6-auto/**'
+  workflow_dispatch:
+
+jobs:
+  m6-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run Python Stage 2 & Stage 3 QC unit tests
+        run: python3 -m unittest discover -s tools/m6-auto -p "test_*.py" -v
+
+      - name: Run M6 CSV calibration & verify generated artifacts are up to date
+        run: |
+          npm run m6:apply
+          git diff --exit-code docs/timing/video-timing-data.csv docs/timing/calibration-report.md src/characters/M6TimingParams.ts
+
+      - name: Run M6 mocap clip audit & converter smoke test
+        run: npm run m6:verify
+
+      - name: Run M1/M2 stroke curve regression check
+        run: node tools/motion/check-stroke-curves.mjs
+
+      - name: Run TypeScript + Vite production build
+        run: npm run build
+
+  deploy-cloud-run:
+    needs: m6-verify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.GCP_CLOUD_RUN_DEPLOY == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Deploy to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: island-open-badminton
+          region: asia-east1
+          source: .
