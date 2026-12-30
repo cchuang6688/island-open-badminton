@@ -449,9 +449,26 @@ export function getLungeStanceTarget(): number {
   return motionOn('m6') ? M6_TIMING_PARAMS.lungeStanceTarget : LUNGE_STANCE_TARGET;
 }
 
-/** Active net recovery target (uses M6 video-calibrated value when M6 is enabled) */
+/**
+ * Active net recovery target (uses M6 video-calibrated value when M6 is enabled).
+ * R1: push-off -> base. N3 (M6_TIMING_PARAMS_N3): push-off -> next split-step landing (match event b4), used as
+ * the time from the lead-foot lift to the second recovery step touchdown (split-ready stance).
+ */
 export function getNetRecoveryTarget(): number {
   return motionOn('m6') ? M6_TIMING_PARAMS.netRecoveryTarget : NET_RECOVERY_TARGET;
+}
+
+/** Round-1 push step: lead-foot lift -> first recovery step touchdown (s) */
+export const NET_RECOVERY_FIRST_STEP = 0.26;
+
+/** Net recovery first step (lead-foot push-off -> first recovery step touchdown, match event b5), N3 only */
+export function getNetRecoveryFirstStep(): number {
+  return motionOn('m6') && motionOn('n3') ? M6_TIMING_PARAMS.netRecoveryFirstStep : NET_RECOVERY_FIRST_STEP;
+}
+
+/** N3: net recovery follows the match timing (first step b5, split-ready b4); base arrival is limited by MoveLimits */
+function n3NetTiming(): boolean {
+  return motionOn('m6') && motionOn('n3');
 }
 
 /**
@@ -508,7 +525,12 @@ export function planRecovery(p: {
     const tLead = Math.min(0.5, Math.max(0.2, getLungeStanceTarget() - stance));
     leadLiftAt = tLead;
     hold = Math.max(0, tLead - 0.26);
-    const run = Math.max(getNetRecoveryTarget() * THREE.MathUtils.clamp(D / 1.9, 0.75, 1.1), need * 1.08 + 0.03);
+    const n3 = n3NetTiming();
+    // R1: push-off -> base target, floored by the travel time. N3: the targets are the match step times below
+    // (b5 / b4, from the lead-foot lift), so base arrival is only the physical travel time (+8 % + 30 ms)
+    const run = n3
+      ? need * 1.08 + 0.03
+      : Math.max(getNetRecoveryTarget() * THREE.MathUtils.clamp(D / 1.9, 0.75, 1.1), need * 1.08 + 0.03);
     total = hold + run;
     // rear foot: the trailing foot comes in toward the lead foot (drag / step-in) or hops
     const towardLead = new THREE.Vector3().subVectors(p.rightFoot, p.leftFoot).setY(0);
@@ -543,11 +565,12 @@ export function planRecovery(p: {
       });
     }
     // lead foot pushes back and lands behind the pelvis line
-    const tR = tLead + 0.26;
+    const tR = tLead + (n3 ? getNetRecoveryFirstStep() : NET_RECOVERY_FIRST_STEP);
     specs.push({ foot: 'R', kind: 'push', land: at(0.5, 0.17), start: tLead, end: tR, lift: rearFoot === 'hop' ? 0.08 : 0.06 });
     // two steps back to base
     const rem = Math.max(0.2, total - tR);
-    const tL = tR - 0.05 + rem * 0.55;
+    // N3: the second recovery step lands (split-ready) netRecoveryTarget after the lead-foot lift (match b4)
+    const tL = n3 ? Math.max(tR + 0.06, tLead + getNetRecoveryTarget()) : tR - 0.05 + rem * 0.55;
     specs.push({ foot: 'L', kind: 'chasse', land: stanceL, start: tR - 0.05, end: tL, lift: 0.06 });
     specs.push({ foot: 'R', kind: 'settle', land: stanceR, start: tL - 0.05, end: Math.max(tL + 0.1, total), lift: 0.05 });
   } else if (p.kind === 'rear') {

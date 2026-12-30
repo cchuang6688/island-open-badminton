@@ -104,6 +104,12 @@ const UPPER_CHANNELS = [
 /** States that are not checked for joint continuity (scripted falls / point-end poses, see README) */
 const NON_MOTION_STATES = new Set(['dive', 'celebrate', 'dejected']);
 const OVERHEAD_KINDS = new Set(['swing_overhead', 'swing_smash', 'jump_smash']);
+/**
+ * N3: overhead follow-through rule. Only shoulder IR, forearm pronation and wrist flexion must brake after
+ * contact; shoulder flexion / adduction (and the trunk) may keep moving while the arm comes down across the
+ * body (match video d3). Other stroke kinds keep the full UPPER_CHANNELS rule.
+ */
+const OVERHEAD_FT_BRAKE_CHANNELS = ['rShY', 'rElY', 'rWristX'];
 const LUNGE_KINDS = new Set(['swing_net_touch', 'swing_underhand_lunge']);
 /** Half width of the stroke window (s) */
 const WINDOW = 0.3;
@@ -225,6 +231,8 @@ interface StrokeResult {
   /** time (s, rel. contact) of maxJump */
   maxJumpT: number;
   followLower: boolean;
+  /** round-1 / N0 rule: every UPPER_CHANNELS peak after contact below its contact peak (info since N3) */
+  followLowerAll: boolean;
   followViolations: string[];
   /** end of the follow-through window (s after contact): the stroke state ended, or +0.3 s */
   followEnd: number;
@@ -1056,6 +1064,8 @@ export class MotionRecorder {
       if (Math.max(c.contactPeak, c.followPeak) < 2.0) continue;
       if (c.followPeak >= c.contactPeak) followViolations.push(name);
     }
+    const ftChannels = OVERHEAD_KINDS.has(pc.kind) ? OVERHEAD_FT_BRAKE_CHANNELS : UPPER_CHANNELS;
+    const followLower = followViolations.every((name) => !ftChannels.includes(name));
     const postLower = UPPER_CHANNELS.every((name) => {
       const c = ch[name];
       if (!c) return true;
@@ -1077,7 +1087,8 @@ export class MotionRecorder {
       maxJump,
       maxJumpCh,
       maxJumpT,
-      followLower: followViolations.length === 0,
+      followLower,
+      followLowerAll: followViolations.length === 0,
       followViolations,
       followEnd,
       postLower,
@@ -1393,6 +1404,7 @@ export class MotionRecorder {
     const irPeakMed = quantile(ohIr.map((s) => s.swingPeak), 0.5);
     const irTMed = quantile(ohIr.filter((s) => s.swingPeak >= ACTIVE_OMEGA).map((s) => s.tSwingPeak), 0.5);
     const followFrac = strokes.length ? strokes.filter((r) => r.followLower).length / strokes.length : null;
+    const followFracAll = strokes.length ? strokes.filter((r) => r.followLowerAll).length / strokes.length : null;
     const postFrac = strokes.length ? strokes.filter((r) => r.postLower).length / strokes.length : null;
     const contLimit = jumpLimit;
     const contOver = [...this.contOver.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12);
@@ -1588,6 +1600,8 @@ export class MotionRecorder {
       },
       followThroughInfo: {
         strokeWindowLower: r3(followFrac),
+        /** round-1 / N0 rule (all upper-body channels, overhead strokes included) */
+        strokeWindowLowerAllChannels: r3(followFracAll),
         legacyPlus300msLower: r3(postFrac),
       },
       n0,
@@ -1601,7 +1615,8 @@ export class MotionRecorder {
         chainTrunkToArm: check(ohTrunk, ohTrunk != null && ohTrunk >= 0.8, 'overhead pelvis<=torso<=arm >= 80% (info)'),
         shoulderIRPeak: check(irPeakMed, irPeakMed != null && irPeakMed >= irRange[0] && irPeakMed <= irRange[1], `overhead rShY median peak ${irRange[0]}-${irRange[1]} rad/s`),
         shoulderIRTimeMs: check(irTMed == null ? null : irTMed * 1000, irTMed != null && Math.abs(irTMed) <= irWin, `|t| <= ${irWin * 1000} ms`),
-        followThroughLower: check(followFrac, followFrac != null && followFrac >= 0.9, 'follow-through upper-body peaks < contact peaks in >= 90% of strokes'),
+        followThroughLower: check(followFrac, followFrac != null && followFrac >= 0.9, 'follow-through peaks < contact peaks in >= 90% of strokes (overhead: IR / pronation / wrist flexion only)'),
+        followThroughLowerAll: check(followFracAll, null, 'follow-through: all upper-body channels < contact peaks (round-1 rule, info)'),
         maxFrameJump: check(maxJumpAll, maxJumpAll != null && maxJumpAll <= jumpLimit, `stroke windows: <= ${r3(jumpLimit)} rad/frame (0.15 @240 Hz, scaled to ${r3(hz, 0)} Hz)`),
         continuityAll: check(
           this.contFrames ? this.contMax : null,
@@ -1679,6 +1694,8 @@ export class MotionRecorder {
       'pelvisAccel',
       'lLocked',
       'rLocked',
+      // N3: racket-head centre height minus racket-shoulder height (m); < 0 = racket below the shoulder
+      'racketMinusShoulderY',
     ];
     const lines = [head.join(',')];
     const num = (v: number, d = 5) => (Number.isFinite(v) ? String(Math.round(v * Math.pow(10, d)) / Math.pow(10, d)) : '');
@@ -1702,6 +1719,7 @@ export class MotionRecorder {
           num(s.pelvisAccel, 3),
           s.lLocked ? '1' : '0',
           s.rLocked ? '1' : '0',
+          num(s.headY - s.shY, 4),
         ];
         lines.push(row.join(','));
       }

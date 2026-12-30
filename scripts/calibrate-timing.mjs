@@ -39,17 +39,50 @@ const VALID_CATEGORIES = new Set(['a_split', 'b_lunge', 'c_rear', 'd_overhead', 
 const VALID_EVENTS = {
   a1: { cat: 'a_split', label: '分腿跳落地時機 (對手擊球 → 分腿跳落地)', minSamples: 5 },
   a2: { cat: 'a_split', label: '分腿跳啟動 (落地 → 第一步離地)', minSamples: 5 },
-  b1: { cat: 'b_lunge', label: '啟動到網前弓步著地 (第一步離地 → 腳跟著地)', minSamples: 10 },
-  b2: { cat: 'b_lunge', label: '弓步擊球時刻 (腳跟著地 → 擊球)', minSamples: 10 },
-  b3: { cat: 'b_lunge', label: '弓步支撐時間 (腳跟著地 → 蹬離推回)', minSamples: 10 },
-  b4: { cat: 'b_lunge', label: '網前回位時間 (前腳蹬離 → 回中/下次分腿跳)', minSamples: 5 },
+  b1: { cat: 'b_lunge', label: '啟動到網前弓步著地 (第一步離地 → 腳跟著地)', minSamples: 5 },
+  b2: { cat: 'b_lunge', label: '弓步擊球時刻 (腳跟著地 → 擊球)', minSamples: 5 },
+  b3: { cat: 'b_lunge', label: '弓步支撐時間 (腳跟著地 → 蹬離推回)', minSamples: 5 },
+  b4: { cat: 'b_lunge', label: '網前回位節奏 (前腳蹬離 → 下一個分腿跳落地)', minSamples: 5 },
+  b5: { cat: 'b_lunge', label: '回位第一步 (前腳蹬離 → 回位第一步著地)', minSamples: 5 },
   c1: { cat: 'c_rear', label: '後場啟動到起跳 (第一步啟動 → 起跳/剪刀腳離地)', minSamples: 5 },
   c2: { cat: 'c_rear', label: '跳殺落地緩衝 (落地 → 第一步回位離地)', minSamples: 5 },
-  d1: { cat: 'd_overhead', label: '頭頂前揮全程 (拍頭下墜開始 → 擊球)', minSamples: 10 },
-  d2: { cat: 'd_overhead', label: '頭頂後仰結束前揮 (lay-back結束 → 擊球)', minSamples: 10 },
+  d1: { cat: 'd_overhead', label: '頭頂前揮全程 (拍頭下墜開始 → 擊球)', minSamples: 5 },
+  d2: { cat: 'd_overhead', label: '頭頂後仰結束前揮 (lay-back結束 → 擊球)', minSamples: 5 },
   d3: { cat: 'd_overhead', label: '頭頂隨揮時間 (擊球 → 隨揮結束)', minSamples: 5 },
   e1: { cat: 'e_drive_bh_net', label: '平抽/反手/網前前揮 (引拍最遠點 → 擊球)', minSamples: 5 },
 };
+
+/**
+ * Round-1 (M6) minSamples per event. Kept so the round-1 parameter set (M6_TIMING_PARAMS_R1) can be
+ * regenerated exactly; round 2 (N3) uses VALID_EVENTS[ev].minSamples = 5 for every event.
+ */
+const R1_MIN_SAMPLES = { a1: 5, a2: 5, b1: 10, b2: 10, b3: 10, b4: 5, c1: 5, c2: 5, d1: 10, d2: 10, d3: 5, e1: 5 };
+
+/**
+ * N3 (round 2): row weights. A row whose measured interval does not exactly match its event's (new) definition
+ * counts with this weight until it is re-measured. V015 was coded as "push-off -> midcourt recovery (short
+ * recovery)"; b4 is now "front-foot push-off -> next split-step landing", so the end point is uncertain.
+ */
+const ROW_WEIGHTS = {
+  V015: { weight: 0.5, reason: 'b4 終點記為「回到中場（短回位）」，不確定是否為下一個分腿跳落地；重新量測前只算半筆' },
+};
+
+/**
+ * N3 (round 2): match-video priors (ms). The calibration starts from these match values instead of the
+ * lab values; the lab value only caps the result (`labMaxMs`). Source: motion-model-plan-r2 section 3.1/4-N3.
+ */
+const MATCH_PRIORS = {
+  a2: { priorMs: 140, loMs: 90, labMaxMs: 250, lab: '站姿到第一步約 250 ms（實驗室）' },
+  b3: { priorMs: 450, loMs: 330, labMaxMs: 640, lab: 'LUNGE_STANCE_TARGET 640 ms（Kuntze 2010 / Lam 2017）' },
+  b4: { priorMs: 350, loMs: 220, labMaxMs: 880, lab: 'NET_RECOVERY_TARGET 880 ms（Kuntze 2010，到中心）' },
+  b5: { priorMs: 250, loMs: 160, labMaxMs: 320, lab: '— (回位第一步，無實驗室值；上限 320 ms)' },
+  d3: { priorMs: 150, loMs: 120, labMaxMs: 300, lab: '舊隨揮 300 ms（STROKE_TIMING）' },
+};
+
+/** N3: time from the split-step hop to the loaded (first) foot touching down, s (ProceduralCharacter.triggerSplitStep) */
+const SPLIT_LOADED_LAND_S = 0.15;
+/** N3: shortest post-contact overhead animation (s): the stroke curves need ~+180 ms to finish braking */
+const N3_MIN_OVERHEAD_FOLLOW_MS = 180;
 
 function parseArgs(argv) {
   const args = {
@@ -134,6 +167,35 @@ function summarize(values) {
     return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
   };
   return { n, mean, median: q(0.5), p25: q(0.25), p75: q(0.75), sd, min: sorted[0], max: sorted[n - 1] };
+}
+
+/**
+ * N3: weighted summary (ROW_WEIGHTS). n = effective sample count (sum of weights), median = weighted median
+ * (smallest value whose cumulative weight reaches half), mean = weighted mean.
+ */
+function summarizeWeighted(rowsEv) {
+  if (rowsEv.length === 0) return null;
+  const items = rowsEv
+    .map((r) => ({ v: r._ms, w: ROW_WEIGHTS[r.id]?.weight ?? 1 }))
+    .filter((it) => it.w > 0)
+    .sort((a, b) => a.v - b.v);
+  if (items.length === 0) return null;
+  const W = items.reduce((a, it) => a + it.w, 0);
+  const mean = items.reduce((a, it) => a + it.v * it.w, 0) / W;
+  let median = items[items.length - 1].v;
+  let acc = 0;
+  for (let i = 0; i < items.length; i++) {
+    acc += items[i].w;
+    if (Math.abs(acc - W / 2) < 1e-9 && i + 1 < items.length) {
+      median = (items[i].v + items[i + 1].v) / 2;
+      break;
+    }
+    if (acc > W / 2) {
+      median = items[i].v;
+      break;
+    }
+  }
+  return { n: Math.round(W * 1000) / 1000, rows: items.length, mean, median };
 }
 
 /** Read actual live parameter values directly from the TypeScript game source files */
@@ -241,23 +303,24 @@ function shrinkMs(baselineMs, stats, minSamples, loMs, hiMs) {
   };
 }
 
-function buildCalibratedParams(statsByEvent, params) {
-  const splitStep = shrinkMs((params.splitStepDuration ?? 0.2) * 1000, statsByEvent.a2, VALID_EVENTS.a2.minSamples, 120, 280);
-  const lungeStance = shrinkMs((params.lungeStanceTarget ?? 0.64) * 1000, statsByEvent.b3, VALID_EVENTS.b3.minSamples, 400, 780);
-  const netRecovery = shrinkMs((params.netRecoveryTarget ?? 0.88) * 1000, statsByEvent.b4, VALID_EVENTS.b4.minSamples, 550, 1050);
-  const jumpLand = shrinkMs((params.jumpLandBuffer ?? 0.13) * 1000, statsByEvent.c2, VALID_EVENTS.c2.minSamples, 100, 220);
+/** Round-1 (M6) calibration, unchanged: lab/game baselines, R1 minSamples, unweighted rows */
+function buildCalibratedParamsR1(statsByEvent, params) {
+  const splitStep = shrinkMs((params.splitStepDuration ?? 0.2) * 1000, statsByEvent.a2, R1_MIN_SAMPLES.a2, 120, 280);
+  const lungeStance = shrinkMs((params.lungeStanceTarget ?? 0.64) * 1000, statsByEvent.b3, R1_MIN_SAMPLES.b3, 400, 780);
+  const netRecovery = shrinkMs((params.netRecoveryTarget ?? 0.88) * 1000, statsByEvent.b4, R1_MIN_SAMPLES.b4, 550, 1050);
+  const jumpLand = shrinkMs((params.jumpLandBuffer ?? 0.13) * 1000, statsByEvent.c2, R1_MIN_SAMPLES.c2, 100, 220);
 
   const overheadOnsetBase = (params.overheadOnset ?? 0.185) * 1000;
-  const overheadOnset = shrinkMs(overheadOnsetBase, statsByEvent.d1, VALID_EVENTS.d1.minSamples, 155, 225);
+  const overheadOnset = shrinkMs(overheadOnsetBase, statsByEvent.d1, R1_MIN_SAMPLES.d1, 155, 225);
   const overheadForwardScale = round3(clampNum(overheadOnset.calibratedMs / overheadOnsetBase, 0.85, 1.2));
 
   const overheadFollowBase = params.timings.swing_overhead
     ? (params.timings.swing_overhead.duration - params.timings.swing_overhead.contact) * 1000
     : 300;
-  const overheadFollow = shrinkMs(overheadFollowBase, statsByEvent.d3, VALID_EVENTS.d3.minSamples, 220, 380);
+  const overheadFollow = shrinkMs(overheadFollowBase, statsByEvent.d3, R1_MIN_SAMPLES.d3, 220, 380);
 
   const driveFwdBase = (params.timings.swing_forehand?.fwd ?? 0.12) * 1000;
-  const driveFwd = shrinkMs(driveFwdBase, statsByEvent.e1, VALID_EVENTS.e1.minSamples, 85, 150);
+  const driveFwd = shrinkMs(driveFwdBase, statsByEvent.e1, R1_MIN_SAMPLES.e1, 85, 150);
   const driveForwardScale = round3(clampNum(driveFwd.calibratedMs / driveFwdBase, 0.78, 1.2));
 
   const t = params.timings;
@@ -281,8 +344,12 @@ function buildCalibratedParams(statsByEvent, params) {
     },
     values: {
       splitStepDuration: round3(splitStep.calibratedMs / 1000),
+      // round 1: the split-step animation length was compared with a2; landing -> first step was not modelled
+      splitLandToFirstStep: round3(Math.max(0, splitStep.calibratedMs / 1000 - SPLIT_LOADED_LAND_S)),
       lungeStanceTarget: round3(lungeStance.calibratedMs / 1000),
       netRecoveryTarget: round3(netRecovery.calibratedMs / 1000),
+      // round 1 hard-coded the push step (lead-foot lift -> first recovery step touchdown) at 0.26 s
+      netRecoveryFirstStep: 0.26,
       jumpLandBuffer: round3(jumpLand.calibratedMs / 1000),
       overheadForwardScale,
       driveForwardScale,
@@ -299,24 +366,120 @@ function buildCalibratedParams(statsByEvent, params) {
   };
 }
 
-function generateM6ParamsTs(csvRelPath, totalRows, usableRows, calibrated) {
-  const meta = {
+
+/**
+ * N3 (round 2): match-video calibration.
+ *  - base = the match prior (MATCH_PRIORS) for a2 / b3 / b4 / b5 / d3, the lab value only caps the result;
+ *  - every event uses minSamples 5, so 3-5 samples get roughly half weight (w = n / (n + 5));
+ *  - row weights (ROW_WEIGHTS) give an effective n and a weighted median;
+ *  - women: no measured rows, so the male values are used and the game scales them by stature (211/183).
+ */
+function buildCalibratedParamsN3(statsByEvent, params) {
+  const ms5 = (ev) => VALID_EVENTS[ev].minSamples;
+  const prior = (ev) => {
+    const pr = MATCH_PRIORS[ev];
+    const c = shrinkMs(pr.priorMs, statsByEvent[ev], ms5(ev), pr.loMs, pr.labMaxMs);
+    return { ...c, baselineMs: pr.priorMs, labMaxMs: pr.labMaxMs };
+  };
+  const splitLand = prior('a2');
+  const lungeStance = prior('b3');
+  const netRecovery = prior('b4');
+  const netFirstStep = prior('b5');
+  const follow = prior('d3');
+  const jumpLand = shrinkMs((params.jumpLandBuffer ?? 0.13) * 1000, statsByEvent.c2, ms5('c2'), 100, 220);
+
+  const overheadOnsetBase = (params.overheadOnset ?? 0.185) * 1000;
+  const overheadOnset = shrinkMs(overheadOnsetBase, statsByEvent.d1, ms5('d1'), 155, 225);
+  const overheadForwardScale = round3(clampNum(overheadOnset.calibratedMs / overheadOnsetBase, 0.85, 1.2));
+  const driveFwdBase = (params.timings.swing_forehand?.fwd ?? 0.12) * 1000;
+  const driveFwd = shrinkMs(driveFwdBase, statsByEvent.e1, ms5('e1'), 85, 150);
+  const driveForwardScale = round3(clampNum(driveFwd.calibratedMs / driveFwdBase, 0.78, 1.2));
+  // the overhead animation keeps >= 180 ms after contact (the curves brake until ~+180 ms); the racket itself
+  // is down below the shoulder by ~+140 ms (StrokeCurves N3 follow-through keys)
+  const overheadFollowAnimMs = Math.max(N3_MIN_OVERHEAD_FOLLOW_MS, follow.calibratedMs);
+
+  const t = params.timings;
+  const scaleTiming = (base, fwdScale, followMsOverride = null) => {
+    if (!base) return null;
+    const fwd = round3(clampNum(base.fwd * fwdScale, 0.07, 0.25));
+    const fol = followMsOverride != null ? followMsOverride / 1000 : base.duration - base.contact;
+    const duration = round3(Math.max(base.contact + 0.18, base.contact + fol));
+    return { duration, contact: round3(base.contact), fwd };
+  };
+
+  return {
+    calibration: {
+      splitLandToFirstStep: splitLand,
+      lungeStanceTarget: lungeStance,
+      netRecoveryTarget: netRecovery,
+      netRecoveryFirstStep: netFirstStep,
+      jumpLandBuffer: jumpLand,
+      overheadOnset,
+      overheadFollowThrough: follow,
+      driveForward: driveFwd,
+    },
+    values: {
+      splitStepDuration: round3(SPLIT_LOADED_LAND_S + splitLand.calibratedMs / 1000),
+      splitLandToFirstStep: round3(splitLand.calibratedMs / 1000),
+      lungeStanceTarget: round3(lungeStance.calibratedMs / 1000),
+      netRecoveryTarget: round3(netRecovery.calibratedMs / 1000),
+      netRecoveryFirstStep: round3(netFirstStep.calibratedMs / 1000),
+      jumpLandBuffer: round3(jumpLand.calibratedMs / 1000),
+      overheadForwardScale,
+      driveForwardScale,
+      strokeTiming: {
+        swing_overhead: scaleTiming(t.swing_overhead, overheadForwardScale, overheadFollowAnimMs),
+        swing_smash: scaleTiming(t.swing_smash, overheadForwardScale, overheadFollowAnimMs),
+        jump_smash: scaleTiming(t.jump_smash, overheadForwardScale),
+        swing_forehand: scaleTiming(t.swing_forehand, driveForwardScale),
+        swing_backhand: scaleTiming(t.swing_backhand, driveForwardScale),
+        swing_net_touch: scaleTiming(t.swing_net_touch, driveForwardScale),
+        swing_underhand_lunge: scaleTiming(t.swing_underhand_lunge, driveForwardScale),
+      },
+    },
+  };
+}
+
+const PARAM_KEYS = [
+  'splitStepDuration',
+  'splitLandToFirstStep',
+  'lungeStanceTarget',
+  'netRecoveryTarget',
+  'netRecoveryFirstStep',
+  'jumpLandBuffer',
+  'overheadForwardScale',
+  'driveForwardScale',
+  'strokeTiming',
+];
+
+function generateM6ParamsTs(csvRelPath, totalRows, usableRows, r1, n3) {
+  const meta = (cal, scheme) => ({
     sourceCsv: csvRelPath,
     totalRows,
     measuredRows: usableRows,
-    events: calibrated.calibration,
-  };
+    scheme,
+    events: cal.calibration,
+  });
+  const getters = PARAM_KEYS.map(
+    (k) => `  get ${k}() {\n    return activeSet().${k};\n  },`
+  ).join('\n');
   return `/**
- * Auto-generated M6 video-timing calibration parameters.
+ * Auto-generated M6 video-timing calibration parameters (scripts/calibrate-timing.mjs, do not edit by hand).
  * Source: ${csvRelPath} (${usableRows} measured 1x rows / ${totalRows} total rows)
  *
  * Regenerate after adding measurements to the CSV:
- *   npm run m6:calibrate
- *   # or: npm run m6:apply
+ *   npm run m6:apply      # or: npm run m6:calibrate
  *
- * Active when MotionFlags.m6 is enabled (?motion=new, default).
- * Disable with ?motion=-m6 or ?motion=legacy for exact baseline A/B comparison.
+ * Two parameter sets:
+ *   M6_TIMING_PARAMS_R1  round 1 (M6): lab/game baselines, minSamples 5-10, no row weights (exact round-1 values)
+ *   M6_TIMING_PARAMS_N3  round 2 (N3): match-video priors, lab values only as upper bounds, minSamples 5,
+ *                        b4 = push-off -> next split-step landing, b5 = push-off -> first recovery step touchdown
+ * M6_TIMING_PARAMS reads the N3 set when motionOn('n3') (default) and the R1 set otherwise (?motion=r1 / -n3).
+ * Women: the CSV has no measured women's rows yet (V027-V038 empty), so both sets are male values; the game
+ * scales them for women by stature (211/183).
+ * Active when MotionFlags.m6 is enabled; ?motion=-m6 / legacy uses the hard-coded pre-M6 constants.
  */
+import { motionOn } from './MotionConfig';
 
 export interface M6StrokeTimingOverride {
   duration: number;
@@ -331,15 +494,21 @@ export interface M6EventCalibrationSummary {
   measuredMedianMs: number | null;
   measuredMeanMs: number | null;
   calibratedMs: number;
+  labMaxMs?: number;
 }
 
 export interface M6TimingParams {
-  /** Split-step animation duration (s), calibrated from event a2 */
+  /** Split-step animation duration (s): R1 = event a2 vs the animation length; N3 = loaded-foot landing (0.15 s) + a2 */
   splitStepDuration: number;
+  /** Split-step loaded-foot landing -> first step lift-off (s), event a2 (N3 target; R1: animation end - landing) */
+  splitLandToFirstStep: number;
   /** Net lunge heel-strike to push-off stance target (s), calibrated from event b3 */
   lungeStanceTarget: number;
-  /** Net lunge push-off to midcourt recovery target (s), calibrated from event b4 */
+  /** Net recovery (s). R1: push-off -> base (old b4). N3: push-off -> next split-step landing (b4), i.e. the
+   *  recovery pattern is split-ready (second recovery step down) this long after the lead foot lifts */
   netRecoveryTarget: number;
+  /** Net recovery: lead-foot push-off -> first recovery step touchdown (s), event b5 (R1: fixed 0.26 s) */
+  netRecoveryFirstStep: number;
   /** Jump-smash landing knee/hip absorption buffer (s), calibrated from event c2 */
   jumpLandBuffer: number;
   /** Overhead / smash curve forward-swing time scale, calibrated from event d1 */
@@ -350,19 +519,45 @@ export interface M6TimingParams {
   strokeTiming: Partial<Record<string, M6StrokeTimingOverride>>;
 }
 
-export const M6_TIMING_META: {
+export interface M6TimingMeta {
   sourceCsv: string;
   totalRows: number;
   measuredRows: number;
+  scheme: string;
   events: Record<string, M6EventCalibrationSummary>;
-} = ${JSON.stringify(meta, null, 2)};
+}
 
-export const M6_TIMING_PARAMS: M6TimingParams = ${JSON.stringify(calibrated.values, null, 2)};
+export const M6_TIMING_META_R1: M6TimingMeta = ${JSON.stringify(meta(r1, 'r1: lab/game baseline, minSamples 5-10'), null, 2)};
+
+export const M6_TIMING_PARAMS_R1: M6TimingParams = ${JSON.stringify(r1.values, null, 2)};
+
+export const M6_TIMING_META_N3: M6TimingMeta = ${JSON.stringify(meta(n3, 'n3: match prior, lab cap, minSamples 5, row weights'), null, 2)};
+
+export const M6_TIMING_PARAMS_N3: M6TimingParams = ${JSON.stringify(n3.values, null, 2)};
+
+function activeSet(): M6TimingParams {
+  return motionOn('n3') ? M6_TIMING_PARAMS_N3 : M6_TIMING_PARAMS_R1;
+}
+
+/** Active parameter set (N3 when motionOn('n3'), else R1); read it every time, flags can change at runtime */
+export const M6_TIMING_PARAMS: M6TimingParams = {
+${getters}
+};
+
+export function getM6TimingMeta(): M6TimingMeta {
+  return motionOn('n3') ? M6_TIMING_META_N3 : M6_TIMING_META_R1;
+}
 
 if (typeof window !== 'undefined') {
   (window as unknown as { __islandM6Timing: unknown }).__islandM6Timing = {
-    params: M6_TIMING_PARAMS,
-    meta: M6_TIMING_META,
+    get params() {
+      return activeSet();
+    },
+    get meta() {
+      return getM6TimingMeta();
+    },
+    r1: M6_TIMING_PARAMS_R1,
+    n3: M6_TIMING_PARAMS_N3,
   };
 }
 `;
@@ -482,12 +677,14 @@ function main() {
   lines.push('|---|---|---:|---:|---:|---|---:|---|');
 
   const statsByEvent = {};
+  const statsByEventW = {};
   for (const [ev, meta] of Object.entries(VALID_EVENTS)) {
     const rowsEv = usable.filter((r) => r.event === ev);
     const mCount = rowsEv.filter((r) => r.gender === 'M').length;
     const wCount = rowsEv.filter((r) => r.gender === 'W').length;
     const st = summarize(rowsEv.map((r) => r._ms));
     statsByEvent[ev] = st;
+    statsByEventW[ev] = summarizeWeighted(rowsEv);
     const base = getGameBaselineMs(ev, params);
     const baseStr = base ? `${base.label} = ${Math.round(base.ms)} ms` : '—';
     if (!st) {
@@ -501,30 +698,61 @@ function main() {
     }
   }
 
-  const calibrated = buildCalibratedParams(statsByEvent, params);
+  const calibratedR1 = buildCalibratedParamsR1(statsByEvent, params);
+  const calibratedN3 = buildCalibratedParamsN3(statsByEventW, params);
+
+  const weighted = usable.filter((r) => ROW_WEIGHTS[r.id]);
+  if (weighted.length > 0) {
+    lines.push('');
+    lines.push('## 權重不足 1 的資料列（N3，待重新量測）');
+    lines.push('');
+    for (const r of weighted) {
+      lines.push(`- \`${r.id}\` (\`${r.event}\`, ${r._ms} ms)：權重 ${ROW_WEIGHTS[r.id].weight}。${ROW_WEIGHTS[r.id].reason}`);
+    }
+  }
 
   lines.push('');
-  lines.push('## M6 CSV 校正輸出參數（信賴權重收縮 `w = n / (n + minSamples)`）');
+  lines.push('## N3（第二輪，預設）校正輸出：比賽先驗、實驗室值只當上限、`w = n / (n + 5)`');
   lines.push('');
-  lines.push('| 參數 | 來源事件 | 樣本 n | 權重 w | 基準值 (ms) | 實測中位數 (ms) | 套用值 (ms) |');
-  lines.push('|---|---|---:|---:|---:|---:|---:|');
+  lines.push('| 參數 | 來源事件 | 有效樣本 n | 權重 w | 比賽先驗 / 基準 (ms) | 上限 (ms) | 實測中位數 (ms) | 套用值 (ms) |');
+  lines.push('|---|---|---:|---:|---:|---:|---:|---:|');
   const eventTag = {
     splitStepDuration: 'a2',
+    splitLandToFirstStep: 'a2',
     lungeStanceTarget: 'b3',
     netRecoveryTarget: 'b4',
+    netRecoveryFirstStep: 'b5',
     jumpLandBuffer: 'c2',
     overheadOnset: 'd1',
     overheadFollowThrough: 'd3',
     driveForward: 'e1',
   };
-  for (const [key, info] of Object.entries(calibrated.calibration)) {
+  for (const [key, info] of Object.entries(calibratedN3.calibration)) {
+    lines.push(
+      `| \`${key}\` | \`${eventTag[key] ?? '—'}\` | ${info.n} | ${(info.weight * 100).toFixed(0)}% | ${info.baselineMs} | ${info.labMaxMs ?? '—'} | ${info.measuredMedianMs ?? '—'} | **${info.calibratedMs}** |`
+    );
+  }
+  lines.push('');
+  lines.push(
+    `- 遊戲用值：\`splitStepDuration = ${calibratedN3.values.splitStepDuration} s\`（先落地腳 ${SPLIT_LOADED_LAND_S} s + a2），` +
+      `\`lungeStanceTarget = ${calibratedN3.values.lungeStanceTarget} s\`，\`netRecoveryTarget = ${calibratedN3.values.netRecoveryTarget} s\`（蹬離 → 可做下一個分腿跳），` +
+      `\`netRecoveryFirstStep = ${calibratedN3.values.netRecoveryFirstStep} s\`，高壓隨揮動畫 ${Math.round((calibratedN3.values.strokeTiming.swing_overhead.duration - calibratedN3.values.strokeTiming.swing_overhead.contact) * 1000)} ms（下限 ${N3_MIN_OVERHEAD_FOLLOW_MS} ms）`
+  );
+  lines.push(`- \`overheadForwardScale = ${calibratedN3.values.overheadForwardScale}\`, \`driveForwardScale = ${calibratedN3.values.driveForwardScale}\``);
+  lines.push('- 女子：V027–V038 尚無量測值，不自行填值；女子仍用男子數值，遊戲依身高比例 211/183 縮放。');
+
+  lines.push('');
+  lines.push('## R1（第一輪，`?motion=r1` / `-n3`）校正輸出（信賴權重收縮 `w = n / (n + minSamples)`，保留原值）');
+  lines.push('');
+  lines.push('| 參數 | 來源事件 | 樣本 n | 權重 w | 基準值 (ms) | 實測中位數 (ms) | 套用值 (ms) |');
+  lines.push('|---|---|---:|---:|---:|---:|---:|');
+  for (const [key, info] of Object.entries(calibratedR1.calibration)) {
     lines.push(
       `| \`${key}\` | \`${eventTag[key] ?? '—'}\` | ${info.n} | ${(info.weight * 100).toFixed(0)}% | ${info.baselineMs} | ${info.measuredMedianMs ?? '—'} | **${info.calibratedMs}** |`
     );
   }
   lines.push('');
-  lines.push(`- \`overheadForwardScale = ${calibrated.values.overheadForwardScale}\`, \`driveForwardScale = ${calibrated.values.driveForwardScale}\``);
-
+  lines.push(`- \`overheadForwardScale = ${calibratedR1.values.overheadForwardScale}\`, \`driveForwardScale = ${calibratedR1.values.driveForwardScale}\``);
   lines.push('');
   lines.push('## 目前遊戲內讀取到的原始參數快照');
   lines.push('');
@@ -546,7 +774,7 @@ function main() {
   }
 
   if (args.writeParams) {
-    const tsCode = generateM6ParamsTs(path.relative(ROOT, args.csv), records.length, usable.length, calibrated);
+    const tsCode = generateM6ParamsTs(path.relative(ROOT, args.csv), records.length, usable.length, calibratedR1, calibratedN3);
     fs.mkdirSync(path.dirname(args.writeParams), { recursive: true });
     fs.writeFileSync(args.writeParams, tsCode, 'utf8');
     console.log(`[ok] Wrote M6 timing params to ${path.relative(ROOT, args.writeParams)}`);
