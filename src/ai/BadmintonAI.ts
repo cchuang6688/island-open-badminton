@@ -358,7 +358,8 @@ export class BadmintonAI {
         // profile (behind the stance), the profile itself carries the body through contact
         const jump = plan.shot?.isJumpSmash ?? false;
         const isOh = plan.point.y >= 1.8 && !jump;
-        const isLunge = Math.abs(plan.point.z) < 2.9 && plan.point.y < 1.3;
+        // front-court underhand / net contacts (the same split as the stroke choice: |z| <= 2.98, y < 1.85)
+        const isLunge = !isOh && Math.abs(plan.point.z) < 2.98 && plan.point.y < 1.85;
         if (isOh || isLunge) {
           let dirX = 0;
           let dirZ = -signZ; // toward the net

@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
 import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
-import { N2_LUNGE_STEP_TIME, N2_LUNGE_STOP, N2_OH_LAND } from './ContactMotion';
-import { FootworkPattern, samplePatternBody, m3On } from './FootworkPlanner';
+import { N2_LUNGE_STEP_TIME, N2_LUNGE_STOP, N2_OH_LAND, N2_RECOIL_STANCE_FRAC } from './ContactMotion';
+import { FootworkPattern, getLungeStanceTarget, samplePatternBody, m3On } from './FootworkPlanner';
 import { createCelMat } from './CelMaterial';
 import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
@@ -1130,7 +1130,18 @@ export class ProceduralCharacter {
   /** M3: in the absorbing part of a net lunge (from the strike until the push back may start) */
   public isInLungeHold(): boolean {
     if (this.animState !== 'swing_net_touch' && this.animState !== 'swing_underhand_lunge') return false;
+    if (motionOn('n2')) return !this.n2LungeRecoilReady();
     return this.animTimer - this.strokeContactTime < this.lungeHoldTime();
+  }
+
+  /**
+   * N2, free-running push back out of a net lunge (no recovery pattern): not before the knee-flexion
+   * peak, and not earlier after the heel strike than round 1 did relative to the stance target
+   * (0.22 s of the 0.603 s target), so the stance (read from M6TimingParams) is not cut short.
+   */
+  private n2LungeRecoilReady(): boolean {
+    if (this.animTimer - this.strokeContactTime < N2_LUNGE_STOP) return false;
+    return this.lungeStanceTimer < 0 || this.lungeStanceTimer >= getLungeStanceTarget() * N2_RECOIL_STANCE_FRAC;
   }
 
   /**
@@ -2016,7 +2027,7 @@ export class ProceduralCharacter {
     if (
       (this.animState === 'swing_net_touch' || this.animState === 'swing_underhand_lunge') &&
       !this.lungeRecoilFired &&
-      this.animTimer >= this.strokeContactTime + this.lungeHoldTime()
+      (motionOn('n2') ? this.n2LungeRecoilReady() : this.animTimer >= this.strokeContactTime + this.lungeHoldTime())
     ) {
       this.lungeRecoilFired = true;
       // M3: a running recovery pattern already carries the push back (no free-running recoil hop)

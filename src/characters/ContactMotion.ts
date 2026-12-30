@@ -38,6 +38,11 @@ export const N2_LUNGE_START = -0.25;
 export const N2_LUNGE_STOP = 0.07;
 /** Lunge: pelvis speed at the heel strike (brakes linearly to 0 at N2_LUNGE_STOP: ~0.6 m/s at contact) */
 export const N2_LUNGE_HEEL_SPEED = 1.5;
+/**
+ * Lunge, free-running push back (no recovery pattern): earliest start after the heel strike as a
+ * share of the lunge stance target (round 1: heel ~-60 ms, push at +160 ms = 0.22 s of 0.603 s)
+ */
+export const N2_RECOIL_STANCE_FRAC = 0.365;
 /** Lunge lead-foot swing (s) of the N2 heel-first lunge step */
 export const N2_LUNGE_STEP_TIME = 0.13;
 /** Overhead: front foot lands / weight is on the front foot (pelvis stopped) */
