@@ -2,7 +2,8 @@ import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
 import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
 import { N2_LUNGE_STEP_TIME, N2_LUNGE_STOP, N2_OH_LAND, N2_RECOIL_STANCE_FRAC } from './ContactMotion';
-import { FootworkPattern, getLungeStanceTarget, samplePatternBody, m3On } from './FootworkPlanner';
+import { FootworkPattern, getLungeStanceTarget, lungeLeadFore, samplePatternBody, m3On } from './FootworkPlanner';
+import { footworkParams } from './M6FootworkParams';
 import { createCelMat } from './CelMaterial';
 import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
@@ -1590,7 +1591,7 @@ export class ProceduralCharacter {
     const baseYaw = this.team === 'near' ? Math.PI : 0;
     const charLeftX = Math.cos(baseYaw);
     const charLeftZ = -Math.sin(baseYaw);
-    const halfWidth = this.getStature() * 0.25;
+    const halfWidth = this.getStature() * footworkParams(this.palette.gender).splitHalfWidth;
     const dirLen = Math.hypot(moveDirX, moveDirZ);
     // +1 = moving toward the character's left, -1 = toward the right, 0 = unknown
     const lateral = dirLen > 0.2 ? (moveDirX * charLeftX + moveDirZ * charLeftZ) / dirLen : 0;
@@ -2001,7 +2002,7 @@ export class ProceduralCharacter {
     let fore = isLeft ? 0.08 : -0.08;
 
     if (this.animState === 'split_step') {
-      lat = (isLeft ? 1 : -1) * this.getStature() * 0.25;
+      lat = (isLeft ? 1 : -1) * this.getStature() * footworkParams(this.palette.gender).splitHalfWidth;
       fore = 0;
     } else if (
       this.animState === 'prep_lunge' ||
@@ -2010,8 +2011,8 @@ export class ProceduralCharacter {
     ) {
       // Textbook badminton front-court lunge: right lead foot reaches far forward, left trails far behind!
       lat = isLeft ? 0.20 : -0.14;
-      // M3: lead foot ~0.5 m ahead keeps the front shin near vertical over the ankle
-      fore = isLeft ? -0.54 : m3On() ? 0.5 : 0.62;
+      // M3: lead foot ~0.5 m ahead keeps the front shin near vertical over the ankle (footworkParams().lungeLead)
+      fore = isLeft ? -0.54 : lungeLeadFore(this.palette.gender);
     } else if (
       this.animState === 'prep_overhead' ||
       this.animState === 'swing_overhead' ||
@@ -3392,7 +3393,7 @@ export class ProceduralCharacter {
         // N3: the hop keeps its round-1 length; after landing the loaded squat is held until the first step
         const pHop = Math.min(1, this.animTimer / Math.max(0.01, splitHopDuration(this.animDuration)));
         const hop = Math.sin(pHop * Math.PI);
-        pose.bodyY += hop * 0.17 - (1 - hop) * 0.16;
+        pose.bodyY += hop * 0.17 - (1 - hop) * footworkParams(this.palette.gender).splitPelvisDrop;
         pose.bodyPitch = 0.30;
         pose.lHipX = -0.72;
         pose.rHipX = -0.72;

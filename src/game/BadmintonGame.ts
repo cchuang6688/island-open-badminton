@@ -2240,6 +2240,7 @@ export class BadmintonGame {
           ? actor.getLoadedFootWorld(decision.moveTargetX - actor.pos.x, decision.moveTargetZ - actor.pos.z)
           : undefined,
         feet: m3 ? { L: actor.getFootWorld(true), R: actor.getFootWorld(false) } : undefined,
+        gender: actor.palette.gender,
       });
       if (pattern) {
         actor.startFootPattern(pattern, this.shotSequence);
@@ -2272,6 +2273,7 @@ export class BadmintonGame {
           stanceSoFar: actor.getLungeStanceTime(),
           leftFoot: actor.getFootWorld(true),
           rightFoot: actor.getFootWorld(false),
+          gender: actor.palette.gender,
         });
         if (pattern) {
           actor.startFootPattern(pattern, this.shotSequence);

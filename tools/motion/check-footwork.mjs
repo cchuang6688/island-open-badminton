@@ -26,6 +26,7 @@ const srcs = [
   'src/characters/FootworkProfile.ts',
   'src/characters/FootworkPlanner.ts',
   'src/characters/M6TimingParams.ts',
+  'src/characters/M6FootworkParams.ts',
   'src/characters/MotionConfig.ts',
   'src/engine/MovementModel.ts',
 ].map((f) => join(repo, f));

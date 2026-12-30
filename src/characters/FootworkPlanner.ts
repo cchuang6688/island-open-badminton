@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { MoveLimits, timeToCover } from '../engine/MovementModel';
 import { motionOn } from './MotionConfig';
 import { M6_TIMING_PARAMS } from './M6TimingParams';
+import { footworkParams } from './M6FootworkParams';
 import { CubicLeadIn, P2, PelvisProfile, buildPelvisProfile, samplePelvisProfile } from './FootworkProfile';
 
 /** M3 switch (per-step push-off pelvis, recovery patterns, lunge details) */
@@ -79,9 +80,15 @@ export interface FootworkPattern {
   hold?: number;
 }
 
-/** Lunge lead-foot distance ahead of the pelvis. M3: ~0.5 m keeps the front shin near vertical */
-export function lungeLeadFore(): number {
-  return m3On() ? 0.5 : 0.62;
+/** Character gender as the game palette writes it ('F' = women); footworkParams() maps it */
+export type FootworkGender = 'M' | 'F' | 'W';
+
+/**
+ * Lunge lead-foot distance ahead of the pelvis. M3: ~0.5 m keeps the front shin near vertical
+ * (footworkParams().lungeLead, video-calibrated per gender when M6 is on); legacy 0.62 m.
+ */
+export function lungeLeadFore(gender?: FootworkGender): number {
+  return m3On() ? footworkParams(gender).lungeLead : 0.62;
 }
 
 /** Pattern total time for an approach: M3 leaves time slack for the per-step pulse and smooth start */
@@ -109,6 +116,7 @@ function attachProfile(
     hold?: number;
     vEnd?: number;
     feet?: { L: THREE.Vector3; R: THREE.Vector3 };
+    gender?: FootworkGender;
   }
 ): void {
   const start = pat.steps[0].bodyFrom;
@@ -198,18 +206,20 @@ function attachProfile(
     startRamp: loaded ? 0.07 : 0.12,
     hold: opts.hold ?? 0,
   });
-  if (opts.feet) fitStepsToPelvis(pat, opts.feet);
+  if (opts.feet) fitStepsToPelvis(pat, opts.feet, footworkParams(opts.gender).plantedReach);
 }
 
-/** Planted feet must stay inside the leg IK tether (0.96 m) or the IK drags them (foot sliding) */
-const PLANTED_REACH = 0.86;
+/**
+ * Planted feet must stay inside the leg IK tether (0.96 m) or the IK drags them (foot sliding):
+ * footworkParams().plantedReach (0.86 m before calibration, clamped to 0.74-0.92 m).
+ */
 
 /**
  * M3: the speed profile can carry the pelvis away from a planted foot earlier than the step table
  * assumed. Lift such a foot earlier (same landing time, longer swing) so no planted foot is ever
- * further than PLANTED_REACH from the pelvis.
+ * further than `reach` (footworkParams().plantedReach) from the pelvis.
  */
-function fitStepsToPelvis(pat: FootworkPattern, feet: { L: THREE.Vector3; R: THREE.Vector3 }): void {
+function fitStepsToPelvis(pat: FootworkPattern, feet: { L: THREE.Vector3; R: THREE.Vector3 }, reach: number): void {
   const prof = pat.profile;
   if (!prof) return;
   const q: P2 = { x: 0, z: 0 };
@@ -222,7 +232,7 @@ function fitStepsToPelvis(pat: FootworkPattern, feet: { L: THREE.Vector3; R: THR
     const from = Math.max(lastLand[f], holdUntil);
     for (let t = from; t < st.start; t += 1 / 120) {
       samplePelvisProfile(prof, t, q);
-      if (Math.hypot(q.x - planted[f].x, q.z - planted[f].z) > PLANTED_REACH) {
+      if (Math.hypot(q.x - planted[f].x, q.z - planted[f].z) > reach) {
         const ns = Math.max(lastLand[f] + 0.02, t - 0.03);
         if (ns < st.start) {
           st.start = ns;
@@ -263,12 +273,15 @@ export function planFootwork(p: {
   feet?: { L: THREE.Vector3; R: THREE.Vector3 };
   /** N2: false = the net pattern ends with a small racket-foot step (the heel-first lunge step is timed to contact separately) */
   lungeAtEnd?: boolean;
+  /** Character gender (palette 'M' / 'F'): picks the per-gender footwork calibration (M6FootworkParams) */
+  gender?: FootworkGender;
 }): FootworkPattern | null {
   const d = tmp.subVectors(p.goal, p.pos).setY(0);
   const D = d.length();
   if (D < 0.55) return null;
   const df = d.dot(p.fwd);
   const dr = d.dot(p.right);
+  const fp = footworkParams(p.gender);
 
   let zone: FootworkZone;
   if (df > 0.5 && p.isFrontCourtContact) zone = dr >= -0.15 ? 'FH_NET' : 'BH_NET';
@@ -299,10 +312,10 @@ export function planFootwork(p: {
     case 'FH_NET':
     case 'BH_NET': {
       const side = zone === 'FH_NET' ? 1 : -1;
-      if (D > 2.3) {
+      if (D > fp.netThreeStepDist) {
         specs.push({ foot: 'R', kind: 'small', land: at(0.28, 0, 0.12), body: at(0.25), lift: 0.08, w: 0.8 });
         specs.push({ foot: 'L', kind: 'cross', land: at(0.58, 0, -0.14), body: at(0.55), lift: 0.11, w: 1.0 });
-      } else if (D > 1.25) {
+      } else if (D > fp.netTwoStepDist) {
         specs.push({ foot: 'L', kind: 'small', land: at(0.42, 0, -0.16), body: at(0.4), lift: 0.09, w: 0.9 });
       }
       // Racket-foot lunge: lead foot lands well ahead of the pelvis, heel first, on the contact beat
@@ -321,7 +334,7 @@ export function planFootwork(p: {
         specs.push({
           foot: 'R',
           kind: 'lunge',
-          land: goal.clone().addScaledVector(p.fwd, lungeLeadFore()).addScaledVector(p.right, 0.14 * side),
+          land: goal.clone().addScaledVector(p.fwd, lungeLeadFore(p.gender)).addScaledVector(p.right, 0.14 * side),
           body: goal,
           lift: 0.12,
           w: 1.4,
@@ -334,7 +347,7 @@ export function planFootwork(p: {
       const side = zone === 'FH_REAR' ? 1 : -1;
       // Pivot: racket foot steps back & out while the hips turn side-on
       specs.push({ foot: 'R', kind: 'pivot', land: at(0.32, -0.05, 0.22 * side), body: at(0.3), lift: 0.08, w: 1.0 });
-      if (D > 1.4) {
+      if (D > fp.rearChasseDist) {
         // Chasse: left foot closes behind the right without crossing, right foot goes back again
         specs.push({ foot: 'L', kind: 'chasse', land: at(0.6, 0.22, -0.12 * side), body: at(0.62), lift: 0.06, w: 0.75 });
       }
@@ -347,7 +360,7 @@ export function planFootwork(p: {
         lift: 0.07,
         w: 1.0,
       });
-      if (D > 1.4) {
+      if (D > fp.rearChasseDist) {
         specs.push({
           foot: 'L',
           kind: 'small',
@@ -360,16 +373,16 @@ export function planFootwork(p: {
       break;
     }
     case 'FH_SIDE': {
-      if (D > 1.3) {
+      if (D > fp.sideChasseDist) {
         specs.push({ foot: 'L', kind: 'chasse', land: at(0.45, 0, -0.28), body: at(0.45), lift: 0.06, w: 0.8 });
       }
-      specs.push({ foot: 'R', kind: 'side', land: goal.clone().addScaledVector(p.right, 0.42), body: goal, lift: 0.08, w: 1.2 });
+      specs.push({ foot: 'R', kind: 'side', land: goal.clone().addScaledVector(p.right, fp.fhSideStep), body: goal, lift: 0.08, w: 1.2 });
       break;
     }
     case 'BH_SIDE': {
       // Pivot on the left foot, then the racket foot crosses over toward the backhand side
       specs.push({ foot: 'L', kind: 'pivot', land: at(0.35, -0.08, -0.2), body: at(0.3), lift: 0.06, w: 0.8 });
-      specs.push({ foot: 'R', kind: 'cross', land: goal.clone().addScaledVector(p.right, -0.38), body: goal, lift: 0.1, w: 1.2 });
+      specs.push({ foot: 'R', kind: 'cross', land: goal.clone().addScaledVector(p.right, -fp.bhSideCross), body: goal, lift: 0.1, w: 1.2 });
       break;
     }
   }
@@ -377,7 +390,7 @@ export function planFootwork(p: {
   // Distribute the time over the steps by weight; consecutive steps overlap slightly (the next foot
   // leaves as the previous one is landing) which is what makes a chasse / run read as continuous.
   const wSum = specs.reduce((a, s) => a + s.w, 0);
-  const overlap = 0.18;
+  const overlap = fp.overlap;
   const effective = total / (1 - overlap * ((specs.length - 1) / Math.max(1, specs.length)));
   const steps: PlannedFootStep[] = [];
   let clock = 0;
@@ -401,7 +414,7 @@ export function planFootwork(p: {
   const last = steps[steps.length - 1];
   const pattern: FootworkPattern = { zone, steps, goal, totalTime: last.start + last.duration };
   if (m3On()) {
-    attachProfile(pattern, p.limits, { vel: p.vel, pushFoot: p.pushFoot, feet: p.feet });
+    attachProfile(pattern, p.limits, { vel: p.vel, pushFoot: p.pushFoot, feet: p.feet, gender: p.gender });
     // the profile could only fit by exceeding the movement limits a lot: leave it to free running
     if (pattern.profile && pattern.profile.limitScale > MAX_LIMIT_SCALE) return null;
   }
@@ -447,10 +460,14 @@ export function samplePatternBody(pattern: FootworkPattern, clock: number, out: 
   return clock >= pattern.totalTime;
 }
 
-/** Rear-foot action out of a net lunge from the time available until the next opponent contact */
-export function chooseLungeRearFoot(timeAvail: number): LungeRearFoot {
-  if (timeAvail < 0.75) return 'hop'; // no time: quick recovery hop off both feet
-  if (timeAvail < 1.05) return 'drag'; // rear foot drags in during the stance, recovery starts sooner
+/**
+ * Rear-foot action out of a net lunge from the time available until the next opponent contact.
+ * Thresholds: footworkParams().rearFootHopBelow / rearFootDragBelow (0.75 / 1.05 s before calibration).
+ */
+export function chooseLungeRearFoot(timeAvail: number, gender?: FootworkGender): LungeRearFoot {
+  const fp = footworkParams(gender);
+  if (timeAvail < fp.rearFootHopBelow) return 'hop'; // no time: quick recovery hop off both feet
+  if (timeAvail < fp.rearFootDragBelow) return 'drag'; // rear foot drags in during the stance, recovery starts sooner
   return 'stepin'; // time to spare: rear foot is lifted and stepped in before the push back
 }
 
@@ -505,6 +522,8 @@ export function planRecovery(p: {
   stanceSoFar?: number;
   leftFoot: THREE.Vector3;
   rightFoot: THREE.Vector3;
+  /** Character gender (palette 'M' / 'F'): picks the per-gender footwork calibration (M6FootworkParams) */
+  gender?: FootworkGender;
 }): FootworkPattern | null {
   const d = new THREE.Vector3().subVectors(p.goal, p.pos).setY(0);
   const D = d.length();
@@ -533,7 +552,7 @@ export function planRecovery(p: {
   if (p.kind === 'net') {
     if (df > -0.3) return null; // base must be behind the lunge
     zone = 'RECOVER_FROM_NET';
-    rearFoot = chooseLungeRearFoot(p.timeAvail);
+    rearFoot = chooseLungeRearFoot(p.timeAvail, p.gender);
     const stance = Math.max(0, p.stanceSoFar ?? 0);
     // the lead (racket) foot lifts when the stance reaches its target; the pelvis starts pushing
     // back (lead foot still planted) ~0.26 s before that
@@ -654,7 +673,7 @@ export function planRecovery(p: {
   }
   const totalTime = Math.max(...steps.map((st) => st.start + st.duration));
   const pattern: FootworkPattern = { zone, steps, goal, totalTime, recovery: true, rearFoot, leadLiftAt, hold };
-  attachProfile(pattern, p.limits, { vel: p.vel, hold, feet: { L: p.leftFoot, R: p.rightFoot } });
+  attachProfile(pattern, p.limits, { vel: p.vel, hold, feet: { L: p.leftFoot, R: p.rightFoot }, gender: p.gender });
   if (pattern.profile && pattern.profile.limitScale > MAX_LIMIT_SCALE) return null;
   if (p.kind === 'net') {
     const push = pattern.steps.find((st) => st.kind === 'push');

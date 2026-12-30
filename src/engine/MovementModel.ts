@@ -1,5 +1,6 @@
 import type { ProceduralCharacter } from '../characters/ProceduralCharacter';
 import { RealismMode } from '../types';
+import { footworkParams } from '../characters/M6FootworkParams';
 
 /**
  * Shared on-court movement model (used by the movement integrator AND by the AI contact planner,
@@ -15,6 +16,10 @@ export interface MoveLimits {
   decel: number; // m/s^2 (braking)
 }
 
+/**
+ * Hard-coded ceilings. The 'sim' row is what M6 footwork calibration starts from: getMoveLimits() reads
+ * footworkParams(gender).move instead (identical until video rows are added; ?motion=-m6 -> this row).
+ */
 export const MOVE_PROFILE: Record<RealismMode, MoveLimits> = {
   sim: { vmax: 3.8, accel: 10, decel: 15 },
   arcade: { vmax: 4.5, accel: 12, decel: 17 },
@@ -43,7 +48,7 @@ export function timeToCover(d: number, lim: MoveLimits): number {
  * A well-timed split step does not raise top speed; it sharpens the first step (acceleration).
  */
 export function getMoveLimits(actor: ProceduralCharacter, mode: RealismMode, scale = 1): MoveLimits {
-  const base = MOVE_PROFILE[mode];
+  const base = mode === 'sim' ? footworkParams(actor.palette.gender).move : MOVE_PROFILE[mode];
   const stamina = actor.getSpeedMultiplier();
   const firstStep = actor.splitStepBoostTimer > 0 ? 1.35 : 1.0;
   return {
