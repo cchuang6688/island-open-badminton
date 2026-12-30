@@ -870,6 +870,22 @@ def extract_from_video_full(
 
     hom = _resolve_homography(court_px) if footwork else None
     hom_tried = bool(court_px) or not footwork
+    all_items = manifest.get("frames", [])
+    if footwork and hom is None and all_items:
+        step = max(1, len(all_items) // 12)
+        best_hom = None
+        for sample_item in all_items[::step]:
+            s_img = cv2.imread(str(base_dir / sample_item["file"]))
+            if s_img is None or not is_broadcast_rear_frame(s_img):
+                continue
+            cand_hom = _resolve_homography(None, s_img)
+            if cand_hom is not None and (best_hom is None or cand_hom.quality > best_hom.quality):
+                best_hom = cand_hom
+                if best_hom.quality >= 0.84:
+                    break
+        if best_hom is not None:
+            hom = best_hom
+            hom_tried = True
     idx = 0
     try:
         while True:
@@ -979,6 +995,22 @@ def extract_from_frames_manifest_full(
         court_px = manifest.get("court_px")
     hom = _resolve_homography(court_px) if footwork else None
     hom_tried = bool(court_px) or not footwork
+    all_items = manifest.get("frames", [])
+    if footwork and hom is None and all_items:
+        step = max(1, len(all_items) // 12)
+        best_hom = None
+        for sample_item in all_items[::step]:
+            s_img = cv2.imread(str(base_dir / sample_item["file"]))
+            if s_img is None or not is_broadcast_rear_frame(s_img):
+                continue
+            cand_hom = _resolve_homography(None, s_img)
+            if cand_hom is not None and (best_hom is None or cand_hom.quality > best_hom.quality):
+                best_hom = cand_hom
+                if best_hom.quality >= 0.84:
+                    break
+        if best_hom is not None:
+            hom = best_hom
+            hom_tried = True
 
     pose_near = _PoseWrapper()
     pose_far = _PoseWrapper()
@@ -1074,6 +1106,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fps", type=float, default=30.0, help="Fallback FPS if container header is missing")
     parser.add_argument("--max-seconds", type=float, default=None, help="Optional limit for quick smoke scans")
     parser.add_argument("--min-conf", type=float, default=qc_filter.DEFAULT_MIN_CONFIDENCE, help="QC minimum pose confidence")
+    parser.add_argument("--footwork-min-conf", type=float, default=0.60, help="QC minimum confidence for footwork kinematics [0.60]")
     parser.add_argument("--out-raw", default="", help="Optional path to dump raw pre-QC JSON rows")
     parser.add_argument("--merge-csv", default="docs/timing/video-timing-data.csv", help="Master CSV path for Stage 3 QC merge")
     parser.add_argument(
@@ -1158,7 +1191,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         fw_res = qc_filter.merge_footwork_into_csv(
             fw_rows,
             Path(args.footwork_csv),
-            min_conf=args.min_conf,
+            min_conf=args.footwork_min_conf,
             allow_local_url=True,
             write=bool(args.write),
         )

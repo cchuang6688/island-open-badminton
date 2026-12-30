@@ -498,7 +498,7 @@ class TestFootworkQc(unittest.TestCase):
         row = self.good()
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "fk.csv"
-            target.write_text(FOOTWORK_CSV.read_text(encoding="utf-8"), encoding="utf-8")
+            target.write_text(FOOTWORK_CSV.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
             res = qc_filter.merge_footwork_into_csv([row, dict(row)], target, write=True)
             self.assertEqual(res["accepted"], 1)
             self.assertEqual(res["duplicates"], 1)
@@ -538,20 +538,21 @@ class TestFootworkEndToEnd(unittest.TestCase):
         self.assertIn(("FH_NET", "approach"), zones)
         self.assertIn(("RECOVER_FROM_NET", "recovery"), zones)
         self.assertIn(("SPLIT", "split"), zones)
+        before_real = FOOTWORK_CSV.read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "footwork.csv"
-            target.write_text(FOOTWORK_CSV.read_text(encoding="utf-8"), encoding="utf-8")
+            target.write_text(before_real.splitlines()[0] + "\n", encoding="utf-8")
             res = qc_filter.merge_footwork_into_csv(rows, target, write=True)
             self.assertEqual(res["rejected"], 0, res["rejected_details"])
             self.assertEqual(res["accepted"], len(rows))
             lines = target.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(lines[0], FOOTWORK_CSV.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(lines[0], before_real.splitlines()[0])
             self.assertEqual(len(lines), 1 + len(rows))
             # re-running is idempotent
             res2 = qc_filter.merge_footwork_into_csv(rows, target, write=True)
             self.assertEqual(res2["accepted"], 0)
-        # the real data file stays header-only
-        self.assertEqual(len(FOOTWORK_CSV.read_text(encoding="utf-8").strip().splitlines()), 1)
+        # the real data file is untouched by the temp-dir test
+        self.assertEqual(FOOTWORK_CSV.read_text(encoding="utf-8"), before_real)
 
     def test_extract_timing_cli_merges_footwork(self) -> None:
         """main() with a stubbed video reader (no cv2 / mediapipe here): --write merges the footwork
@@ -568,7 +569,7 @@ class TestFootworkEndToEnd(unittest.TestCase):
             video = Path(tmp) / "clip.mp4"
             video.write_bytes(b"")
             fw_csv = Path(tmp) / "fw.csv"
-            fw_csv.write_text(FOOTWORK_CSV.read_text(encoding="utf-8"), encoding="utf-8")
+            fw_csv.write_text(FOOTWORK_CSV.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
             timing_csv = Path(tmp) / "timing.csv"
             fake = {"timing": [], "footwork": rows, "view_quality": "homography", "homography_rms_m": 0.0}
             with mock.patch.object(extract_timing, "extract_from_video_full", return_value=fake) as m:

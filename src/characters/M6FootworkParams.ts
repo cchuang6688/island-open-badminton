@@ -1,6 +1,6 @@
 /**
  * Auto-generated M6 footwork calibration parameters (scripts/calibrate-footwork.mjs, do not edit by hand).
- * Source: docs/timing/footwork-kinematics-data.csv (0 usable rows: M 0, W 0; 0 rows in the file,
+ * Source: docs/timing/footwork-kinematics-data.csv (9 usable rows: M 6, W 3; 9 rows in the file,
  * ignored: 0 synthetic, 0 conf < 0.6, 0 without gender)
  *
  * Regenerate after adding measurements to the CSV:
@@ -87,18 +87,18 @@ export const M6_FOOTWORK_PARAMS_BY_GENDER: { M: FootworkParams; W: FootworkParam
     "rearChasseDist": 1.4,
     "sideChasseDist": 1.3,
     "lungeLead": 0.5,
-    "plantedReach": 0.86,
-    "fhSideStep": 0.42,
+    "plantedReach": 0.834,
+    "fhSideStep": 0.412,
     "bhSideCross": 0.38,
-    "overlap": 0.18,
-    "splitHalfWidth": 0.25,
-    "splitPelvisDrop": 0.16,
+    "overlap": 0.238,
+    "splitHalfWidth": 0.216,
+    "splitPelvisDrop": 0.126,
     "rearFootHopBelow": 0.75,
     "rearFootDragBelow": 1.05,
     "move": {
-      "vmax": 3.8,
-      "accel": 10,
-      "decel": 15
+      "vmax": 3.875,
+      "accel": 10.295,
+      "decel": 15.028
     }
   },
   "W": {
@@ -111,8 +111,8 @@ export const M6_FOOTWORK_PARAMS_BY_GENDER: { M: FootworkParams; W: FootworkParam
     "fhSideStep": 0.42,
     "bhSideCross": 0.38,
     "overlap": 0.18,
-    "splitHalfWidth": 0.25,
-    "splitPelvisDrop": 0.16,
+    "splitHalfWidth": 0.226,
+    "splitPelvisDrop": 0.171,
     "rearFootHopBelow": 0.75,
     "rearFootDragBelow": 1.05,
     "move": {
@@ -127,13 +127,13 @@ export const M6_FOOTWORK_META = {
   "sourceCsv": "docs/timing/footwork-kinematics-data.csv",
   "minConf": 0.6,
   "rows": {
-    "total": 0,
-    "used": 0,
+    "total": 9,
+    "used": 9,
     "synthetic": 0,
     "lowConf": 0,
     "noGender": 0,
-    "M": 0,
-    "W": 0
+    "M": 6,
+    "W": 3
   },
   "stature": {
     "M": 1.8,
@@ -190,7 +190,7 @@ export const M6_FOOTWORK_META = {
         0.9,
         1.9
       ],
-      "detail": "rows 0, no separable step counts"
+      "detail": "rows 1, no separable step counts"
     },
     "lungeLead": {
       "n": 0,
@@ -206,12 +206,12 @@ export const M6_FOOTWORK_META = {
       "detail": "FH_NET + BH_NET"
     },
     "plantedReach": {
-      "n": 0,
+      "n": 1,
       "minSamples": 8,
-      "weight": 0,
+      "weight": 0.111,
       "baseline": 0.86,
-      "measured": null,
-      "calibrated": 0.86,
+      "measured": 0.63,
+      "calibrated": 0.834,
       "clamp": [
         0.74,
         0.92
@@ -219,12 +219,12 @@ export const M6_FOOTWORK_META = {
       "detail": "all zones"
     },
     "fhSideStep": {
-      "n": 0,
+      "n": 1,
       "minSamples": 8,
-      "weight": 0,
+      "weight": 0.111,
       "baseline": 0.42,
-      "measured": null,
-      "calibrated": 0.42,
+      "measured": 0.346,
+      "calibrated": 0.412,
       "clamp": [
         0.3,
         0.55
@@ -245,12 +245,12 @@ export const M6_FOOTWORK_META = {
       "detail": "BH_SIDE, |x|"
     },
     "overlap": {
-      "n": 0,
+      "n": 1,
       "minSamples": 8,
-      "weight": 0,
+      "weight": 0.111,
       "baseline": 0.18,
-      "measured": null,
-      "calibrated": 0.18,
+      "measured": 0.7,
+      "calibrated": 0.238,
       "clamp": [
         0.05,
         0.35
@@ -258,12 +258,12 @@ export const M6_FOOTWORK_META = {
       "detail": "approach + recovery"
     },
     "splitHalfWidth": {
-      "n": 0,
+      "n": 5,
       "minSamples": 8,
-      "weight": 0,
+      "weight": 0.385,
       "baseline": 0.25,
-      "measured": null,
-      "calibrated": 0.25,
+      "measured": 0.161,
+      "calibrated": 0.216,
       "clamp": [
         0.18,
         0.32
@@ -271,12 +271,12 @@ export const M6_FOOTWORK_META = {
       "detail": "stature 1.8 m"
     },
     "splitPelvisDrop": {
-      "n": 0,
+      "n": 4,
       "minSamples": 15,
-      "weight": 0,
+      "weight": 0.211,
       "baseline": 0.16,
-      "measured": null,
-      "calibrated": 0.16,
+      "measured": 0,
+      "calibrated": 0.126,
       "clamp": [
         0.08,
         0.24
@@ -310,12 +310,12 @@ export const M6_FOOTWORK_META = {
       "detail": "rows 0, both classes needed"
     },
     "move.vmax": {
-      "n": 0,
+      "n": 1,
       "minSamples": 10,
-      "weight": 0,
+      "weight": 0.091,
       "baseline": 3.8,
-      "measured": null,
-      "calibrated": 3.8,
+      "measured": 4.626,
+      "calibrated": 3.875,
       "clamp": [
         3,
         4.6
@@ -323,12 +323,12 @@ export const M6_FOOTWORK_META = {
       "detail": "p90 of segment peaks"
     },
     "move.accel": {
-      "n": 0,
+      "n": 1,
       "minSamples": 10,
-      "weight": 0,
+      "weight": 0.091,
       "baseline": 10,
-      "measured": null,
-      "calibrated": 10,
+      "measured": 13.24,
+      "calibrated": 10.295,
       "clamp": [
         6,
         14
@@ -336,12 +336,12 @@ export const M6_FOOTWORK_META = {
       "detail": "p90 of segment peaks"
     },
     "move.decel": {
-      "n": 0,
+      "n": 1,
       "minSamples": 10,
-      "weight": 0,
+      "weight": 0.091,
       "baseline": 15,
-      "measured": null,
-      "calibrated": 15,
+      "measured": 15.31,
+      "calibrated": 15.028,
       "clamp": [
         9,
         20
@@ -468,12 +468,12 @@ export const M6_FOOTWORK_META = {
       "detail": "approach + recovery"
     },
     "splitHalfWidth": {
-      "n": 0,
+      "n": 3,
       "minSamples": 8,
-      "weight": 0,
+      "weight": 0.273,
       "baseline": 0.25,
-      "measured": null,
-      "calibrated": 0.25,
+      "measured": 0.161,
+      "calibrated": 0.226,
       "clamp": [
         0.18,
         0.32
@@ -481,12 +481,12 @@ export const M6_FOOTWORK_META = {
       "detail": "stature 1.66 m"
     },
     "splitPelvisDrop": {
-      "n": 0,
+      "n": 1,
       "minSamples": 15,
-      "weight": 0,
+      "weight": 0.063,
       "baseline": 0.16,
-      "measured": null,
-      "calibrated": 0.16,
+      "measured": 0.33,
+      "calibrated": 0.171,
       "clamp": [
         0.08,
         0.24

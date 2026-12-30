@@ -293,70 +293,126 @@ def detect_court_homography(frame_bgr: Any, *, min_support: float = 0.55) -> Opt
         return None
     h, w = frame_bgr.shape[:2]
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    white = cv2.inRange(hsv, (0, 0, 175), (180, 65, 255))
-    edges = cv2.Canny(white, 50, 150)
-    segs = cv2.HoughLinesP(edges, 1, np.pi / 360, threshold=60, minLineLength=max(40, w // 12), maxLineGap=10)
+    # Restrict white-line search to the green/teal court mat region so stadium ad-boards
+    # and scoreboards cannot hijack the outermost baseline/sideline picks.
+    green = cv2.inRange(hsv, (35, 30, 30), (105, 255, 240))
+    green = cv2.morphologyEx(green, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
+    cnts, _ = cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    court_mask = np.zeros((h, w), dtype=np.uint8)
+    if cnts:
+        biggest = max(cnts, key=cv2.contourArea)
+        if cv2.contourArea(biggest) > 0.08 * h * w:
+            hull = cv2.convexHull(biggest)
+            cv2.drawContours(court_mask, [hull], -1, 255, thickness=-1)
+            court_mask = cv2.dilate(court_mask, np.ones((17, 17), np.uint8))
+    if np.count_nonzero(court_mask) == 0:
+        court_mask[int(0.18 * h) : int(0.98 * h), int(0.05 * w) : int(0.95 * w)] = 255
+
+    white = cv2.inRange(hsv, (0, 0, 160), (180, 75, 255))
+    white = cv2.bitwise_and(white, court_mask)
+    edges = cv2.Canny(white, 40, 130)
+    segs = cv2.HoughLinesP(edges, 1, np.pi / 360, threshold=40, minLineLength=max(30, w // 18), maxLineGap=14)
     if segs is None or len(segs) < 4:
         return None
     horiz: List[Tuple[float, float, float, float]] = []
     slant: List[Tuple[float, float, float, float]] = []
-    for s in segs[:, 0, :]:
+    for s in segs.reshape(-1, 4):
         x1, y1, x2, y2 = map(float, s)
         ang = abs(math.degrees(math.atan2(y2 - y1, x2 - x1))) % 180.0
         ang = min(ang, 180.0 - ang)
-        if ang < 8.0:
+        if ang < 7.0:
             horiz.append((x1, y1, x2, y2))
-        elif 25.0 < ang < 85.0:
+        elif 30.0 < ang < 85.0:
             slant.append((x1, y1, x2, y2))
     if len(horiz) < 2 or len(slant) < 2:
         return None
+
+    # Cluster near-duplicate segments by y (horizontal) and x_at_mid (slanted)
     horiz.sort(key=lambda l: 0.5 * (l[1] + l[3]))
-    far_base, near_base = horiz[0], horiz[-1]
-    if 0.5 * (near_base[1] + near_base[3]) - 0.5 * (far_base[1] + far_base[3]) < 0.2 * h:
+    horiz_u: List[Tuple[float, float, float, float]] = []
+    for seg in horiz:
+        ym = 0.5 * (seg[1] + seg[3])
+        if not horiz_u or abs(ym - 0.5 * (horiz_u[-1][1] + horiz_u[-1][3])) > 0.015 * h:
+            horiz_u.append(seg)
+    if len(horiz_u) < 2:
         return None
 
     def x_at_mid(l: Tuple[float, float, float, float]) -> float:
         x1, y1, x2, y2 = l
-        ym = 0.5 * h
+        ym = 0.55 * h
         if abs(y2 - y1) < 1e-6:
             return 0.5 * (x1 + x2)
         return x1 + (ym - y1) * (x2 - x1) / (y2 - y1)
 
     slant.sort(key=x_at_mid)
-    left, right = slant[0], slant[-1]
-    corners = [
-        _line_intersection(far_base, left),
-        _line_intersection(far_base, right),
-        _line_intersection(near_base, left),
-        _line_intersection(near_base, right),
-    ]
-    if any(c is None for c in corners):
+    slant_u: List[Tuple[float, float, float, float]] = []
+    for seg in slant:
+        xm = x_at_mid(seg)
+        if not slant_u or abs(xm - x_at_mid(slant_u[-1])) > 0.015 * w:
+            slant_u.append(seg)
+    if len(slant_u) < 2:
         return None
-    img_pts = [c for c in corners if c is not None]
-    if not all(-0.2 * w <= u <= 1.2 * w and -0.2 * h <= v <= 1.2 * h for u, v in img_pts):
-        return None
-    crt_pts = [COURT_POINTS["far_left"], COURT_POINTS["far_right"], COURT_POINTS["near_left"], COURT_POINTS["near_right"]]
-    try:
-        hom = homography_from_pairs(img_pts, crt_pts, source="auto_lines")
-    except ValueError:
-        return None
-    # verification: white support along lines the fit did not use
+
     check_lines = [
         (COURT_POINTS["near_short_service_left_doubles"], COURT_POINTS["near_short_service_right_doubles"]),
         (COURT_POINTS["far_short_service_left_doubles"], COURT_POINTS["far_short_service_right_doubles"]),
         (COURT_POINTS["near_short_service_centre"], COURT_POINTS["near_baseline_centre"]),
+        (COURT_POINTS["far_short_service_centre"], COURT_POINTS["far_baseline_centre"]),
     ]
-    hits = 0
-    total = 0
-    dil = cv2.dilate(white, np.ones((5, 5), np.uint8))
-    for (ax, az), (bx, bz) in check_lines:
-        for t in np.linspace(0.05, 0.95, 40):
-            u, v = hom.court_to_image(ax + (bx - ax) * t, az + (bz - az) * t)
-            if 0 <= int(v) < h and 0 <= int(u) < w:
-                total += 1
-                hits += 1 if dil[int(v), int(u)] > 0 else 0
-    if total < 40 or hits / total < min_support:
+    dil = cv2.dilate(white, np.ones((7, 7), np.uint8))
+    crt_pts = [COURT_POINTS["far_left"], COURT_POINTS["far_right"], COURT_POINTS["near_left"], COURT_POINTS["near_right"]]
+
+    far_cands = horiz_u[:3]
+    near_cands = horiz_u[-3:]
+    left_cands = slant_u[:3]
+    right_cands = slant_u[-3:]
+
+    best_hom: Optional[CourtHomography] = None
+    best_score = -1.0
+
+    for far_base in far_cands:
+        for near_base in near_cands:
+            if 0.5 * (near_base[1] + near_base[3]) - 0.5 * (far_base[1] + far_base[3]) < 0.22 * h:
+                continue
+            for left in left_cands:
+                for right in right_cands:
+                    if x_at_mid(right) - x_at_mid(left) < 0.22 * w:
+                        continue
+                    corners = [
+                        _line_intersection(far_base, left),
+                        _line_intersection(far_base, right),
+                        _line_intersection(near_base, left),
+                        _line_intersection(near_base, right),
+                    ]
+                    if any(c is None for c in corners):
+                        continue
+                    img_pts = [c for c in corners if c is not None]
+                    if not all(-0.15 * w <= u <= 1.15 * w and -0.1 * h <= v <= 1.15 * h for u, v in img_pts):
+                        continue
+                    # Perspective sanity: near baseline must be wider than far baseline
+                    far_w = img_pts[1][0] - img_pts[0][0]
+                    near_w = img_pts[3][0] - img_pts[2][0]
+                    if far_w <= 0.1 * w or near_w <= far_w * 1.08:
+                        continue
+                    try:
+                        hom = homography_from_pairs(img_pts, crt_pts, source="auto_lines")
+                    except ValueError:
+                        continue
+                    hits = 0
+                    total = 0
+                    for (ax, az), (bx, bz) in check_lines:
+                        for t in np.linspace(0.05, 0.95, 36):
+                            u, v = hom.court_to_image(ax + (bx - ax) * t, az + (bz - az) * t)
+                            if 0 <= int(v) < h and 0 <= int(u) < w:
+                                total += 1
+                                hits += 1 if dil[int(v), int(u)] > 0 else 0
+                    if total >= 40:
+                        score = hits / total
+                        if score > best_score:
+                            best_score = score
+                            best_hom = hom
+
+    if best_hom is None or best_score < min_support:
         return None
-    # four-point fit: no redundancy, the support ratio stands in for the residual
-    hom.rms_m = 0.06 * math.sqrt(max(0.0, 1.0 / max(1e-3, hits / total) - 1.0))
-    return hom
+    best_hom.rms_m = 0.06 * math.sqrt(max(0.0, 1.0 / max(1e-3, best_score) - 1.0))
+    return best_hom
