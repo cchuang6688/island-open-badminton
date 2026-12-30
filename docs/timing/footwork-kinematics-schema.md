@@ -33,3 +33,30 @@
 
 校正方式與時序相同：`w = n / (n + minSamples)`，從現行寫死值往量測統計值收縮，男女分開，再夾在安全上下界內。
 沒有資料時 w = 0，參數完全等於現行值。
+
+## 擷取方式（Phase 2：tools/m6-auto/extract_timing.py）
+
+步法量測和時序量測在同一次影片掃描裡完成，不呼叫任何生成式 AI。
+
+**1. 提供球場角點 `court_px`（建議）。** 在一張轉播後方視角的畫面上，量出球場線交點的整張畫面像素座標（不是裁切後的），至少 4 點、最好 6–8 點（多的點能算出重投影誤差）。點名：
+
+- 四個角：`near_left`、`near_right`、`far_left`、`far_right`（底線 × 雙打邊線；left = 畫面左側 = x < 0）
+- 其他交點：`{near|far}_{baseline|long_service|short_service}_{left|right}_{doubles|singles}`、`{near|far}_{baseline|long_service|short_service}_centre`、`net_{left|right}_{doubles|singles}`
+
+```bash
+python3 tools/m6-auto/extract_timing.py --video raw_videos/match.mp4 \
+  --url "https://www.youtube.com/watch?v=..." --near-player A --far-player B --gender M \
+  --court-px '{"near_left":[212,1010],"near_right":[1710,1012],"far_left":[655,322],"far_right":[1268,322],
+               "near_short_service_centre":[961,618],"far_short_service_centre":[961,447]}' \
+  --footwork-csv docs/timing/footwork-kinematics-data.csv --write --json
+```
+
+`--court-px` 也可以給 JSON 檔路徑；browser_capture 的 `manifest.json` 可直接放 `"court_px": {...}`，以及 `"near_hand"` / `"far_hand"`（`R` / `L`，預設右手）。`--no-footwork` 只做時序。
+
+**2. 沒有 `court_px` 時：** 若裝了 cv2，先試白線自動擬合（Hough 找底線與邊線、再用發球線與中線驗證，不確定就放棄）；仍失敗就退回舊的線性近似，該段 `conf` × 0.5、notes 寫 `view-quality approx`，通常過不了 QC（conf ≥ 0.75），這是刻意的。
+
+**3. 環境：** 影片擷取需要 opencv-python-headless 與 mediapipe，mediapipe 目前沒有 Python 3.13 的 wheel，請用 Python 3.10–3.12（`tools/m6-auto/requirements.txt`）。步法切分、單應矩陣與 QC 只需要 numpy，可在任何版本上跑單元測試：`python3 -m unittest tools/m6-auto/test_m6_auto.py`。
+
+**4. 量法摘要：** 腳點用 MediaPipe 27–32（腳踝、腳跟、腳尖）經單應矩陣投到地面；只有地上的點能這樣投，所以腳踝取「往下移到地面」的位置（身高 × 0.039），接觸點取三點中畫面最低者。位置先做 Savitzky–Golay 平滑（腳 0.12 s、骨盆 0.2 s，二次），速度、加速度都用 SG 導數。觸地＝平滑後水平速度低於門檻至少 max(3, 0.05·fps) 幀，門檻 = max(0.45 m/s, 4 × 由殘差 MAD 估出的速度雜訊)，會隨 fps 與像素雜訊自動調整；離地與觸地時間再用位移的等加速度擬合求到幀內。
+
+**5. 信心分級（寫在 notes）：** 高 = 步數、距離、步幅、分腿站距、overlap、速度／加速度、後腳類型（broadcast_rear）；中 = 骨盆下沉（只量近端選手、腳點可見度 ≥ 0.75）；角度欄位不填。已知偏差（合成軌跡測得）：overlap 約高估 0.04；30 fps 下兩次很快的擺腿之間短於約 0.1 s 的站定可能量不到。

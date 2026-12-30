@@ -7,7 +7,9 @@ on:
       - 'docs/timing/**'
       - 'src/characters/mocap/**'
       - 'src/characters/M6TimingParams.ts'
+      - 'src/characters/M6FootworkParams.ts'
       - 'scripts/calibrate-timing.mjs'
+      - 'scripts/calibrate-footwork.mjs'
       - 'scripts/m6-pipeline.mjs'
       - 'scripts/m6-auto.mjs'
       - 'tools/m6-auto/**'
@@ -17,7 +19,9 @@ on:
       - 'docs/timing/**'
       - 'src/characters/mocap/**'
       - 'src/characters/M6TimingParams.ts'
+      - 'src/characters/M6FootworkParams.ts'
       - 'scripts/calibrate-timing.mjs'
+      - 'scripts/calibrate-footwork.mjs'
       - 'scripts/m6-pipeline.mjs'
       - 'scripts/m6-auto.mjs'
       - 'tools/m6-auto/**'
@@ -44,7 +48,10 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Run Python Stage 2 & Stage 3 QC unit tests
+      - name: Install numpy (footwork homography / kinematics tests)
+        run: python3 -m pip install "numpy>=1.26.0"
+
+      - name: Run Python Stage 2 & Stage 3 QC unit tests (timing + footwork)
         run: python3 -m unittest discover -s tools/m6-auto -p "test_*.py" -v
 
       - name: Run M6 CSV calibration & verify generated artifacts are up to date

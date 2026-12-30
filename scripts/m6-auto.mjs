@@ -6,10 +6,15 @@
  *   Stage 1: Scan `raw_videos/` (and optional `raw_opencap/` or ephemeral `--yt-dlp` queue)
  *   Stage 2: Run deterministic CV+Audio extractor (`tools/m6-auto/extract_timing.py`)
  *   Stage 3: Enforce deterministic QC gate (`tools/m6-auto/qc_filter.py`) into master CSV
+ *   Stage 2/3 also emit footwork kinematics rows (footwork_kinematics.py) into
+ *            docs/timing/footwork-kinematics-data.csv through their own QC gate
  *   Stage 4: Transactional calibration + regression suite (auto-rollback on ANY failure):
  *              1) npm run m6:apply
+ *                 + node scripts/calibrate-footwork.mjs (only when that script exists)
  *              2) npm run m6:verify
  *              3) node tools/motion/check-stroke-curves.mjs
+ *                 + node tools/motion/check-footwork.mjs (fails only if fewer checks pass than
+ *                   before this run, since the baseline is not all-pass)
  *              4) npm run build
  *   Stage 5: Conditional auto-commit / push / Cloud Run deploy when materiality gate is met
  *            (max param delta >= 3 ms OR >= 5 new measured samples)
@@ -34,6 +39,11 @@ const REPORT_PATH = path.join(ROOT, 'docs/timing/calibration-report.md');
 const PARAMS_PATH = path.join(ROOT, 'src/characters/M6TimingParams.ts');
 const SOURCES_MD = path.join(ROOT, 'docs/timing/match-sources.md');
 const STATE_PATH = path.join(ROOT, 'docs/timing/.m6-auto-state.json');
+const FOOTWORK_CSV = path.join(ROOT, 'docs/timing/footwork-kinematics-data.csv');
+const FOOTWORK_PARAMS = path.join(ROOT, 'src/characters/M6FootworkParams.ts');
+const FOOTWORK_REPORT = path.join(ROOT, 'docs/timing/footwork-calibration-report.md');
+const CALIBRATE_FOOTWORK = path.join(ROOT, 'scripts/calibrate-footwork.mjs');
+const CHECK_FOOTWORK = path.join(ROOT, 'tools/motion/check-footwork.mjs');
 
 const RAW_VIDEOS_DIR = path.join(ROOT, 'raw_videos');
 const RAW_OPENCAP_DIR = path.join(ROOT, 'raw_opencap');
@@ -42,7 +52,7 @@ const QC_PY = path.join(ROOT, 'tools/m6-auto/qc_filter.py');
 const BROWSER_CAP = path.join(ROOT, 'tools/m6-auto/browser_capture.mjs');
 const VENV_PY = path.join(ROOT, 'tools/m6-auto/.venv/bin/python');
 
-const TRACKED_SNAPSHOT_FILES = [CSV_PATH, REPORT_PATH, PARAMS_PATH];
+const TRACKED_SNAPSHOT_FILES = [CSV_PATH, REPORT_PATH, PARAMS_PATH, FOOTWORK_CSV, FOOTWORK_PARAMS, FOOTWORK_REPORT];
 
 const HELP = `Usage: node scripts/m6-auto.mjs [options]
 
@@ -164,7 +174,26 @@ function restoreRollbackSnapshot(snap) {
       fs.writeFileSync(p, content, 'utf8');
     }
   }
-  console.error('[m6-auto] ROLLBACK complete: restored CSV, calibration-report.md, and M6TimingParams.ts.');
+  console.error('[m6-auto] ROLLBACK complete: restored timing + footwork CSVs, reports and params files.');
+}
+
+/** Run tools/motion/check-footwork.mjs and parse its "N/M checks pass" line (it exits 1 if any check fails). */
+function runFootworkCheck(label) {
+  if (!fs.existsSync(CHECK_FOOTWORK)) return null;
+  console.log(`\n[m6-auto] >>> ${label}: node ${path.relative(ROOT, CHECK_FOOTWORK)}`);
+  let out = '';
+  try {
+    out = execFileSync(process.execPath, [CHECK_FOOTWORK], { cwd: ROOT, encoding: 'utf8' });
+  } catch (err) {
+    out = String(err.stdout || '');
+  }
+  const m = out.match(/(\d+)\/(\d+) checks pass/);
+  const fails = out.split('\n').filter((l) => l.startsWith('FAIL'));
+  for (const l of fails) console.log(`[m6-auto]   ${l}`);
+  if (!m) throw new Error('check-footwork.mjs did not report "N/M checks pass"');
+  const res = { pass: Number(m[1]), total: Number(m[2]) };
+  console.log(`[m6-auto]   -> footwork checks ${res.pass}/${res.total}`);
+  return res;
 }
 
 function runCmd(bin, args, label) {
@@ -254,8 +283,10 @@ function main() {
 
   const beforeParams = parseParamsSnapshot(PARAMS_PATH);
   const snapshot = captureRollbackSnapshot();
+  const footworkBaseline = runFootworkCheck('Stage 0: footwork check baseline');
 
   let stage123Accepted = 0;
+  let footworkAccepted = 0;
 
   try {
     // -----------------------------------------------------------------------
@@ -307,6 +338,8 @@ function main() {
           gender,
           '--merge-csv',
           CSV_PATH,
+          '--footwork-csv',
+          FOOTWORK_CSV,
           '--json',
         ];
         if (flags['max-seconds']) exArgs.push('--max-seconds', String(flags['max-seconds']));
@@ -315,8 +348,10 @@ function main() {
         const out = execFileSync(pyBin, exArgs, { cwd: ROOT, encoding: 'utf8' });
         const res = JSON.parse(out);
         stage123Accepted += res.accepted || 0;
+        footworkAccepted += res.footwork?.accepted || 0;
         console.log(
-          `[m6-auto]   -> accepted=${res.accepted}, duplicates=${res.duplicates}, rejected=${res.rejected}`
+          `[m6-auto]   -> accepted=${res.accepted}, duplicates=${res.duplicates}, rejected=${res.rejected}; ` +
+            `footwork accepted=${res.footwork?.accepted ?? 0} (${res.footwork?.view_quality ?? 'n/a'})`
         );
         if (!dryRun) state.processedVideos[file] = sig;
         processedCount++;
@@ -363,14 +398,17 @@ function main() {
             EXTRACT_PY,
             '--frames-manifest', capRes.manifest,
             '--merge-csv', CSV_PATH,
+            '--footwork-csv', FOOTWORK_CSV,
             '--json',
           ];
           if (!dryRun) exArgs.push('--write');
           const out = execFileSync(pyBin, exArgs, { cwd: ROOT, encoding: 'utf8' });
           const res = JSON.parse(out);
           stage123Accepted += res.accepted || 0;
+          footworkAccepted += res.footwork?.accepted || 0;
           console.log(
-            `[m6-auto]   -> CV+QC accepted=${res.accepted}, duplicates=${res.duplicates}, rejected=${res.rejected}`
+            `[m6-auto]   -> CV+QC accepted=${res.accepted}, duplicates=${res.duplicates}, rejected=${res.rejected}; ` +
+              `footwork accepted=${res.footwork?.accepted ?? 0}`
           );
           if (!dryRun) state.processedUrls[item.url] = new Date().toISOString();
           captured++;
@@ -434,6 +472,8 @@ function main() {
             item.gender,
             '--merge-csv',
             CSV_PATH,
+            '--footwork-csv',
+            FOOTWORK_CSV,
             '--json',
           ];
           if (flags['max-seconds']) exArgs.push('--max-seconds', String(flags['max-seconds']));
@@ -441,8 +481,10 @@ function main() {
           const out = execFileSync(pyBin, exArgs, { cwd: ROOT, encoding: 'utf8' });
           const res = JSON.parse(out);
           stage123Accepted += res.accepted || 0;
+          footworkAccepted += res.footwork?.accepted || 0;
           console.log(
-            `[m6-auto]   -> Source B accepted=${res.accepted}, duplicates=${res.duplicates}, rejected=${res.rejected}`
+            `[m6-auto]   -> Source B accepted=${res.accepted}, duplicates=${res.duplicates}, rejected=${res.rejected}; ` +
+              `footwork accepted=${res.footwork?.accepted ?? 0}`
           );
           if (!dryRun) state.processedUrls[item.url] = new Date().toISOString();
           fetched++;
@@ -482,9 +524,30 @@ function main() {
     // -----------------------------------------------------------------------
     if (!dryRun) {
       runCmd('npm', ['run', 'm6:apply'], 'Stage 4.1: Apply M6 CSV -> M6TimingParams.ts');
+      if (fs.existsSync(CALIBRATE_FOOTWORK)) {
+        runCmd(
+          process.execPath,
+          [
+            CALIBRATE_FOOTWORK,
+            '--write-params',
+            path.relative(ROOT, FOOTWORK_PARAMS),
+            '--write-report',
+            path.relative(ROOT, FOOTWORK_REPORT),
+          ],
+          'Stage 4.1b: Calibrate footwork CSV -> M6FootworkParams.ts'
+        );
+      } else {
+        console.log('[m6-auto] Stage 4.1b skipped: scripts/calibrate-footwork.mjs not present on this branch.');
+      }
     }
     runCmd('npm', ['run', 'm6:verify'], 'Stage 4.2: Verify M6 mocap clips & smoke test');
     runCmd(process.execPath, [path.join(ROOT, 'tools/motion/check-stroke-curves.mjs')], 'Stage 4.3: M1/M2 stroke curve regression check');
+    const footworkAfter = runFootworkCheck('Stage 4.3b: footwork check (no regression vs baseline)');
+    if (footworkBaseline && footworkAfter && footworkAfter.pass < footworkBaseline.pass) {
+      throw new Error(
+        `footwork check regressed: ${footworkAfter.pass}/${footworkAfter.total} pass (baseline ${footworkBaseline.pass}/${footworkBaseline.total})`
+      );
+    }
     runCmd('npm', ['run', 'build'], 'Stage 4.4: TypeScript + Vite production build');
 
     if (!dryRun) saveState(state);
@@ -499,10 +562,12 @@ function main() {
   // -------------------------------------------------------------------------
   const afterParams = parseParamsSnapshot(PARAMS_PATH);
   const mat = computeMateriality(beforeParams, afterParams);
-  const isMaterial = mat.maxParamDeltaMs >= minDeltaMs || mat.addedMeasuredRows >= minNewSamples;
+  const isMaterial =
+    mat.maxParamDeltaMs >= minDeltaMs || mat.addedMeasuredRows >= minNewSamples || footworkAccepted >= minNewSamples;
 
   console.log('\n=== M6 Auto Summary ===');
   console.log(`- New QC-accepted rows this run : ${stage123Accepted}`);
+  console.log(`- New footwork rows this run    : ${footworkAccepted}`);
   console.log(`- Measured rows (before -> after): ${beforeParams.measuredRows} -> ${afterParams.measuredRows} (Δ${mat.addedMeasuredRows})`);
   console.log(`- Max parameter delta            : ${mat.maxParamDeltaMs} ms (threshold >= ${minDeltaMs} ms or >= ${minNewSamples} new samples)`);
   console.log(`- Material change                : ${isMaterial ? 'YES' : 'NO'}`);
@@ -516,6 +581,7 @@ function main() {
       'docs/timing/video-timing-data.csv',
       'docs/timing/calibration-report.md',
       'src/characters/M6TimingParams.ts',
+      ...[FOOTWORK_CSV, FOOTWORK_PARAMS, FOOTWORK_REPORT].filter((p) => fs.existsSync(p)).map((p) => path.relative(ROOT, p)),
     ];
     runCmd('git', ['add', ...stageTargets], 'Stage 5.1: git add');
     const msg = `chore(m6): auto-calibrate timing parameters (+${mat.addedMeasuredRows} samples, max delta ${mat.maxParamDeltaMs}ms)`;

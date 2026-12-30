@@ -553,6 +553,46 @@ class TestFootworkEndToEnd(unittest.TestCase):
         # the real data file stays header-only
         self.assertEqual(len(FOOTWORK_CSV.read_text(encoding="utf-8").strip().splitlines()), 1)
 
+    def test_extract_timing_cli_merges_footwork(self) -> None:
+        """main() with a stubbed video reader (no cv2 / mediapipe here): --write merges the footwork
+        rows into --footwork-csv and --json reports footwork counts; a degenerate --court-px fails."""
+        import contextlib
+        import io
+        import json
+        from unittest import mock
+        s, _ = net_approach(50.0, 0.012, 3)
+        rows = fk.segment_footwork(s.frames(), [H(1.0, "far"), H(1.85, "near")], META(50.0), "near")
+        P = make_camera()
+        court = json.dumps(court_corner_px(P, POINTS8))
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "clip.mp4"
+            video.write_bytes(b"")
+            fw_csv = Path(tmp) / "fw.csv"
+            fw_csv.write_text(FOOTWORK_CSV.read_text(encoding="utf-8"), encoding="utf-8")
+            timing_csv = Path(tmp) / "timing.csv"
+            fake = {"timing": [], "footwork": rows, "view_quality": "homography", "homography_rms_m": 0.0}
+            with mock.patch.object(extract_timing, "extract_from_video_full", return_value=fake) as m:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = extract_timing.main(["--video", str(video), "--court-px", court, "--merge-csv", str(timing_csv),
+                                              "--footwork-csv", str(fw_csv), "--write", "--json"])
+                self.assertEqual(rc, 0)
+                self.assertIsNotNone(m.call_args.kwargs["court_px"])
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["footwork"]["accepted"], len(rows))
+            self.assertEqual(out["footwork"]["view_quality"], "homography")
+            self.assertEqual(len(fw_csv.read_text(encoding="utf-8").splitlines()), 1 + len(rows))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = extract_timing.main(["--video", str(video), "--court-px", '{"near_left":[1,2]}', "--json"])
+            self.assertEqual(rc, 1)
+            self.assertIn("court-px", err.getvalue())
+
+    def test_extract_timing_footwork_cli_args(self) -> None:
+        ns = extract_timing.build_arg_parser().parse_args(["--video", "x.mp4", "--court-px", '{"near_left":[1,2]}', "--no-footwork"])
+        self.assertTrue(ns.no_footwork)
+        self.assertEqual(ns.footwork_csv, "docs/timing/footwork-kinematics-data.csv")
+
 
 if __name__ == "__main__":
     unittest.main()

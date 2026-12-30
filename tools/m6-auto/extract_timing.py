@@ -17,6 +17,12 @@ Usage:
     --near-player "Koki Watanabe" --far-player "Christo Popov" \
     --gender M \
     --merge-csv docs/timing/video-timing-data.csv --write
+
+  Footwork kinematics (docs/timing/footwork-kinematics-data.csv) are extracted in the same pass;
+  give the court corners in full-frame pixels for a metric homography (otherwise a cv2 line fit is
+  tried, then a crude approximation whose rows carry conf x 0.5 and mostly fail QC):
+    --court-px '{"near_left":[212,1010],"near_right":[1710,1012],"far_left":[655,322],"far_right":[1268,322]}'
+    --footwork-csv docs/timing/footwork-kinematics-data.csv   (default)   --no-footwork to skip
 """
 from __future__ import annotations
 
@@ -802,7 +808,37 @@ def _pose_from_roi(
     )
 
 
+def _resolve_homography(court_px: Any, frame_bgr: Any = None) -> Any:
+    """court_px (manifest / CLI) first, then the optional cv2 auto line fit; None -> approximation."""
+    if court_homography is None:
+        return None
+    if court_px:
+        return court_homography.homography_from_court_px(court_px)
+    if frame_bgr is not None:
+        return court_homography.detect_court_homography(frame_bgr)
+    return None
+
+
+def _footwork_rows(near_track: Sequence[PoseFrame], far_track: Sequence[PoseFrame], hits: List[HitEvent], meta: VideoMeta) -> List[Dict[str, Any]]:
+    if footwork_kinematics is None:
+        return []
+    return footwork_kinematics.segment_footwork_from_tracks(near_track, far_track, hits, meta)
+
+
 def extract_from_video(video_path: Path, meta: VideoMeta, *, max_seconds: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Timing rows only (unchanged return shape). See extract_from_video_full for footwork rows."""
+    return extract_from_video_full(video_path, meta, max_seconds=max_seconds, footwork=False)["timing"]
+
+
+def extract_from_video_full(
+    video_path: Path,
+    meta: VideoMeta,
+    *,
+    max_seconds: Optional[float] = None,
+    court_px: Any = None,
+    footwork: bool = True,
+) -> Dict[str, Any]:
+    """{"timing": rows, "footwork": rows, "view_quality": "homography"|"approx", "homography_rms_m": float|None}"""
     if cv2 is None or np is None or mp is None:
         missing = [name for name, mod in [("opencv-python-headless", cv2), ("numpy", np), ("mediapipe", mp)] if mod is None]
         raise RuntimeError(
@@ -832,6 +868,8 @@ def extract_from_video(video_path: Path, meta: VideoMeta, *, max_seconds: Option
     valid_cam_mask: List[bool] = []
     prev_gray = None
 
+    hom = _resolve_homography(court_px) if footwork else None
+    hom_tried = bool(court_px) or not footwork
     idx = 0
     try:
         while True:
@@ -865,9 +903,12 @@ def extract_from_video(video_path: Path, meta: VideoMeta, *, max_seconds: Option
             prev_gray = gray
 
             if is_rear:
+                if not hom_tried:
+                    hom = _resolve_homography(None, frame)  # one auto attempt on the first rear-view frame
+                    hom_tried = True
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), idx, fps, "near")
-                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), idx, fps, "far")
+                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), idx, fps, "near", hom)
+                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), idx, fps, "far", hom)
                 if pf_near:
                     near_track.append(pf_near)
                 if pf_far:
@@ -886,13 +927,31 @@ def extract_from_video(video_path: Path, meta: VideoMeta, *, max_seconds: Option
     hits = align_hit_frames(audio_hits, visual_hits, fps)
     live_hits = [h for h in hits if h.frame_idx < len(valid_cam_mask) and valid_cam_mask[h.frame_idx] and not is_slowmo_or_replay(flow_energies, h.frame_idx)]
 
-    return segment_events_from_tracks(live_near, live_far, live_hits, meta)
+    timing = segment_events_from_tracks(live_near, live_far, live_hits, meta)  # also assigns hitters
+    return {
+        "timing": timing,
+        "footwork": _footwork_rows(live_near, live_far, live_hits, meta) if footwork else [],
+        "view_quality": "homography" if hom is not None else "approx",
+        "homography_rms_m": (round(float(hom.rms_m), 4) if hom is not None else None),
+    }
 
 
 def extract_from_frames_manifest(manifest_path: Path, meta_override: Optional[VideoMeta] = None) -> List[Dict[str, Any]]:
+    """Timing rows only (unchanged return shape). See extract_from_frames_manifest_full."""
+    return extract_from_frames_manifest_full(manifest_path, meta_override, footwork=False)["timing"]
+
+
+def extract_from_frames_manifest_full(
+    manifest_path: Path,
+    meta_override: Optional[VideoMeta] = None,
+    *,
+    court_px: Any = None,
+    footwork: bool = True,
+) -> Dict[str, Any]:
     """
     Deterministic CV extraction from a browser_capture.mjs `manifest.json` frame sequence.
     Zero video files downloaded; operates purely on captured frames + exact timestamps.
+    `court_px` overrides the manifest's own "court_px" field (full-frame pixels of named court points).
     """
     if cv2 is None or np is None or mp is None:
         missing = [name for name, mod in [("opencv-python-headless", cv2), ("numpy", np), ("mediapipe", mp)] if mod is None]
@@ -913,7 +972,13 @@ def extract_from_frames_manifest(manifest_path: Path, meta_override: Optional[Vi
         far_player=(meta_override.far_player if meta_override and meta_override.far_player else manifest.get("far_player", "Far Player")),
         gender=(meta_override.gender if meta_override else manifest.get("gender", "M")),
         view=manifest.get("view", "broadcast_rear"),
+        near_hand=str(manifest.get("near_hand", "R")),
+        far_hand=str(manifest.get("far_hand", "R")),
     )
+    if court_px is None:
+        court_px = manifest.get("court_px")
+    hom = _resolve_homography(court_px) if footwork else None
+    hom_tried = bool(court_px) or not footwork
 
     pose_near = _PoseWrapper()
     pose_far = _PoseWrapper()
@@ -959,9 +1024,12 @@ def extract_from_frames_manifest(manifest_path: Path, meta_override: Optional[Vi
             prev_gray = gray
 
             if is_rear:
+                if not hom_tried:
+                    hom = _resolve_homography(None, frame)
+                    hom_tried = True
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), f_idx, fps, "near")
-                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), f_idx, fps, "far")
+                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), f_idx, fps, "near", hom)
+                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), f_idx, fps, "far", hom)
                 if pf_near:
                     near_track.append(pf_near)
                 if pf_far:
@@ -981,10 +1049,16 @@ def extract_from_frames_manifest(manifest_path: Path, meta_override: Optional[Vi
         for pos in vis_local
         if pos < len(valid_cam_mask) and valid_cam_mask[pos] and not is_slowmo_or_replay(flow_energies, pos)
     ]
-    return segment_events_from_tracks(live_near, live_far, hits, meta)
+    timing = segment_events_from_tracks(live_near, live_far, hits, meta)  # also assigns hitters
+    return {
+        "timing": timing,
+        "footwork": _footwork_rows(live_near, live_far, hits, meta) if footwork else [],
+        "view_quality": "homography" if hom is not None else "approx",
+        "homography_rms_m": (round(float(hom.rms_m), 4) if hom is not None else None),
+    }
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Stage 2: Zero-Human / Zero-LLM Badminton CV+Audio Timing Extractor")
     src_group = parser.add_mutually_exclusive_group(required=True)
     src_group.add_argument("--video", help="Input badminton video file (.mp4/.mkv/.webm/.mov)")
@@ -995,16 +1069,42 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--near-player", default="Near Player", help="Near-court player name")
     parser.add_argument("--far-player", default="Far Player", help="Far-court player name")
     parser.add_argument("--gender", default="M", choices=["M", "W", "m", "w", "F", "f"], help="Gender M or W")
+    parser.add_argument("--near-hand", default="R", choices=["R", "L", "r", "l"], help="Near player's racket hand [R]")
+    parser.add_argument("--far-hand", default="R", choices=["R", "L", "r", "l"], help="Far player's racket hand [R]")
     parser.add_argument("--fps", type=float, default=30.0, help="Fallback FPS if container header is missing")
     parser.add_argument("--max-seconds", type=float, default=None, help="Optional limit for quick smoke scans")
     parser.add_argument("--min-conf", type=float, default=qc_filter.DEFAULT_MIN_CONFIDENCE, help="QC minimum pose confidence")
     parser.add_argument("--out-raw", default="", help="Optional path to dump raw pre-QC JSON rows")
     parser.add_argument("--merge-csv", default="docs/timing/video-timing-data.csv", help="Master CSV path for Stage 3 QC merge")
-    parser.add_argument("--write", action="store_true", help="Write QC-accepted rows into --merge-csv")
+    parser.add_argument(
+        "--court-px",
+        default="",
+        help="Court points in full-frame pixels for the footwork homography: JSON string or path, e.g. "
+        '\'{"near_left":[212,1010],"near_right":[1710,1012],"far_left":[655,322],"far_right":[1268,322]}\'',
+    )
+    parser.add_argument("--footwork-csv", default="docs/timing/footwork-kinematics-data.csv", help="Footwork kinematics CSV for the QC merge")
+    parser.add_argument("--no-footwork", action="store_true", help="Skip footwork kinematics extraction")
+    parser.add_argument("--write", action="store_true", help="Write QC-accepted rows into --merge-csv (and --footwork-csv)")
     parser.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON summary")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
 
     gender = "W" if args.gender.upper() in {"W", "F"} else "M"
+    want_footwork = not args.no_footwork
+    court_px: Any = None
+    if args.court_px:
+        if court_homography is None:
+            print("[extract_timing] --court-px needs numpy", file=sys.stderr)
+            return 1
+        try:
+            court_px = court_homography.parse_court_px(args.court_px)
+            court_homography.homography_from_court_px(court_px)  # fail fast on bad / degenerate points
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"[extract_timing] invalid --court-px: {exc}", file=sys.stderr)
+            return 1
     if args.frames_manifest:
         m_path = Path(args.frames_manifest)
         if not m_path.exists():
@@ -1018,8 +1118,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             near_player=args.near_player,
             far_player=args.far_player,
             gender=gender,
+            near_hand=args.near_hand.upper(),
+            far_hand=args.far_hand.upper(),
         ) if args.title or args.url else None
-        raw_rows = extract_from_frames_manifest(m_path, meta_ov)
+        result = extract_from_frames_manifest_full(m_path, meta_ov, court_px=court_px, footwork=want_footwork)
         src_label = m_path.name
     else:
         video_path = Path(args.video)
@@ -1034,11 +1136,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             near_player=args.near_player,
             far_player=args.far_player,
             gender=gender,
+            near_hand=args.near_hand.upper(),
+            far_hand=args.far_hand.upper(),
         )
-        raw_rows = extract_from_video(video_path, meta, max_seconds=args.max_seconds)
+        result = extract_from_video_full(video_path, meta, max_seconds=args.max_seconds, court_px=court_px, footwork=want_footwork)
         src_label = video_path.name
+    raw_rows = result["timing"]
+    fw_rows = result["footwork"]
     if args.out_raw:
-        Path(args.out_raw).write_text(json.dumps(raw_rows, ensure_ascii=False, indent=2), encoding="utf-8")
+        Path(args.out_raw).write_text(json.dumps({"timing": raw_rows, "footwork": fw_rows}, ensure_ascii=False, indent=2), encoding="utf-8")
 
     summary = qc_filter.merge_candidates_into_csv(
         raw_rows,
@@ -1047,6 +1153,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         allow_local_url=True,
         write=bool(args.write),
     )
+    fw_summary: Dict[str, Any] = {"enabled": want_footwork, "candidates": 0, "accepted": 0, "duplicates": 0, "rejected": 0, "written": False}
+    if want_footwork:
+        fw_res = qc_filter.merge_footwork_into_csv(
+            fw_rows,
+            Path(args.footwork_csv),
+            min_conf=args.min_conf,
+            allow_local_url=True,
+            write=bool(args.write),
+        )
+        fw_summary.update({k: fw_res[k] for k in ("target_csv", "candidates", "accepted", "duplicates", "rejected", "written", "rejected_details")})
+    fw_summary["view_quality"] = result.get("view_quality")
+    fw_summary["homography_rms_m"] = result.get("homography_rms_m")
+    summary["footwork"] = fw_summary
 
     if args.json_out:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -1055,6 +1174,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[extract_timing] {src_label}: raw={len(raw_rows)} accepted={summary['accepted']} "
             f"duplicates={summary['duplicates']} rejected={summary['rejected']} written={summary['written']}"
         )
+        if want_footwork:
+            print(
+                f"[extract_timing] footwork ({fw_summary['view_quality']}): raw={fw_summary['candidates']} accepted={fw_summary['accepted']} "
+                f"duplicates={fw_summary['duplicates']} rejected={fw_summary['rejected']} written={fw_summary['written']}"
+            )
     return 0
 
 
