@@ -19,7 +19,7 @@ import { ShuttleVisuals } from '../engine/ShuttleVisuals';
 import { AudioEngine } from '../engine/AudioEngine';
 import { RulesEngine, ScoreSnapshot } from './RulesEngine';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
-import { planFootwork } from '../characters/FootworkPlanner';
+import { planFootwork, planRecovery, m3On } from '../characters/FootworkPlanner';
 import { getRosterForDiscipline, DisciplineRoster } from '../characters/RosterPresets';
 import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
 import {
@@ -2008,7 +2008,19 @@ export class BadmintonGame {
 
     // Footwork patterns: once the AI knows where & when it will hit, plan the textbook step sequence
     // for that corner and let the planned steps carry the body there.
+    // M3: patterns may also start while moving (continuing from the current velocity), the first
+    // push after a split step comes from the loaded foot, and recovery patterns carry the body
+    // back to base after a lunge / overhead / side shot (the lunge recoil hands over to them).
+    const m3 = m3On();
     const goalDist = Math.hypot(decision.moveTargetX - actor.pos.x, decision.moveTargetZ - actor.pos.z);
+    const curSpeed = Math.hypot(actor.vel.x, actor.vel.z);
+    const headingOk =
+      curSpeed < 1.6 ||
+      (m3 &&
+        goalDist > 1e-3 &&
+        (actor.vel.x * (decision.moveTargetX - actor.pos.x) + actor.vel.z * (decision.moveTargetZ - actor.pos.z)) /
+          (curSpeed * goalDist) >
+          0.3);
     if (actor.hasFootPattern()) {
       const g = actor.getFootPatternGoal()!;
       const drift = Math.hypot(g.x - decision.moveTargetX, g.z - decision.moveTargetZ);
@@ -2022,11 +2034,13 @@ export class BadmintonGame {
       actor.lungeRecoilTimer <= 0 &&
       actor.animState !== 'split_step' &&
       actor.animState !== 'dive' &&
-      Math.hypot(actor.vel.x, actor.vel.z) < 1.6 &&
+      headingOk &&
       goalDist > 0.55
     ) {
       actor.patternSeq = this.shotSequence;
       const fwdZ = actor.team === 'near' ? -1 : 1;
+      const lowContact = decision.contactPos.y < 1.8;
+      const isFront = Math.abs(decision.contactPos.z) < 2.9 && decision.contactPos.y < 1.85;
       const pattern = planFootwork({
         pos: actor.pos,
         goal: new THREE.Vector3(decision.moveTargetX, 0, decision.moveTargetZ),
@@ -2034,12 +2048,53 @@ export class BadmintonGame {
         right: new THREE.Vector3(actor.team === 'near' ? 1 : -1, 0, 0),
         timeAvail: decision.contactT - this.shuttlePhysics.flightTime,
         limits,
-        isFrontCourtContact: Math.abs(decision.contactPos.z) < 2.9 && decision.contactPos.y < 1.85,
-        landBeforeContact: decision.contactPos.y >= 1.8 ? 0.14 : 0.0,
+        isFrontCourtContact: isFront,
+        // M3: a net lunge lands heel first just before contact
+        landBeforeContact: !lowContact ? 0.14 : m3 && isFront ? 0.06 : 0.0,
+        vel: m3 ? actor.vel : undefined,
+        pushFoot: m3
+          ? actor.getLoadedFootWorld(decision.moveTargetX - actor.pos.x, decision.moveTargetZ - actor.pos.z)
+          : undefined,
+        feet: m3 ? { L: actor.getFootWorld(true), R: actor.getFootWorld(false) } : undefined,
       });
       if (pattern) {
         actor.startFootPattern(pattern, this.shotSequence);
         this.stats?.onPattern(pattern.zone, pattern.steps.length);
+      }
+    } else if (
+      m3 &&
+      decision.contactT === undefined &&
+      actor.recoverySeq !== this.shotSequence &&
+      actor.animState !== 'dive' &&
+      goalDist > 0.55
+    ) {
+      const kind = actor.getRecoveryKind();
+      if (kind) {
+        actor.recoverySeq = this.shotSequence;
+        const pred = this.shuttlePhysics.prediction;
+        const oppT =
+          this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === actor.team && pred
+            ? Math.max(0, pred.interceptTime - this.shuttlePhysics.flightTime)
+            : Infinity;
+        const pattern = planRecovery({
+          kind,
+          pos: actor.pos,
+          goal: new THREE.Vector3(decision.moveTargetX, 0, decision.moveTargetZ),
+          fwd: new THREE.Vector3(0, 0, actor.team === 'near' ? -1 : 1),
+          right: new THREE.Vector3(actor.team === 'near' ? 1 : -1, 0, 0),
+          vel: actor.vel,
+          limits,
+          timeAvail: oppT,
+          stanceSoFar: actor.getLungeStanceTime(),
+          leftFoot: actor.getFootWorld(true),
+          rightFoot: actor.getFootWorld(false),
+        });
+        if (pattern) {
+          actor.startFootPattern(pattern, this.shotSequence);
+          // the recovery pattern's first push replaces the free-running lunge recoil
+          actor.lungeRecoilTimer = 0;
+          this.stats?.onPattern(pattern.zone, pattern.steps.length);
+        }
       }
     }
 
@@ -2055,7 +2110,9 @@ export class BadmintonGame {
       const dx = decision.moveTargetX - actor.pos.x;
       const dz = decision.moveTargetZ - actor.pos.z;
       const dist = Math.hypot(dx, dz);
-      const sp = dist > 0.08 ? approachSpeed(dist, limits) : 0;
+      // M3: hold the net lunge (absorption) until the recovery push may start
+      const lungeHold = m3 && actor.isInLungeHold();
+      const sp = dist > 0.08 && !lungeHold ? approachSpeed(dist, limits) : 0;
       let desiredVx = dist > 0.08 ? (dx / dist) * sp : 0;
       let desiredVz = dist > 0.08 ? (dz / dist) * sp : 0;
 
