@@ -9,6 +9,8 @@
  *   ?motion=-m3,-m5         -> defaults with the listed features turned off
  *   ?motion=m1,m2           -> ONLY the listed features on
  *   ?mm=1 / ?mm=0           -> motion matching (M8) on / off (off by default: demo database only)
+ *   ?motion=r1              -> round-1 behaviour: M defaults on, all round-2 (N1-N4) features off
+ *   ?motion=-n2             -> defaults without one round-2 feature (n1 dive, n2 moving contact, n3 match timing, n4 feet)
  *
  * Priority: URL > localStorage (`island.motion`) > defaults. In the console:
  *   window.__islandMotion.set('legacy') / .set('new') / .toggle('m3') / .flags
@@ -31,15 +33,31 @@ export interface MotionFlags {
   m8: boolean;
   /** M10: round-the-head, grip states, jump-smash landing buffer, contact IK with torso/wrist */
   m10: boolean;
+  /** N1 (round 2): dive decided once per incoming shuttle, only when a normal step cannot reach */
+  n1: boolean;
+  /** N2 (round 2): hit while moving (AI contact timing, lunge braking contact, no post-contact freeze) */
+  n2: boolean;
+  /** N3 (round 2): match (BWF video) timing priors for lunge / recovery / overhead follow-through */
+  n3: boolean;
+  /** N4 (round 2): predictive foot re-planting, speed-linked stride, smoothed leg IK targets */
+  n4: boolean;
 }
 
 export type MotionFlagKey = keyof MotionFlags;
 
-const KEYS: MotionFlagKey[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm8', 'm10'];
+const KEYS: MotionFlagKey[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm8', 'm10', 'n1', 'n2', 'n3', 'n4'];
 const STORAGE_KEY = 'island.motion';
 
-const DEFAULTS: MotionFlags = { m1: true, m2: true, m3: true, m4: true, m5: true, m6: true, m8: false, m10: true };
-const LEGACY: MotionFlags = { m1: false, m2: false, m3: false, m4: false, m5: false, m6: false, m8: false, m10: false };
+const DEFAULTS: MotionFlags = {
+  m1: true, m2: true, m3: true, m4: true, m5: true, m6: true, m8: false, m10: true,
+  n1: true, n2: true, n3: true, n4: true,
+};
+const LEGACY: MotionFlags = {
+  m1: false, m2: false, m3: false, m4: false, m5: false, m6: false, m8: false, m10: false,
+  n1: false, n2: false, n3: false, n4: false,
+};
+/** Round-1 (motion-m1-m10 + M6 timing) behaviour: every M default, no N feature. */
+const ROUND1: MotionFlags = { ...DEFAULTS, n1: false, n2: false, n3: false, n4: false };
 
 const listeners = new Set<(f: MotionFlags) => void>();
 
@@ -49,6 +67,7 @@ function parseSpec(spec: string | null | undefined, base: MotionFlags): MotionFl
   if (s === '') return null;
   if (s === 'legacy' || s === 'old' || s === 'off') return { ...LEGACY };
   if (s === 'new' || s === 'on' || s === 'default') return { ...DEFAULTS };
+  if (s === 'r1' || s === 'round1') return { ...ROUND1 };
   const parts = s.split(',').map((x) => x.trim()).filter(Boolean);
   const onlyMode = parts.some((p) => !p.startsWith('-') && !p.startsWith('+'));
   const out: MotionFlags = onlyMode ? { ...LEGACY } : { ...base };
