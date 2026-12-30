@@ -242,7 +242,11 @@ function overheadTable(smash: boolean): StrokeTable {
       rShX: seq(
         K(start, -1.9),
         K(-0.24, -2.42),
-        smash ? pulse(-2.92, -0.62, 0.005, 11, 0.105, 0.33333) : pulse(-2.92, -1.0, 0.005, 10, 0.11, 0.33637)
+        // peak just before contact, explosive (1/3) braking into a shorter cross-body follow-through so the
+        // follow-through stays clearly slower than the swing (was: peak +5 ms, linear braking, 95% at +20 ms)
+        smash
+          ? pulse(-2.92, -1.3, -0.012, 11, 0.105, 0.33333, 1 / 3)
+          : pulse(-2.92, -1.6, -0.012, 10, 0.11, 0.33637, 1 / 3)
       ),
       // Abduction -0.95 at the coil -> adducted across the body (+0.8) after contact
       rShZ: seq(K(start, -0.6), R(-0.24, -0.95), pulse(-0.95, 0.8, -0.01, 11, 0.16), R(0.34, -0.2)),
@@ -305,7 +309,7 @@ function jumpSmashTable(): StrokeTable {
       lShX: seq(K(start, -1.8), R(-0.22, -2.68), pulse(-2.68, 0.5, -0.07, 14, 0.12), R(0.56, -0.3)),
       lShZ: seq(R(start, 0.24), R(-0.1, 0.24), R(0.12, 0.48), R(0.56, 0.42)),
       lElX: seq(R(start, -0.22), R(-0.1, -0.22), R(0.12, -1.28), R(0.56, -0.96)),
-      rShX: seq(K(start, -2.1), K(-0.22, -2.6), pulse(-3.1, -0.75, 0.005, 11, 0.11, 0.4959), R(0.56, -0.62)),
+      rShX: seq(K(start, -2.1), K(-0.22, -2.6), pulse(-3.1, -1.4, -0.012, 11, 0.11, 0.4959, 1 / 3), R(0.56, -0.62)),
       rShZ: seq(K(start, -0.4), R(-0.22, -0.64), pulse(-0.64, 0.85, -0.01, 11, 0.16), R(0.56, -0.2)),
       rShY: seq(K(start, -0.2), K(-0.22, -1.0), pulse(-1.65, 0.7, -0.003, 33, 0.117, 0.4326, 1 / 3), R(0.56, 0.1)),
       rElX: seq(
@@ -340,7 +344,8 @@ function forehandTable(): StrokeTable {
       bodyYaw: seq(K(start, -0.6), R(-0.14, -0.9), pulse(-0.9, 0.56, -0.055, 11, 0.065), R(0.34, 0.0)),
       torsoYaw: seq(K(start, -0.25), R(-0.12, -0.38), pulse(-0.38, 0.62, -0.035, 10, 0.05), R(0.34, 0.0)),
       rShX: seq(R(start, -1.44), R(0.0, -1.48), R(end, -1.48)),
-      rShZ: seq(K(start, -1.1), R(-0.14, -1.46), pulse(-1.46, 0.88, -0.012, 15, 0.125), R(0.34, -0.26)),
+      // explosive braking after contact; the arm stays across the body (the return comes with the next state)
+      rShZ: seq(K(start, -1.1), R(-0.14, -1.46), pulse(-1.46, 0.5, -0.012, 15, 0.125, 0.5, 1 / 3), R(0.34, 0.4)),
       rShY: seq(K(start, -0.3), R(-0.12, -0.95), pulse(-0.95, 0.45, -0.003, 24, 0.097, 0.4209, 1 / 3), R(0.32, 0.05)),
       rElX: seq(K(start, -0.8), R(-0.14, -0.95), pulse(-0.95, -0.35, -0.017, 32, 0.019), R(0.05, -0.35), R(0.32, -0.8)),
       rElY: seq(K(start, 0.0), R(-0.12, -0.12), pulse(-0.12, 0.26, -0.011, 18, 0.022), R(0.15, 0.55), R(0.32, 0.2)),
@@ -348,7 +353,8 @@ function forehandTable(): StrokeTable {
       rWristY: seq(R(start, 0), R(end, 0)),
     },
     aim: seq(R(start, 0), R(-0.09, 0), R(0.0, 1), R(0.08, 1), R(0.32, 0)),
-    face: seq(R(start, 1), R(0.08, 1), R(0.4, 0)),
+    // face yaw eases off slowly (the rest returns with the next state): no follow-through wrist flick
+    face: seq(R(start, 1), R(0.12, 1), R(0.8, 0)),
     hold: seq(R(start, 1), R(0.1, 1), R(0.4, 0)),
   };
 }
@@ -367,7 +373,7 @@ function backhandTable(): StrokeTable {
     tracks: {
       bodyYaw: seq(K(start, 1.45), R(-0.14, 1.78), pulse(1.78, 0.12, -0.055, 11, 0.065), R(0.34, 0.0)),
       torsoYaw: seq(K(start, 0.45), R(-0.12, 0.62), pulse(0.62, -0.64, -0.035, 10, 0.05), R(0.34, 0.0)),
-      rShX: seq(K(start, -1.6), R(-0.12, -1.75), R(0.0, -2.55), R(0.2, -1.4), R(0.34, -0.9)),
+      rShX: seq(K(start, -1.6), R(-0.12, -1.75), R(0.0, -2.55), R(0.26, -1.5), R(0.34, -1.3)),
       rShZ: seq(K(start, 0.7), R(-0.14, 0.92), pulse(0.92, -1.36, -0.012, 16, 0.115), R(0.34, -0.3)),
       rShY: seq(K(start, 0.3), R(-0.12, 0.95), pulse(0.95, -0.45, -0.003, 22, 0.097, 0.4545, 1 / 3), R(0.32, -0.05)),
       rElX: seq(K(start, -1.5), R(-0.14, -1.82), pulse(-1.82, -0.3, -0.019, 62, 0.026), R(0.05, -0.3), R(0.32, -1.0)),
@@ -376,7 +382,8 @@ function backhandTable(): StrokeTable {
       rWristY: seq(R(start, 0), R(end, 0)),
     },
     aim: seq(R(start, 0), R(-0.09, 0), R(0.0, 1), R(0.08, 1), R(0.32, 0)),
-    face: seq(R(start, 1), R(0.08, 1), R(0.4, 0)),
+    // face yaw eases off slowly (the rest returns with the next state): no follow-through wrist flick
+    face: seq(R(start, 1), R(0.12, 1), R(0.8, 0)),
     hold: seq(R(start, 1), R(0.1, 1), R(0.4, 0)),
   };
 }
@@ -443,7 +450,7 @@ function serveTable(): StrokeTable {
       rWristY: seq(R(start, 0), R(end, 0)),
     },
     aim: seq(R(start, 0), R(-0.1, 0), R(0.0, 1), R(0.06, 1), R(0.28, 0)),
-    face: seq(R(start, 1), R(0.06, 1), R(0.36, 0)),
+    face: seq(R(start, 1), R(0.06, 1), R(0.8, 0)),
     hold: seq(R(start, 1), R(end, 1)),
   };
 }

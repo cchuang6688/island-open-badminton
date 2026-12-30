@@ -42,7 +42,7 @@ import {
 } from '../engine/MovementModel';
 import { ReplayManager } from './ReplayManager';
 import { toggleCharacterStyle } from '../characters/CharacterStyle';
-import { toggleLegacyMotion } from '../characters/MotionConfig';
+import { motionOn, toggleLegacyMotion } from '../characters/MotionConfig';
 import type { MotionRecorder } from '../debug/MotionRecorder';
 import { StickFigureOverlay, StickMode } from '../debug/StickFigureOverlay';
 
@@ -1603,6 +1603,33 @@ export class BadmintonGame {
     return true;
   }
 
+  /** M1: racket face the scheduled shot will most likely use (deterministic: no risky net-cord roll) */
+  private previewFaceContact(
+    actor: ProceduralCharacter,
+    sh: { shotType: ShotType; aimX: number; aimZ: number; humanAim: boolean },
+    contact: THREE.Vector3
+  ) {
+    if (sh.humanAim) return undefined; // the human aim is read on the contact frame
+    const origin = contact.clone();
+    origin.y = THREE.MathUtils.clamp(origin.y, 0.3, 3.0);
+    const launchSpeed =
+      getBaseStrokeSpeed(this.config.realism ?? DEFAULT_REALISM, actor.palette.gender, sh.shotType, Math.abs(sh.aimZ) > 1.75) *
+      actor.getPowerMultiplier();
+    return solveShotWithRacketFace({
+      origin,
+      actorPos: actor.pos,
+      hitterTeam: actor.team,
+      targetX: sh.aimX,
+      targetZ: sh.aimZ,
+      shotType: sh.shotType,
+      quality: 'good',
+      powerScale: this.roster.powerScale * actor.getPowerMultiplier(),
+      allowRiskyNetCord: false,
+      launchSpeed,
+      courtHalfWidth: this.rules.isDoubles() ? COURT.HALF_DOUBLES_WIDTH : COURT.HALF_SINGLES_WIDTH,
+    }).faceContact;
+  }
+
   /** Start scheduled swings on time and fire the shot on the contact frame */
   private processScheduledHit(actor: ProceduralCharacter): void {
     const sh = this.scheduledHits.get(actor.id);
@@ -1622,13 +1649,17 @@ export class BadmintonGame {
         sh.began = true;
         const pred = shuttle.prediction;
         const smp = pred?.samples.reduce((a, b) => (Math.abs(b.t - sh.contactT) < Math.abs(a.t - sh.contactT) ? b : a));
+        const contactWorldPos = smp ? new THREE.Vector3(smp.x, smp.y, smp.z) : undefined;
         actor.beginStroke({
           shotType: sh.shotType,
           isBackhand: sh.isBackhand,
           isJumpSmash: sh.isJumpSmash,
           isUnderhand: sh.isUnderhand,
           timeToContact: ttc,
-          contactWorldPos: smp ? new THREE.Vector3(smp.x, smp.y, smp.z) : undefined,
+          contactWorldPos,
+          // M1: the racket face / aim is known when the swing starts, so the curves (aim-weighted
+          // trunk / shoulder offsets, rWristY face yaw) do not snap to it on the contact frame
+          faceContact: motionOn('m1') && contactWorldPos ? this.previewFaceContact(actor, sh, contactWorldPos) : undefined,
         });
       }
       return;
@@ -2102,8 +2133,15 @@ export class BadmintonGame {
     if (patternBody) {
       const nvx = (patternBody.x - actor.pos.x) / Math.max(1e-4, dt);
       const nvz = (patternBody.z - actor.pos.z) / Math.max(1e-4, dt);
-      actor.vel.x += (nvx - actor.vel.x) * Math.min(1, dt * 30);
-      actor.vel.z += (nvz - actor.vel.z) * Math.min(1, dt * 30);
+      if (m3) {
+        // M3: the pattern moves the body, so its velocity is the pattern's own (the lagged estimate
+        // handed a stale velocity to free running when the pattern ended: a one-frame speed step)
+        actor.vel.x = nvx;
+        actor.vel.z = nvz;
+      } else {
+        actor.vel.x += (nvx - actor.vel.x) * Math.min(1, dt * 30);
+        actor.vel.z += (nvz - actor.vel.z) * Math.min(1, dt * 30);
+      }
       actor.pos.x = patternBody.x;
       actor.pos.z = patternBody.z;
     } else if (actor.animState !== 'dive') {
@@ -2112,7 +2150,8 @@ export class BadmintonGame {
       const dist = Math.hypot(dx, dz);
       // M3: hold the net lunge (absorption) until the recovery push may start
       const lungeHold = m3 && actor.isInLungeHold();
-      const sp = dist > 0.08 && !lungeHold ? approachSpeed(dist, limits) : 0;
+      // M3: free running gets a per-step speed pulse (push-off / landing) like the footwork patterns
+      const sp = dist > 0.08 && !lungeHold ? approachSpeed(dist, limits) * actor.getStepPulse() : 0;
       let desiredVx = dist > 0.08 ? (dx / dist) * sp : 0;
       let desiredVz = dist > 0.08 ? (dz / dist) * sp : 0;
 
