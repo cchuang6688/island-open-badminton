@@ -19,7 +19,7 @@ import { ShuttleVisuals } from '../engine/ShuttleVisuals';
 import { AudioEngine } from '../engine/AudioEngine';
 import { RulesEngine, ScoreSnapshot } from './RulesEngine';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
-import { planFootwork } from '../characters/FootworkPlanner';
+import { planFootwork, planRecovery, m3On } from '../characters/FootworkPlanner';
 import { getRosterForDiscipline, DisciplineRoster } from '../characters/RosterPresets';
 import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
 import {
@@ -42,6 +42,9 @@ import {
 } from '../engine/MovementModel';
 import { ReplayManager } from './ReplayManager';
 import { toggleCharacterStyle } from '../characters/CharacterStyle';
+import { motionOn, toggleLegacyMotion } from '../characters/MotionConfig';
+import type { MotionRecorder } from '../debug/MotionRecorder';
+import { StickFigureOverlay, StickMode } from '../debug/StickFigureOverlay';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -195,6 +198,11 @@ export class BadmintonGame {
   /** Debug (?stats&pausehit): freeze on every racket contact so frames can be inspected */
   public debugPauseOnHit = false;
   public debugFrozen = false;
+  /** M7 motion telemetry (`?stats` / `?motionlog`), stick-figure overlay (`?stick`, key B) */
+  public motionRec: MotionRecorder | null = null;
+  public stickOverlay: StickFigureOverlay | null = null;
+  /** Fixed simulation step rate used with simSpeed > 1 (`?simhz=240` for finer motion sampling); simSpeed 0 = manual stepping */
+  public simStepHz = 60;
 
   private scheduledHits = new Map<string, ScheduledHit>();
 
@@ -215,7 +223,13 @@ export class BadmintonGame {
   };
   private touchAimWorld = new THREE.Vector3(0, 0, -3.9);
   private screenVec = new THREE.Vector3();
-  private pendingServe: { server: ProceduralCharacter; short: boolean; timer: number } | null = null;
+  private pendingServe: {
+    server: ProceduralCharacter;
+    short: boolean;
+    timer: number;
+    /** M1: serve target picked when the swing starts (so the racket face is known before contact) */
+    target?: { x: number; z: number };
+  } | null = null;
 
   private rafId = 0;
   private lastFrameMs = 0;
@@ -226,6 +240,12 @@ export class BadmintonGame {
     // M: switch between the skinned player model and the original procedural character
     if (e.code === 'KeyM' && !e.repeat && !(e.target instanceof HTMLInputElement)) {
       toggleCharacterStyle();
+      return;
+    }
+    // N: switch between the new motion model (M1-M10) and the legacy motion
+    if (e.code === 'KeyN' && !e.repeat && !(e.target instanceof HTMLInputElement)) {
+      const on = toggleLegacyMotion();
+      console.info(`[motion] ${on ? 'new motion model' : 'legacy motion'}`);
       return;
     }
     if (this.phase === 'menu' || this.isPaused) return;
@@ -623,17 +643,48 @@ export class BadmintonGame {
   private beginServe(server: ProceduralCharacter, isShortLowServe: boolean): void {
     if (this.pendingServe) return;
     const lead = server.getLeadTimeFor('serve', false, false, true);
+    // M1: pick the target now and give the swing its racket face (rWristY / aim offsets used to snap
+    // to it on the contact frame)
+    const target = motionOn('m1') ? this.pickServeTarget(isShortLowServe) : undefined;
     server.beginStroke({
       shotType: 'serve',
       isBackhand: false,
       isJumpSmash: false,
       isUnderhand: true,
       timeToContact: lead,
+      faceContact: target ? this.solveServe(server, isShortLowServe, target).faceContact : undefined,
     });
-    this.pendingServe = { server, short: isShortLowServe, timer: lead };
+    this.pendingServe = { server, short: isShortLowServe, timer: lead, target };
   }
 
-  private executeServe(server: ProceduralCharacter, isShortLowServe: boolean): void {
+  private pickServeTarget(isShortLowServe: boolean): { x: number; z: number } {
+    const doubles = this.rules.isDoubles();
+    const box = this.rules.getServiceBox();
+    const server = this.rules.servingTeam;
+    const oppSide: TeamSide = server === 'near' ? 'far' : 'near';
+    const oppSignZ = oppSide === 'far' ? -1 : 1;
+    const rightSign = oppSide === 'far' ? -1 : 1;
+    const xSign = box === 'right' ? rightSign : -rightSign;
+    return {
+      x: xSign * (0.95 + Math.random() * 0.75),
+      z: oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65),
+    };
+  }
+
+  private solveServe(server: ProceduralCharacter, isShortLowServe: boolean, target: { x: number; z: number }) {
+    return solveShotWithRacketFace({
+      origin: server.getRacketHitOrigin(1.08),
+      actorPos: server.pos,
+      hitterTeam: server.team,
+      targetX: target.x,
+      targetZ: target.z,
+      shotType: isShortLowServe ? 'drop' : 'serve',
+      quality: 'good',
+      powerScale: this.roster.powerScale,
+    });
+  }
+
+  private executeServe(server: ProceduralCharacter, isShortLowServe: boolean, picked?: { x: number; z: number }): void {
     const doubles = this.rules.isDoubles();
     const box = this.rules.getServiceBox();
     const oppSide: TeamSide = server.team === 'near' ? 'far' : 'near';
@@ -642,8 +693,8 @@ export class BadmintonGame {
     const rightSign = oppSide === 'far' ? -1 : 1;
     const xSign = box === 'right' ? rightSign : -rightSign;
 
-    const targetX = xSign * (0.95 + Math.random() * 0.75);
-    const targetZ = oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65);
+    const targetX = picked ? picked.x : xSign * (0.95 + Math.random() * 0.75);
+    const targetZ = picked ? picked.z : oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65);
 
     const origin = server.getRacketHitOrigin(1.08);
     const { velocity: vel, faceContact } = solveShotWithRacketFace({
@@ -667,6 +718,7 @@ export class BadmintonGame {
     receivers.forEach((p) => p.triggerSplitStep(false));
 
     this.stats?.onServe();
+    this.motionRec?.onContact(server, { shotType: 'serve', swingSyncErr: server.getSwingSyncError() });
 
     this.rules.isServeShotInFlight = true;
     this.rules.rallyCount = 1;
@@ -865,6 +917,7 @@ export class BadmintonGame {
         airborneAtContact: isJumpSmash ? actor.getPelvisLift() > 0.12 : null,
       });
     }
+    this.motionRec?.onContact(actor, { shotType, isDive, swingSyncErr: isDive ? null : actor.getSwingSyncError() });
 
     const event: ShotEvent = {
       hitterId: actor.id,
@@ -920,11 +973,14 @@ export class BadmintonGame {
     const dt = Math.min(0.04, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));
     this.lastFrameMs = nowMs;
 
-    const steps = this.simSpeed > 1 ? Math.round(this.simSpeed) : 1;
+    const fixedStep = this.simSpeed > 1 || this.simStepHz !== 60;
+    const steps =
+      this.simSpeed <= 0 ? 0 : fixedStep ? Math.max(1, Math.round((this.simSpeed * this.simStepHz) / 60)) : 1;
     for (let i = 0; i < steps; i++) {
-      this.stepFrame(steps > 1 ? 1 / 60 : dt);
+      this.stepFrame(fixedStep ? 1 / this.simStepHz : dt);
     }
 
+    this.updateStickOverlay();
     this.renderer.render(this.scene, this.dynamicCam.camera);
   };
 
@@ -1069,7 +1125,7 @@ export class BadmintonGame {
         if (this.pendingServe.timer <= 0) {
           const ps = this.pendingServe;
           this.pendingServe = null;
-          this.executeServe(ps.server, ps.short);
+          this.executeServe(ps.server, ps.short, ps.target);
         }
       }
     } else if (this.phase === 'point_celebration') {
@@ -1212,6 +1268,8 @@ export class BadmintonGame {
         actor.setApproachPrep('none');
       }
 
+      // M5: head / eyes track the shuttle while it is in play (null -> legacy net-facing head)
+      actor.setLookTarget(this.shuttlePhysics.active ? this.shuttlePhysics.pos : null);
       const { shouldPant, steppedFoot, dustType } = actor.update(dt, isRallyLive);
       if (steppedFoot && !isMenuDemo && this.footstepCooldown <= 0) {
         this.audio.playFootstep(actor.team === 'near');
@@ -1243,6 +1301,8 @@ export class BadmintonGame {
         this.audio.playPant(intensity);
       }
     }
+
+    this.motionRec?.onFrame(dt, allPlayers, isRallyLive, (p) => this.getMotionAccelLimit(p));
 
     // 4. Update Venue, Camera, and Shuttle Visuals
     this.venueManager.update(dt, this.elapsed, this.shuttlePhysics.pos);
@@ -1319,6 +1379,43 @@ export class BadmintonGame {
     }
   }
 
+  // --- M7 motion debug (src/debug/MotionRecorder.ts, StickFigureOverlay.ts) ---
+
+  /** Create (once) the stick-figure skeleton overlay; mode 'off' still allows the B hotkey to turn it on */
+  public enableStickOverlay(mode: StickMode = 'replay', trail = true): StickFigureOverlay {
+    if (!this.stickOverlay) {
+      this.stickOverlay = new StickFigureOverlay(THREE, mode, { trail });
+      this.scene.add(this.stickOverlay.root);
+    } else {
+      this.stickOverlay.setMode(mode);
+      this.stickOverlay.showTrail = trail;
+    }
+    return this.stickOverlay;
+  }
+
+  private updateStickOverlay(): void {
+    if (!this.stickOverlay) return;
+    this.stickOverlay.update(
+      [...this.nearPlayers, ...this.farPlayers],
+      this.replay.active,
+      this.replay.active ? this.replay.playClock : this.elapsed
+    );
+  }
+
+  /** Current MoveLimits.accel for a player, as the movement integrator uses it (M7 start-up check) */
+  public getMotionAccelLimit(actor: ProceduralCharacter): number {
+    const realism = this.config.realism ?? DEFAULT_REALISM;
+    if (actor.isHumanControlled && this.phase !== 'menu' && this.config.controlMode !== 'ai_vs_ai') {
+      return getMoveLimits(actor, realism, this.roster.speedScale).accel;
+    }
+    const team = actor.team === 'near' ? this.nearPlayers : this.farPlayers;
+    const mate = team.find((p) => p !== actor);
+    const scale =
+      this.roster.speedScale *
+      this.ai.getSpeedMultiplier(this.config.difficulty, actor.team === 'near' && Boolean(mate?.isHumanControlled));
+    return getMoveLimits(actor, realism, scale).accel;
+  }
+
   private updateHumanPlayer(actor: ProceduralCharacter, baseMoveSpeed: number, dt: number): void {
     const moveVec = this.input.getMoveVector();
     let desiredVx = 0;
@@ -1373,7 +1470,14 @@ export class BadmintonGame {
         desiredVx = actor.lungeRecoilDir.x * LUNGE_RECOIL_SPEED * 0.7 + desiredVx * 0.35;
         desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
       }
-      stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
+      // M10: jump-smash flight keeps its velocity, the landing absorption brakes
+      const landPhase = actor.getLandingHoldPhase();
+      if (landPhase === 2) {
+        desiredVx = 0;
+        desiredVz = 0;
+      }
+      actor.setMotionIntent('velocity', desiredVx, desiredVz, limits); // M8 matcher trajectory (stored only)
+      if (landPhase !== 1) stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
     }
@@ -1545,6 +1649,33 @@ export class BadmintonGame {
     return true;
   }
 
+  /** M1: racket face the scheduled shot will most likely use (deterministic: no risky net-cord roll) */
+  private previewFaceContact(
+    actor: ProceduralCharacter,
+    sh: { shotType: ShotType; aimX: number; aimZ: number; humanAim: boolean },
+    contact: THREE.Vector3
+  ) {
+    if (sh.humanAim) return undefined; // the human aim is read on the contact frame
+    const origin = contact.clone();
+    origin.y = THREE.MathUtils.clamp(origin.y, 0.3, 3.0);
+    const launchSpeed =
+      getBaseStrokeSpeed(this.config.realism ?? DEFAULT_REALISM, actor.palette.gender, sh.shotType, Math.abs(sh.aimZ) > 1.75) *
+      actor.getPowerMultiplier();
+    return solveShotWithRacketFace({
+      origin,
+      actorPos: actor.pos,
+      hitterTeam: actor.team,
+      targetX: sh.aimX,
+      targetZ: sh.aimZ,
+      shotType: sh.shotType,
+      quality: 'good',
+      powerScale: this.roster.powerScale * actor.getPowerMultiplier(),
+      allowRiskyNetCord: false,
+      launchSpeed,
+      courtHalfWidth: this.rules.isDoubles() ? COURT.HALF_DOUBLES_WIDTH : COURT.HALF_SINGLES_WIDTH,
+    }).faceContact;
+  }
+
   /** Start scheduled swings on time and fire the shot on the contact frame */
   private processScheduledHit(actor: ProceduralCharacter): void {
     const sh = this.scheduledHits.get(actor.id);
@@ -1559,18 +1690,25 @@ export class BadmintonGame {
     }
     const ttc = sh.contactT - shuttle.flightTime;
     if (!sh.began) {
-      const lead = actor.getLeadTimeFor(sh.shotType, sh.isBackhand, sh.isJumpSmash, sh.isUnderhand);
+      const pred = shuttle.prediction;
+      const smp = pred?.samples.length
+        ? pred.samples.reduce((a, b) => (Math.abs(b.t - sh.contactT) < Math.abs(a.t - sh.contactT) ? b : a))
+        : undefined;
+      // M10: the contact height picks round-the-head (forehand overhead timing) on the backhand side
+      const lead = actor.getLeadTimeFor(sh.shotType, sh.isBackhand, sh.isJumpSmash, sh.isUnderhand, smp?.y);
       if (ttc <= lead) {
         sh.began = true;
-        const pred = shuttle.prediction;
-        const smp = pred?.samples.reduce((a, b) => (Math.abs(b.t - sh.contactT) < Math.abs(a.t - sh.contactT) ? b : a));
+        const contactWorldPos = smp ? new THREE.Vector3(smp.x, smp.y, smp.z) : undefined;
         actor.beginStroke({
           shotType: sh.shotType,
           isBackhand: sh.isBackhand,
           isJumpSmash: sh.isJumpSmash,
           isUnderhand: sh.isUnderhand,
           timeToContact: ttc,
-          contactWorldPos: smp ? new THREE.Vector3(smp.x, smp.y, smp.z) : undefined,
+          contactWorldPos,
+          // M1: the racket face / aim is known when the swing starts, so the curves (aim-weighted
+          // trunk / shoulder offsets, rWristY face yaw) do not snap to it on the contact frame
+          faceContact: motionOn('m1') && contactWorldPos ? this.previewFaceContact(actor, sh, contactWorldPos) : undefined,
         });
       }
       return;
@@ -1947,10 +2085,23 @@ export class BadmintonGame {
       moveLimits: limits,
       dt,
     });
+    actor.setMotionIntent('goal', decision.moveTargetX, decision.moveTargetZ, limits); // M8 matcher trajectory (stored only)
 
     // Footwork patterns: once the AI knows where & when it will hit, plan the textbook step sequence
     // for that corner and let the planned steps carry the body there.
+    // M3: patterns may also start while moving (continuing from the current velocity), the first
+    // push after a split step comes from the loaded foot, and recovery patterns carry the body
+    // back to base after a lunge / overhead / side shot (the lunge recoil hands over to them).
+    const m3 = m3On();
     const goalDist = Math.hypot(decision.moveTargetX - actor.pos.x, decision.moveTargetZ - actor.pos.z);
+    const curSpeed = Math.hypot(actor.vel.x, actor.vel.z);
+    const headingOk =
+      curSpeed < 1.6 ||
+      (m3 &&
+        goalDist > 1e-3 &&
+        (actor.vel.x * (decision.moveTargetX - actor.pos.x) + actor.vel.z * (decision.moveTargetZ - actor.pos.z)) /
+          (curSpeed * goalDist) >
+          0.3);
     if (actor.hasFootPattern()) {
       const g = actor.getFootPatternGoal()!;
       const drift = Math.hypot(g.x - decision.moveTargetX, g.z - decision.moveTargetZ);
@@ -1964,11 +2115,13 @@ export class BadmintonGame {
       actor.lungeRecoilTimer <= 0 &&
       actor.animState !== 'split_step' &&
       actor.animState !== 'dive' &&
-      Math.hypot(actor.vel.x, actor.vel.z) < 1.6 &&
+      headingOk &&
       goalDist > 0.55
     ) {
       actor.patternSeq = this.shotSequence;
       const fwdZ = actor.team === 'near' ? -1 : 1;
+      const lowContact = decision.contactPos.y < 1.8;
+      const isFront = Math.abs(decision.contactPos.z) < 2.9 && decision.contactPos.y < 1.85;
       const pattern = planFootwork({
         pos: actor.pos,
         goal: new THREE.Vector3(decision.moveTargetX, 0, decision.moveTargetZ),
@@ -1976,12 +2129,53 @@ export class BadmintonGame {
         right: new THREE.Vector3(actor.team === 'near' ? 1 : -1, 0, 0),
         timeAvail: decision.contactT - this.shuttlePhysics.flightTime,
         limits,
-        isFrontCourtContact: Math.abs(decision.contactPos.z) < 2.9 && decision.contactPos.y < 1.85,
-        landBeforeContact: decision.contactPos.y >= 1.8 ? 0.14 : 0.0,
+        isFrontCourtContact: isFront,
+        // M3: a net lunge lands heel first just before contact
+        landBeforeContact: !lowContact ? 0.14 : m3 && isFront ? 0.06 : 0.0,
+        vel: m3 ? actor.vel : undefined,
+        pushFoot: m3
+          ? actor.getLoadedFootWorld(decision.moveTargetX - actor.pos.x, decision.moveTargetZ - actor.pos.z)
+          : undefined,
+        feet: m3 ? { L: actor.getFootWorld(true), R: actor.getFootWorld(false) } : undefined,
       });
       if (pattern) {
         actor.startFootPattern(pattern, this.shotSequence);
         this.stats?.onPattern(pattern.zone, pattern.steps.length);
+      }
+    } else if (
+      m3 &&
+      decision.contactT === undefined &&
+      actor.recoverySeq !== this.shotSequence &&
+      actor.animState !== 'dive' &&
+      goalDist > 0.55
+    ) {
+      const kind = actor.getRecoveryKind();
+      if (kind) {
+        actor.recoverySeq = this.shotSequence;
+        const pred = this.shuttlePhysics.prediction;
+        const oppT =
+          this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === actor.team && pred
+            ? Math.max(0, pred.interceptTime - this.shuttlePhysics.flightTime)
+            : Infinity;
+        const pattern = planRecovery({
+          kind,
+          pos: actor.pos,
+          goal: new THREE.Vector3(decision.moveTargetX, 0, decision.moveTargetZ),
+          fwd: new THREE.Vector3(0, 0, actor.team === 'near' ? -1 : 1),
+          right: new THREE.Vector3(actor.team === 'near' ? 1 : -1, 0, 0),
+          vel: actor.vel,
+          limits,
+          timeAvail: oppT,
+          stanceSoFar: actor.getLungeStanceTime(),
+          leftFoot: actor.getFootWorld(true),
+          rightFoot: actor.getFootWorld(false),
+        });
+        if (pattern) {
+          actor.startFootPattern(pattern, this.shotSequence);
+          // the recovery pattern's first push replaces the free-running lunge recoil
+          actor.lungeRecoilTimer = 0;
+          this.stats?.onPattern(pattern.zone, pattern.steps.length);
+        }
       }
     }
 
@@ -1989,15 +2183,27 @@ export class BadmintonGame {
     if (patternBody) {
       const nvx = (patternBody.x - actor.pos.x) / Math.max(1e-4, dt);
       const nvz = (patternBody.z - actor.pos.z) / Math.max(1e-4, dt);
-      actor.vel.x += (nvx - actor.vel.x) * Math.min(1, dt * 30);
-      actor.vel.z += (nvz - actor.vel.z) * Math.min(1, dt * 30);
+      if (m3) {
+        // M3: the pattern moves the body, so its velocity is the pattern's own (the lagged estimate
+        // handed a stale velocity to free running when the pattern ended: a one-frame speed step)
+        actor.vel.x = nvx;
+        actor.vel.z = nvz;
+      } else {
+        actor.vel.x += (nvx - actor.vel.x) * Math.min(1, dt * 30);
+        actor.vel.z += (nvz - actor.vel.z) * Math.min(1, dt * 30);
+      }
       actor.pos.x = patternBody.x;
       actor.pos.z = patternBody.z;
     } else if (actor.animState !== 'dive') {
       const dx = decision.moveTargetX - actor.pos.x;
       const dz = decision.moveTargetZ - actor.pos.z;
       const dist = Math.hypot(dx, dz);
-      const sp = dist > 0.08 ? approachSpeed(dist, limits) : 0;
+      // M3: hold the net lunge (absorption) until the recovery push may start
+      // M10: no steering in the air after a jump smash, brake through the landing absorption
+      const landPhase = actor.getLandingHoldPhase();
+      const lungeHold = (m3 && actor.isInLungeHold()) || landPhase === 2;
+      // M3: free running gets a per-step speed pulse (push-off / landing) like the footwork patterns
+      const sp = dist > 0.08 && !lungeHold ? approachSpeed(dist, limits) * actor.getStepPulse() : 0;
       let desiredVx = dist > 0.08 ? (dx / dist) * sp : 0;
       let desiredVz = dist > 0.08 ? (dz / dist) * sp : 0;
 
@@ -2007,7 +2213,7 @@ export class BadmintonGame {
         desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
       }
 
-      stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
+      if (landPhase !== 1) stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);
       actor.pos.x += actor.vel.x * dt;
       actor.pos.z += actor.vel.z * dt;
     }

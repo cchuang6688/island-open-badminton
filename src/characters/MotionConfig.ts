@@ -1,0 +1,133 @@
+/**
+ * Motion-model feature switches (motion-model-plan M1-M10).
+ *
+ * Every new motion feature can be switched off so the previous ("legacy") motion stays available
+ * for A/B comparison:
+ *
+ *   ?motion=legacy          -> all new motion features off (exact pre-M1 behaviour)
+ *   ?motion=new             -> all default features on (default)
+ *   ?motion=-m3,-m5         -> defaults with the listed features turned off
+ *   ?motion=m1,m2           -> ONLY the listed features on
+ *   ?mm=1 / ?mm=0           -> motion matching (M8) on / off (off by default: demo database only)
+ *
+ * Priority: URL > localStorage (`island.motion`) > defaults. In the console:
+ *   window.__islandMotion.set('legacy') / .set('new') / .toggle('m3') / .flags
+ * Hotkey (wired in BadmintonGame): N toggles legacy <-> new.
+ */
+export interface MotionFlags {
+  /** M1: per-joint stroke curves + proximal-to-distal kinetic-chain timing (incl. shoulder internal rotation) */
+  m1: boolean;
+  /** M2: no low-pass pose smoothing during strokes; inertialized transitions instead */
+  m2: boolean;
+  /** M3: per-step push-off pelvis model, recovery patterns, lunge details */
+  m3: boolean;
+  /** M4: skinned arm IK keeps twist (shoulder IR / forearm pronation) + joint limits */
+  m4: boolean;
+  /** M5: head tracks the shuttle and stabilises at contact */
+  m5: boolean;
+  /** M6: imported motion-capture clips (if any are bundled) override procedural curves */
+  m6: boolean;
+  /** M8: motion matching for footwork (lower body) */
+  m8: boolean;
+  /** M10: round-the-head, grip states, jump-smash landing buffer, contact IK with torso/wrist */
+  m10: boolean;
+}
+
+export type MotionFlagKey = keyof MotionFlags;
+
+const KEYS: MotionFlagKey[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm8', 'm10'];
+const STORAGE_KEY = 'island.motion';
+
+const DEFAULTS: MotionFlags = { m1: true, m2: true, m3: true, m4: true, m5: true, m6: true, m8: false, m10: true };
+const LEGACY: MotionFlags = { m1: false, m2: false, m3: false, m4: false, m5: false, m6: false, m8: false, m10: false };
+
+const listeners = new Set<(f: MotionFlags) => void>();
+
+function parseSpec(spec: string | null | undefined, base: MotionFlags): MotionFlags | null {
+  if (spec == null) return null;
+  const s = spec.trim().toLowerCase();
+  if (s === '') return null;
+  if (s === 'legacy' || s === 'old' || s === 'off') return { ...LEGACY };
+  if (s === 'new' || s === 'on' || s === 'default') return { ...DEFAULTS };
+  const parts = s.split(',').map((x) => x.trim()).filter(Boolean);
+  const onlyMode = parts.some((p) => !p.startsWith('-') && !p.startsWith('+'));
+  const out: MotionFlags = onlyMode ? { ...LEGACY } : { ...base };
+  for (const p of parts) {
+    const neg = p.startsWith('-');
+    const k = p.replace(/^[-+]/, '') as MotionFlagKey;
+    if (KEYS.includes(k)) out[k] = !neg;
+  }
+  return out;
+}
+
+function readInitial(): MotionFlags {
+  let flags: MotionFlags = { ...DEFAULTS };
+  try {
+    if (typeof window !== 'undefined') {
+      const stored = window.localStorage?.getItem(STORAGE_KEY);
+      const fromStore = parseSpec(stored, DEFAULTS);
+      if (fromStore) flags = fromStore;
+      const q = new URLSearchParams(window.location.search);
+      const fromUrl = parseSpec(q.get('motion'), DEFAULTS);
+      if (fromUrl) flags = fromUrl;
+      const mm = q.get('mm');
+      if (mm != null) flags.m8 = mm !== '0' && mm !== 'false';
+    }
+  } catch {
+    // storage may be unavailable
+  }
+  return flags;
+}
+
+const current: MotionFlags = readInitial();
+
+export function getMotionFlags(): Readonly<MotionFlags> {
+  return current;
+}
+
+/** True when the feature is on. Cheap enough to call every frame. */
+export function motionOn(k: MotionFlagKey): boolean {
+  return current[k];
+}
+
+export function isLegacyMotion(): boolean {
+  return KEYS.every((k) => !current[k]);
+}
+
+function serialize(f: MotionFlags): string {
+  return KEYS.filter((k) => f[k]).join(',') || 'legacy';
+}
+
+export function setMotionFlags(spec: string | Partial<MotionFlags>, persist = true): void {
+  const next = typeof spec === 'string' ? parseSpec(spec, current) ?? current : { ...current, ...spec };
+  for (const k of KEYS) current[k] = Boolean(next[k]);
+  if (persist) {
+    try {
+      window.localStorage?.setItem(STORAGE_KEY, serialize(current));
+    } catch {
+      // ignore
+    }
+  }
+  listeners.forEach((fn) => fn(current));
+}
+
+/** Hotkey helper: legacy <-> new defaults */
+export function toggleLegacyMotion(): boolean {
+  setMotionFlags(isLegacyMotion() ? 'new' : 'legacy');
+  return !isLegacyMotion();
+}
+
+export function onMotionFlagsChange(fn: (f: MotionFlags) => void): () => void {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+if (typeof window !== 'undefined') {
+  (window as unknown as { __islandMotion: unknown }).__islandMotion = {
+    get flags() {
+      return { ...current };
+    },
+    set: (s: string) => setMotionFlags(s),
+    toggle: (k: MotionFlagKey) => setMotionFlags({ [k]: !current[k] } as Partial<MotionFlags>),
+  };
+}

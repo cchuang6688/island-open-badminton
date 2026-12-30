@@ -220,6 +220,11 @@ export class ReplayManager {
     this.active = false;
   }
 
+  /** Content time (recorded sim seconds) currently shown by the replay; used by debug overlays (M7) */
+  public get playClock(): number {
+    return this.playTime;
+  }
+
   public step(dt: number, players: ProceduralCharacter[]): ReplayPlaybackState | null {
     if (!this.active || this.frames.length < 2) return null;
 

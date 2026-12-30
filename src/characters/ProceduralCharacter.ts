@@ -1,11 +1,22 @@
 import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
 import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
-import { FootworkPattern, samplePatternBody } from './FootworkPlanner';
+import { FootworkPattern, samplePatternBody, m3On } from './FootworkPlanner';
 import { createCelMat } from './CelMaterial';
 import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
 import { getCharacterStyle, onCharacterStyleChange } from './CharacterStyle';
+import { motionOn } from './MotionConfig';
+import { createMMIntent, MMIntent, MotionMatchingDriver } from './MotionMatchingDriver';
+import type { MoveLimits } from '../engine/MovementModel';
+import {
+  PoseInertializer,
+  type StrokeKind,
+  sampleStroke,
+  strokeCurveChannelSet,
+  strokeForwardOnset,
+  strokeTimeScaleFor,
+} from './StrokeCurves';
 
 export type AnimState =
   | 'idle'
@@ -27,6 +38,9 @@ export type AnimState =
   | 'dejected';
 
 export type FootDustType = 'none' | 'step' | 'brake' | 'lunge' | 'jump';
+
+/** M10: stroke variant ('round_head' = round-the-head forehand overhead on the backhand side) */
+type StrokeVariant = 'std' | 'round_head';
 
 interface JointPose {
   bodyY: number;
@@ -117,6 +131,67 @@ function strokeSweep(tRel: number, fwd: number): number {
   return 1;
 }
 
+/** M5: head look-at limits relative to the thorax (yaw +-80 deg, pitch +-60 deg) */
+const M5_YAW_LIMIT = (80 * Math.PI) / 180;
+const M5_PITCH_LIMIT = (60 * Math.PI) / 180;
+const _m5v = new THREE.Vector3();
+
+/** M10: backhand-side contacts at least this x stature high are played round-the-head */
+const ROUND_HEAD_MIN_HEIGHT = 1.08;
+/** M10 (realism P4): knee / hip absorption after a jump-smash landing before recovery starts (s) */
+const JUMP_LAND_BUFFER = 0.13;
+/** M10 (realism S7): racket rotation about the handle for the backhand (thumb) grip (rad, ~24 deg) */
+const GRIP_BACKHAND_ROT = 0.42;
+/** M10 contact IK: half-width of the bell around contact (s, male timing) */
+const IK10_HALF = 0.11;
+/**
+ * Post-contact release of the M10 correction, in units of IK10_HALF: a slow cos^2 release, so the
+ * correction adds (almost) no velocity to the follow-through (a symmetric bell gave follow-through
+ * peaks equal to the contact peaks on torsoRoll / rWristZ / rShZ). What is left when the stroke hands
+ * over is blended out by the M2 transition (releaseContactIKM10).
+ */
+const IK10_RELEASE = 4;
+/**
+ * Onset width in units of IK10_HALF: the correction is in place by contact but blends in over the
+ * forward swing (~-200 ms), so a correction that opposes the swing (shoulder held back on a drop)
+ * does not eat the pre-contact peak of that channel
+ */
+const IK10_ONSET = 1.8;
+/** M10 contact IK: the elbow only covers the last few cm (m) */
+const IK10_ELBOW_MAX = 0.03;
+const _ikV1 = new THREE.Vector3();
+const _ikV2 = new THREE.Vector3();
+const _ikV3 = new THREE.Vector3();
+const _ikV4 = new THREE.Vector3();
+const _ikQ1 = new THREE.Quaternion();
+const _ikQ2 = new THREE.Quaternion();
+const _UNIT = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0), z: new THREE.Vector3(0, 0, 1) };
+
+/**
+ * World axis about which changing `obj.rotation[comp]` rotates the joint (three.js Euler: the
+ * matrix is R_order[0] * R_order[1] * R_order[2], so outer components act about parent axes).
+ */
+function eulerAxisWorld(obj: THREE.Object3D, comp: 'x' | 'y' | 'z', out: THREE.Vector3): THREE.Vector3 {
+  const q = obj.parent ? obj.parent.getWorldQuaternion(_ikQ1) : _ikQ1.identity();
+  for (const ch of obj.rotation.order.toLowerCase() as string) {
+    if (ch === comp) break;
+    const c = ch as 'x' | 'y' | 'z';
+    q.multiply(_ikQ2.setFromAxisAngle(_UNIT[c], obj.rotation[c]));
+  }
+  return out.copy(_UNIT[comp]).applyQuaternion(q).normalize();
+}
+
+/** Signed rotation (rad) about unit axis `a` through `o` that best moves point `p` toward `t` */
+function ccdAngle(a: THREE.Vector3, o: THREE.Vector3, p: THREE.Vector3, t: THREE.Vector3): number {
+  const vp = _ikV3.subVectors(p, o);
+  const vt = _ikV4.subVectors(t, o);
+  vp.addScaledVector(a, -vp.dot(a));
+  vt.addScaledVector(a, -vt.dot(a));
+  if (vp.lengthSq() < 1e-8 || vt.lengthSq() < 1e-8) return 0;
+  const cross = vp.clone().cross(vt);
+  return Math.atan2(a.dot(cross), vp.dot(vt));
+}
+
 function easeOutCubic(t: number): number {
   const x = THREE.MathUtils.clamp(t, 0, 1);
   return 1 - Math.pow(1 - x, 3);
@@ -167,6 +242,11 @@ function createNeutralPose(scale: number): JointPose {
  * - Multi-stage kinetic-chain racket swings (back-scratch coil, high elbow lead, forearm pronation/supination,
  *   explosive wrist snap, sweeping diagonal follow-through, and smooth 26-segment curved swing trail!)
  */
+function smoothstep01(x: number): number {
+  const u = Math.min(1, Math.max(0, x));
+  return u * u * (3 - 2 * u);
+}
+
 export class ProceduralCharacter {
   public readonly id: string;
   public readonly team: TeamSide;
@@ -222,6 +302,18 @@ export class ProceduralCharacter {
   private patternNextStep = 0;
   public patternSeq = -1;
   private patternBody = new THREE.Vector3();
+  /** M3: shot sequence a recovery pattern was last planned for (one recovery per shot) */
+  public recoverySeq = -1;
+  /** M3: seconds since the net-lunge heel strike (-1 = not in a lunge stance) */
+  private lungeStanceTimer = -1;
+  /** M3: the lead foot is on its way into a lunge (lands heel first) */
+  private lungeStepInFlight = false;
+  /** M3: heel-first -> foot-flat roll after the lunge strike (s left) */
+  private heelRollTimer = 0;
+  /** M3: pelvis loading dip after a foot strike (event-driven vertical bob) */
+  private strikeDipT = 1;
+  private strikeDipDur = 0.16;
+  private strikeDipDepth = 0;
   private jumpRise = 0.29;
   /** Extreme lateral sideline stretch intensity (0..1) for wide defensive reaches */
   private lateralStretch = 0;
@@ -229,6 +321,18 @@ export class ProceduralCharacter {
   private upperPrep: 'none' | 'overhead' | 'backhand' | 'lunge' = 'none';
   private upperPrepBlend = 0;
   private legIkBlend = 1.0;
+  /** M7 probe: the leg IK actually pinned the feet this frame (false while airborne / diving / celebrating) */
+  private footIkSolved = true;
+  /** M3: low-passed ankle targets per leg (trailing-drag / stepping offsets and toe yaw switch without pops) */
+  private ankleSmooth = new Map<THREE.Object3D, { drag: number; step: number; yaw: number; init: boolean }>();
+  /** M3: last leg-IK output per leg (joint-speed limit against one-frame leg snaps) */
+  private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[] }>();
+  private legIkFrame = 0;
+  private legIkDt = 1 / 60;
+  /** M3: the overhead scissor-kick swap is in the air (independent of the stroke state, which may end mid-swap) */
+  private scissorInFlight = false;
+  /** M3: eased pelvis drop that keeps every planted ankle within leg reach */
+  private reachDrop = 0;
   private leftFoot = {
     worldPos: new THREE.Vector3(),
     startPos: new THREE.Vector3(),
@@ -237,6 +341,12 @@ export class ProceduralCharacter {
     progress: 1,
     duration: 0.16,
     liftHeight: 0.13,
+    /** M3: height the step started from (a step relaunched in the air does not drop the foot) */
+    startY: 0,
+    /** M3: horizontal distance (m) the IK left the ankle from this foot's anchor on the last frame */
+    resid: 0,
+    /** M3: the foot is deliberately dragged this frame (lunge rear-foot drag), so it is not planted */
+    dragging: false,
   };
   private rightFoot = {
     worldPos: new THREE.Vector3(),
@@ -246,6 +356,12 @@ export class ProceduralCharacter {
     progress: 1,
     duration: 0.16,
     liftHeight: 0.13,
+    /** M3: height the step started from (a step relaunched in the air does not drop the foot) */
+    startY: 0,
+    /** M3: horizontal distance (m) the IK left the ankle from this foot's anchor on the last frame */
+    resid: 0,
+    /** M3: the foot is deliberately dragged this frame (lunge rear-foot drag), so it is not planted */
+    dragging: false,
   };
 
   // Contact-frame IK target
@@ -255,7 +371,53 @@ export class ProceduralCharacter {
   private collapsedFromDive = false;
   private recentDiveTimer = 0;
 
+  // M5: head tracks the shuttle (set every frame by BadmintonGame via setLookTarget)
+  private lookTarget = new THREE.Vector3();
+  private hasLookTarget = false;
+  /** 0 = legacy head (faces the net), 1 = full look-at */
+  private lookW = 0;
+  private lookYaw = 0;
+  private lookPitch = 0;
+  private lookInit = false;
+  /** Smoothed world-space gaze point (smoothing in world space: no lag when the trunk whips) */
+  private lookPoint = new THREE.Vector3();
+  /** Head locked on the contact point ~100 ms before contact (world-stable through contact) */
+  private lookLocked = false;
+  private lookLockPoint = new THREE.Vector3();
+  /** Non-racket hand pointing at the shuttle during the overhead prep / coil */
+  private pointW = 0;
+  private pointAimX = 0;
+  private pointAimZ = 0;
+  private pointAimInit = false;
+
+  // M10: grip state (0 = forehand grip, 1 = backhand thumb grip), racket holder inside the hand
+  private gripBlend = 0;
+  private gripApplied = 0;
+  private racketHolder: THREE.Group | null = null;
+  // M10: contact IK as an additive, velocity-preserving correction (solved for the contact pose)
+  private ik10 = {
+    init: false,
+    ramp: 0,
+    torsoRoll: 0,
+    torsoPitch: 0,
+    shX: 0,
+    shZ: 0,
+    wrX: 0,
+    wrZ: 0,
+    elX: 0,
+    residual: 0,
+    /** bell weight applied on the rig last frame (0 = no correction on the rig) */
+    appliedW: 0,
+  };
+
   private currentPose: JointPose;
+  /** M1: time stretch of the stroke curves (women's forward swing ~15% slower) */
+  private strokeCurveScale = 1;
+  /** M2: inertialized pose transitions (replaces the per-frame low-pass while m2 is on) */
+  private poseInz: PoseInertializer | null = null;
+  private poseInzLive = false;
+  private inzLastState: AnimState = 'idle';
+  private inzLastTimer = 0;
 
   // Rig joints (+Z = forward, +X = character LEFT, -X = character RIGHT racket arm)
   private bodyPivot = new THREE.Group();
@@ -314,6 +476,8 @@ export class ProceduralCharacter {
   private avatarActive = false;
   /** Shot type of the current stroke (picks the clear / drop / ... clip variant) */
   private strokeShot: ShotType | null = null;
+  /** M10: variant of the current stroke ('round_head' = round-the-head overhead on the backhand side) */
+  private strokeVariant: StrokeVariant = 'std';
 
   constructor(id: string, team: TeamSide, slotIndex: 0 | 1, palette: CharacterPalette) {
     this.id = id;
@@ -837,6 +1001,7 @@ export class ProceduralCharacter {
 
     const holder = new THREE.Group();
     holder.rotation.x = -0.35;
+    this.racketHolder = holder;
 
     const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.017, 0.17, 10), gripMat);
     grip.position.y = -0.05;
@@ -896,6 +1061,78 @@ export class ProceduralCharacter {
     this.patternClock = 0;
     this.patternNextStep = 0;
     this.patternSeq = seq;
+    if (pattern.recovery) this.recoverySeq = seq;
+    else if (m3On()) this.lungeStanceTimer = -1;
+  }
+
+  /** M3: the running pattern is a recovery (back to base) pattern */
+  public isRecoveryPattern(): boolean {
+    return Boolean(this.footPattern?.recovery);
+  }
+
+  /**
+   * M3: which recovery pattern fits the stroke being finished ('net' lunge, 'rear' overhead with
+   * scissor landing, 'side' drive), or null while the stroke is still locked / airborne.
+   */
+  public getRecoveryKind(): 'net' | 'rear' | 'side' | null {
+    if (!STROKE_TIMING[this.animState] || this.animState === 'swing_serve') return null;
+    if (this.isLockedInStroke()) return null;
+    const tRel = this.animTimer - this.strokeContactTime;
+    switch (this.animState) {
+      case 'swing_net_touch':
+      case 'swing_underhand_lunge':
+        return tRel >= 0.16 ? 'net' : null;
+      case 'swing_overhead':
+      case 'swing_smash':
+        return 'rear';
+      case 'jump_smash':
+        return tRel > this.jumpRise + (motionOn('m10') ? JUMP_LAND_BUFFER : 0.04) ? 'rear' : null;
+      case 'swing_forehand':
+      case 'swing_backhand':
+        return 'side';
+      default:
+        return null;
+    }
+  }
+
+  /** M3: in the absorbing part of a net lunge (from the strike until the push back may start) */
+  public isInLungeHold(): boolean {
+    if (this.animState !== 'swing_net_touch' && this.animState !== 'swing_underhand_lunge') return false;
+    return this.animTimer - this.strokeContactTime < 0.16;
+  }
+
+  /**
+   * M10 (realism P4): 1 = airborne after the jump-smash contact (no steering: keep the take-off
+   * velocity), 2 = landing absorption (brake, recovery may not start yet), 0 = free.
+   */
+  public getLandingHoldPhase(): 0 | 1 | 2 {
+    if (!motionOn('m10') || this.animState !== 'jump_smash') return 0;
+    const tRel = this.animTimer - this.strokeContactTime;
+    if (tRel <= 0) return 0;
+    if (tRel < this.jumpRise) return 1;
+    return tRel < this.jumpRise + JUMP_LAND_BUFFER ? 2 : 0;
+  }
+
+  /** M3: seconds spent in the current net-lunge stance since the heel strike */
+  public getLungeStanceTime(): number {
+    return Math.max(0, this.lungeStanceTimer);
+  }
+
+  public getFootWorld(left: boolean): THREE.Vector3 {
+    return (left ? this.leftFoot : this.rightFoot).worldPos.clone().setY(0);
+  }
+
+  /**
+   * M3: after a split-step landing the leg opposite the movement direction is loaded and pushes
+   * the first step (Hsueh). Returns that foot's world position, or null outside the landing window.
+   */
+  public getLoadedFootWorld(dirX: number, dirZ: number): THREE.Vector3 | null {
+    if (this.splitStepBoostTimer <= 0) return null;
+    const dl = Math.hypot(dirX, dirZ);
+    if (dl < 1e-3) return null;
+    const dot = (f: typeof this.leftFoot) => ((f.worldPos.x - this.pos.x) * dirX + (f.worldPos.z - this.pos.z) * dirZ) / dl;
+    const f = dot(this.leftFoot) <= dot(this.rightFoot) ? this.leftFoot : this.rightFoot;
+    return f.worldPos.clone().setY(0);
   }
 
   public abortFootPattern(): void {
@@ -910,11 +1147,19 @@ export class ProceduralCharacter {
     const pat = this.footPattern;
     if (!pat) return null;
     this.patternClock += dt;
+    const m3 = m3On();
     while (this.patternNextStep < pat.steps.length && pat.steps[this.patternNextStep].start <= this.patternClock) {
       const st = pat.steps[this.patternNextStep];
       const foot = st.foot === 'L' ? this.leftFoot : this.rightFoot;
+      // M3 (re-planned while moving): let a foot that is still in the air land before relaunching it
+      if (m3 && foot.stepping && foot.progress < 0.9 && this.patternClock - st.start < 0.12) break;
       this.startFootStep(foot, st.target, Math.max(0.09, st.duration - (this.patternClock - st.start)), st.lift);
-      if (st.kind === 'lunge') this.pendingDust = 'lunge';
+      if (st.kind === 'lunge') {
+        this.pendingDust = 'lunge';
+        if (m3 && st.foot === 'R') this.lungeStepInFlight = true;
+      }
+      // the lead foot leaving the floor ends the lunge stance
+      if (m3 && pat.recovery && st.kind === 'push') this.lungeStanceTimer = -1;
       this.patternNextStep++;
     }
     const done = samplePatternBody(pat, this.patternClock, this.patternBody);
@@ -925,6 +1170,23 @@ export class ProceduralCharacter {
   /** Top-speed factor from fatigue only (split timing now sharpens the first step instead of top speed) */
   public getSpeedMultiplier(): number {
     return 0.78 + 0.22 * Math.min(1, this.stamina / 65);
+  }
+
+  /**
+   * M3 free-running step pulse (footwork patterns carry their own per-step profile): factor on the
+   * desired running speed, lowest when the stepping foot lands / both feet are down (loading) and
+   * highest at mid-swing (push-off), ~1 on average over a step. The movement integrator still bounds
+   * acceleration and braking, so the pulse never raises acceleration above MoveLimits.
+   * Returns 1 when M3 is off or outside free running.
+   */
+  public getStepPulse(): number {
+    if (!m3On() || this.animState !== 'run' || this.footPattern) return 1;
+    const A = 0.09;
+    const lf = this.leftFoot;
+    const rf = this.rightFoot;
+    const active = lf.stepping && (!rf.stepping || lf.progress < rf.progress) ? lf : rf.stepping ? rf : null;
+    if (!active) return 1 - A;
+    return 1 - A * Math.cos(2 * Math.PI * active.progress);
   }
 
   /**
@@ -970,6 +1232,90 @@ export class ProceduralCharacter {
   /** Telemetry: how far the pelvis is lifted above the neutral standing height (m) */
   public getPelvisLift(): number {
     return this.currentPose.bodyY - 0.72 * this.heightScale;
+  }
+
+  /**
+   * Telemetry (M7 motion recorder / stick-figure overlay, `src/debug/`). Read-only snapshot of what the
+   * rig shows right now: every JointPose channel read back from the joints (so contact IK / leg IK /
+   * head tracking are included), the stroke clock relative to contact, pelvis + feet in world space and
+   * whether each foot is planted (locked). `withJoints` adds world positions for a skeleton overlay.
+   * Only refreshes world matrices; changes no animation state.
+   */
+  public getMotionProbe(withJoints = false) {
+    this.root.updateMatrixWorld(true);
+    const wp = (o: THREE.Object3D, lx = 0, ly = 0, lz = 0): { x: number; y: number; z: number } => {
+      const v = new THREE.Vector3(lx, ly, lz).applyMatrix4(o.matrixWorld);
+      return { x: v.x, y: v.y, z: v.z };
+    };
+    const pose: Record<string, number> = { ...(this.currentPose as unknown as Record<string, number>) };
+    const rig: Array<[string, THREE.Object3D, 'x' | 'y' | 'z']> = [
+      ['bodyPitch', this.bodyPivot, 'x'], ['bodyYaw', this.bodyPivot, 'y'], ['bodyRoll', this.bodyPivot, 'z'],
+      ['torsoPitch', this.torso, 'x'], ['torsoYaw', this.torso, 'y'], ['torsoRoll', this.torso, 'z'],
+      ['headPitch', this.headGroup, 'x'], ['headYaw', this.headGroup, 'y'],
+      ['lShX', this.leftShoulder, 'x'], ['lShY', this.leftShoulder, 'y'], ['lShZ', this.leftShoulder, 'z'],
+      ['lElX', this.leftElbow, 'x'],
+      ['rShX', this.rightShoulder, 'x'], ['rShY', this.rightShoulder, 'y'], ['rShZ', this.rightShoulder, 'z'],
+      ['rElX', this.rightElbow, 'x'], ['rElY', this.rightElbow, 'y'],
+      ['rWristX', this.rightWrist, 'x'], ['rWristY', this.rightWrist, 'y'], ['rWristZ', this.rightWrist, 'z'],
+      ['lHipX', this.leftHip, 'x'], ['lHipZ', this.leftHip, 'z'], ['lKneeX', this.leftKnee, 'x'],
+      ['lAnkleX', this.leftAnkle, 'x'], ['lAnkleZ', this.leftAnkle, 'z'],
+      ['rHipX', this.rightHip, 'x'], ['rHipZ', this.rightHip, 'z'], ['rKneeX', this.rightKnee, 'x'],
+      ['rAnkleX', this.rightAnkle, 'x'], ['rAnkleZ', this.rightAnkle, 'z'],
+    ];
+    for (const [k, o, ax] of rig) pose[k] = o.rotation[ax];
+    pose.bodyY = this.bodyPivot.position.y;
+    // A foot counts as locked only when the leg IK really pinned it this frame (the airborne / dive /
+    // celebration branch skips the IK while legIkBlend is still fading out)
+    const planted = this.legIkBlend > 0.5 && this.footIkSolved;
+    const foot = (f: typeof this.leftFoot, ankle: THREE.Object3D, sole: THREE.Object3D) => ({
+      ankle: wp(ankle),
+      sole: wp(sole),
+      anchor: { x: f.worldPos.x, y: f.worldPos.y, z: f.worldPos.z },
+      stepping: f.stepping,
+      dragging: f.dragging,
+      locked: planted && !f.stepping && !f.dragging,
+      resid: f.resid,
+    });
+    return {
+      state: this.animState as AnimState,
+      animTimer: this.animTimer,
+      tRelToContact: STROKE_TIMING[this.animState] ? this.animTimer - this.strokeContactTime : null,
+      pattern: this.footPattern !== null,
+      legIkBlend: this.legIkBlend,
+      facingYaw: this.facingYaw,
+      pose,
+      pelvis: wp(this.bodyPivot),
+      vel: { x: this.vel.x, z: this.vel.z },
+      feet: {
+        l: foot(this.leftFoot, this.leftAnkle, this.leftSoleMarker),
+        r: foot(this.rightFoot, this.rightAnkle, this.rightSoleMarker),
+      },
+      racketTip: wp(this.racketTipMarker),
+      joints: withJoints
+        ? {
+            pelvis: wp(this.bodyPivot),
+            chest: wp(this.torso, 0, 0.39, 0),
+            neck: wp(this.headGroup),
+            head: wp(this.headGroup, 0, 0.16, 0),
+            lShoulder: wp(this.leftShoulder),
+            lElbow: wp(this.leftElbow),
+            lHand: wp(this.leftElbow, 0, -0.25, 0),
+            rShoulder: wp(this.rightShoulder),
+            rElbow: wp(this.rightElbow),
+            rWrist: wp(this.rightWrist),
+            racketBase: wp(this.racketBaseMarker),
+            racketTip: wp(this.racketTipMarker),
+            lHip: wp(this.leftHip),
+            lKnee: wp(this.leftKnee),
+            lAnkle: wp(this.leftAnkle),
+            lSole: wp(this.leftSoleMarker),
+            rHip: wp(this.rightHip),
+            rKnee: wp(this.rightKnee),
+            rAnkle: wp(this.rightAnkle),
+            rSole: wp(this.rightSoleMarker),
+          }
+        : null,
+    };
   }
 
   /**
@@ -1030,6 +1376,10 @@ export class ProceduralCharacter {
     }
     if (STROKE_TIMING[this.animState]) {
       // Locked from the coil until just after contact, then free to flow into recovery footwork
+      // M10 (P4): a jump smash stays locked through the flight and the landing absorption
+      if (this.animState === 'jump_smash' && motionOn('m10')) {
+        return this.animTimer < this.strokeContactTime + this.jumpRise + JUMP_LAND_BUFFER;
+      }
       return this.animTimer < this.strokeContactTime + 0.12;
     }
     return this.animTimer < this.animDuration * 0.72;
@@ -1045,7 +1395,10 @@ export class ProceduralCharacter {
       this.upperPrep = 'none';
       return;
     }
-    this.lungeSide = sideSign;
+    // M3: a stroke animation owns its side until it ends. The game calls this every frame once the
+    // stroke unlocks (contact + 0.12 s), usually with 'none' / side +1, which used to flip a backhand-side
+    // lunge to the forehand side mid-follow-through (0.6-0.8 rad torso pop, facing target jump)
+    if (!(m3On() && (prep === 'none' || STROKE_TIMING[this.animState]))) this.lungeSide = sideSign;
     this.upperPrep = prep;
 
     // Upper/Lower Body Separation:
@@ -1120,30 +1473,73 @@ export class ProceduralCharacter {
     return true;
   }
 
+  /**
+   * M10 (realism S6): a high contact on the backhand side is played round-the-head (forehand
+   * overhead, racket behind the head, trunk bent to the left) instead of a high backhand.
+   * Needs the contact height: without it (callers that do not know it) the legacy choice stays.
+   */
+  private wantsRoundHead(shotType: ShotType, isBackhand: boolean, isUnderhand: boolean, contactY?: number): boolean {
+    if (!motionOn('m10') || !isBackhand || isUnderhand || contactY === undefined) return false;
+    if (shotType !== 'smash' && shotType !== 'clear' && shotType !== 'drop') return false;
+    return contactY >= this.getStature() * ROUND_HEAD_MIN_HEIGHT;
+  }
+
   /** Pick the stroke animation for a shot (shared by scheduled and immediate swings) */
   private resolveStrokeState(
     shotType: ShotType,
     isBackhand: boolean,
     isJumpSmash: boolean,
-    isUnderhand: boolean
-  ): { state: AnimState; trail: number; dust: FootDustType } {
-    if (isJumpSmash && !isUnderhand) return { state: 'jump_smash', trail: 0xfef9c3, dust: 'jump' };
-    if (shotType === 'serve') return { state: 'swing_serve', trail: 0xffffff, dust: 'none' };
+    isUnderhand: boolean,
+    contactY?: number
+  ): { state: AnimState; trail: number; dust: FootDustType; variant: StrokeVariant } {
+    if (isJumpSmash && !isUnderhand) return { state: 'jump_smash', trail: 0xfef9c3, dust: 'jump', variant: 'std' };
+    if (shotType === 'serve') return { state: 'swing_serve', trail: 0xffffff, dust: 'none', variant: 'std' };
     if (isUnderhand) {
       return shotType === 'net' || shotType === 'drop'
-        ? { state: 'swing_net_touch', trail: 0xf8fafc, dust: 'lunge' }
-        : { state: 'swing_underhand_lunge', trail: 0xffffff, dust: 'lunge' };
+        ? { state: 'swing_net_touch', trail: 0xf8fafc, dust: 'lunge', variant: 'std' }
+        : { state: 'swing_underhand_lunge', trail: 0xffffff, dust: 'lunge', variant: 'std' };
     }
-    if (shotType === 'smash') return { state: 'swing_smash', trail: 0xffffff, dust: 'jump' };
+    const variant: StrokeVariant = this.wantsRoundHead(shotType, isBackhand, isUnderhand, contactY) ? 'round_head' : 'std';
+    if (shotType === 'smash') return { state: 'swing_smash', trail: 0xffffff, dust: 'jump', variant };
     if (shotType === 'clear' || shotType === 'drop') {
-      return { state: isBackhand ? 'swing_backhand' : 'swing_overhead', trail: 0xffffff, dust: 'none' };
+      // Round-the-head is a forehand overhead: swing_overhead timing (contact 0.46 s) for the AI lead
+      return {
+        state: isBackhand && variant === 'std' ? 'swing_backhand' : 'swing_overhead',
+        trail: 0xffffff,
+        dust: 'none',
+        variant,
+      };
     }
-    return { state: isBackhand ? 'swing_backhand' : 'swing_forehand', trail: 0xffffff, dust: 'brake' };
+    return { state: isBackhand ? 'swing_backhand' : 'swing_forehand', trail: 0xffffff, dust: 'brake', variant: 'std' };
   }
 
-  /** Lead time (s) the stroke for this shot needs before contact */
-  public getLeadTimeFor(shotType: ShotType, isBackhand: boolean, isJumpSmash: boolean, isUnderhand: boolean): number {
-    return getStrokeLeadTime(this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand).state);
+  /**
+   * Lead time (s) the stroke for this shot needs before contact. `contactY` (contact height, m)
+   * lets M10 pick the round-the-head variant (its timing is swing_overhead's).
+   */
+  public getLeadTimeFor(
+    shotType: ShotType,
+    isBackhand: boolean,
+    isJumpSmash: boolean,
+    isUnderhand: boolean,
+    contactY?: number
+  ): number {
+    return getStrokeLeadTime(this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand, contactY).state);
+  }
+
+  /** M10: the current overhead is played round-the-head */
+  private isRoundHead(): boolean {
+    return (
+      this.strokeVariant === 'round_head' &&
+      motionOn('m10') &&
+      (this.animState === 'swing_overhead' || this.animState === 'swing_smash')
+    );
+  }
+
+  /** Curve table of the current stroke (M10 variants map onto their own tables) */
+  private curveKind(): StrokeKind {
+    if (this.isRoundHead()) return this.animState === 'swing_smash' ? 'swing_round_head_smash' : 'swing_round_head';
+    return this.animState as StrokeKind;
   }
 
   private applyStrokeFace(faceContact?: RacketFaceContact): void {
@@ -1155,13 +1551,18 @@ export class ProceduralCharacter {
       : 0;
   }
 
-  private startStrokeAnim(state: AnimState, isBackhand: boolean): void {
+  private startStrokeAnim(state: AnimState, isBackhand: boolean, variant: StrokeVariant = 'std'): void {
     const tm = STROKE_TIMING[state]!;
     const femaleSlow = this.palette.gender === 'F' ? 1.1 : 1.0;
     this.animState = state;
+    this.strokeVariant = variant;
+    this.releaseContactIKM10();
+    this.ik10.init = false;
+    this.ik10.ramp = 0;
     this.animDuration = tm.duration;
     this.strokeContactTime = tm.contact;
     this.strokeFwd = tm.fwd * femaleSlow;
+    this.strokeCurveScale = strokeTimeScaleFor(this.palette.gender);
     this.lungeSide = isBackhand ? -1 : 1;
     this.lungeRecoilFired = false;
     this.scissorSwapFired = false;
@@ -1185,8 +1586,14 @@ export class ProceduralCharacter {
     faceContact?: RacketFaceContact;
     contactWorldPos?: THREE.Vector3;
   }): void {
-    const res = this.resolveStrokeState(opts.shotType, opts.isBackhand, opts.isJumpSmash, opts.isUnderhand);
-    this.startStrokeAnim(res.state, opts.isBackhand);
+    const res = this.resolveStrokeState(
+      opts.shotType,
+      opts.isBackhand,
+      opts.isJumpSmash,
+      opts.isUnderhand,
+      opts.contactWorldPos?.y
+    );
+    this.startStrokeAnim(res.state, opts.isBackhand, res.variant);
     this.strokeShot = opts.shotType;
     this.animTimer = Math.max(0, this.strokeContactTime - Math.max(0, opts.timeToContact));
     this.strokeScheduled = true;
@@ -1232,7 +1639,7 @@ export class ProceduralCharacter {
     this.hitCooldown = 0.25;
     this.strokeShot = shotType;
     const isUnderhand = faceContact ? faceContact.isUnderhand : contactY < 1.28;
-    const res = this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand);
+    const res = this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand, contactY);
 
     const syncedSchedule =
       this.strokeScheduled &&
@@ -1244,7 +1651,7 @@ export class ProceduralCharacter {
 
     if (!syncedSchedule) {
       // Unscheduled (late reflex / fallback): enter the stroke just before contact so the whip still reads
-      this.startStrokeAnim(res.state, isBackhand);
+      this.startStrokeAnim(res.state, isBackhand, res.variant);
       this.animTimer = Math.max(0, this.strokeContactTime - this.strokeFwd * 0.35);
       this.swingSamples.length = 0;
       if (res.dust !== 'none') this.pendingDust = res.dust;
@@ -1254,7 +1661,22 @@ export class ProceduralCharacter {
     this.swingTrailActive = true;
     this.swingTrailColor.setHex(isBlackFlash && (res.state === 'jump_smash' || res.state === 'swing_smash') ? 0xf43f5e : res.trail);
     if (res.state === 'jump_smash' || res.state === 'swing_smash') this.pendingDust = 'jump';
+    const prevAim = this.strokeAimYawRad;
+    const prevPitch = this.strokeFacePitchRad;
     this.applyStrokeFace(faceContact);
+    if (
+      syncedSchedule &&
+      motionOn('m1') &&
+      motionOn('m2') &&
+      this.poseInz &&
+      this.poseInzLive &&
+      (Math.abs(this.strokeAimYawRad - prevAim) > 1e-4 || Math.abs(this.strokeFacePitchRad - prevPitch) > 1e-4)
+    ) {
+      // The real racket face at contact differs from the one the stroke was scheduled with: the curve
+      // offsets (aim / face, net-lunge rElY mirror) would change in one frame (up to 0.6 rad rElY pops),
+      // so blend into the new face
+      this.poseInz.requestTransition(0.12);
+    }
 
     if (contactWorldPos) {
       this.ikTargetWorld.copy(contactWorldPos);
@@ -1329,6 +1751,10 @@ export class ProceduralCharacter {
     this.splitCooldown = 0;
     this.lungeRecoilTimer = 0;
     this.lungeRecoilFired = false;
+    this.lungeStanceTimer = -1;
+    this.lungeStepInFlight = false;
+    this.heelRollTimer = 0;
+    this.strikeDipT = 1;
     this.scissorSwapFired = false;
     this.strokeScheduled = false;
     this.strokeIkActive = false;
@@ -1347,6 +1773,8 @@ export class ProceduralCharacter {
     this.syncTransform();
     this.snapFeetToIdeal();
     this.legIkBlend = 1.0;
+    this.scissorInFlight = false;
+    this.ankleSmooth.forEach((sm) => (sm.init = false));
     this.strokeShot = null;
     this.syncAvatar(0, true);
   }
@@ -1368,7 +1796,10 @@ export class ProceduralCharacter {
     duration: number,
     liftHeight: number
   ): void {
+    // any new step ends the scissor-kick flight (the swap itself sets it again after both launches)
+    this.scissorInFlight = false;
     foot.startPos.copy(foot.worldPos);
+    foot.startY = m3On() ? Math.max(0, foot.worldPos.y) : 0;
     foot.startPos.y = 0;
     foot.targetPos.copy(target);
     foot.targetPos.y = 0;
@@ -1412,7 +1843,8 @@ export class ProceduralCharacter {
     ) {
       // Textbook badminton front-court lunge: right lead foot reaches far forward, left trails far behind!
       lat = isLeft ? 0.20 : -0.14;
-      fore = isLeft ? -0.54 : 0.62;
+      // M3: lead foot ~0.5 m ahead keeps the front shin near vertical over the ankle
+      fore = isLeft ? -0.54 : m3On() ? 0.5 : 0.62;
     } else if (
       this.animState === 'prep_overhead' ||
       this.animState === 'swing_overhead' ||
@@ -1460,6 +1892,10 @@ export class ProceduralCharacter {
     if (this.splitCooldown > 0) this.splitCooldown = Math.max(0, this.splitCooldown - dt);
     if (this.lungeRecoilTimer > 0) {
       this.lungeRecoilTimer = Math.max(0, this.lungeRecoilTimer - dt);
+    }
+    if (this.lungeStanceTimer >= 0) {
+      this.lungeStanceTimer += dt;
+      if (this.lungeStanceTimer > 2.5) this.lungeStanceTimer = -1;
     }
     if (this.ikTimer > 0) this.ikTimer = Math.max(0, this.ikTimer - dt);
     if (this.brakeHoldTimer > 0) this.brakeHoldTimer = Math.max(0, this.brakeHoldTimer - dt);
@@ -1511,11 +1947,13 @@ export class ProceduralCharacter {
       this.animTimer >= this.strokeContactTime + 0.16
     ) {
       this.lungeRecoilFired = true;
+      // M3: a running recovery pattern already carries the push back (no free-running recoil hop)
+      const recoveryRunning = m3On() && Boolean(this.footPattern?.recovery);
       const centerZ = this.team === 'near' ? 3.72 : -3.72;
       const toCenterX = 0 - this.pos.x;
       const toCenterZ = centerZ - this.pos.z;
       const distC = Math.hypot(toCenterX, toCenterZ);
-      if (distC > 0.85 && isRallyActive) {
+      if (distC > 0.85 && isRallyActive && !recoveryRunning) {
         this.lungeRecoilDir.set(toCenterX / distC, toCenterZ / distC);
         this.lungeRecoilTimer = LUNGE_RECOIL_TIME;
         this.pendingDust = 'brake';
@@ -1549,6 +1987,9 @@ export class ProceduralCharacter {
       const slideSpeed = p < 0.44 ? 6.9 * (1 - p * 1.42) : 0;
       this.pos.x += this.diveDirX * slideSpeed * dt;
       this.pos.z += this.diveDirZ * slideSpeed * dt;
+      // M3: the body moves only by the dive slide, so the velocity is the slide velocity; the stale
+      // pre-dive run velocity used to be applied in full on the first frame after the dive (0 -> 5 m/s)
+      if (m3On()) this.vel.set(this.diveDirX * slideSpeed, 0, this.diveDirZ * slideSpeed);
     }
 
     // 4-Corner Dynamic Badminton Hip & Body Orientation (45°-90° dynamic turn matching Threads video!)
@@ -1595,13 +2036,22 @@ export class ProceduralCharacter {
     );
     this.facingYaw += yawDiff * Math.min(1, dt * 13);
 
+    // M10: the contact-IK correction is held through the follow-through; once the rig stops carrying it
+    // (stroke handed over), it moves into the pose and the M2 transition blends it out
+    if (this.ik10.appliedW > 0 && !(this.strokeIkActive && STROKE_TIMING[this.animState])) this.releaseContactIKM10();
+
     // Compute upper-body & base keyframe pose & blend
     const targetPose = this.computeTargetPose(dt, horizSpeed);
     const nearContact =
       Boolean(STROKE_TIMING[this.animState]) && Math.abs(this.animTimer - this.strokeContactTime) < 0.2;
     const blendRate = this.ikTimer > 0 || nearContact ? 50 : this.isLockedInStroke() ? 32 : 18;
     const alpha = 1 - Math.exp(-dt * blendRate);
-    this.blendIntoCurrentPose(targetPose, alpha);
+    if (motionOn('m2')) {
+      this.inertializeIntoCurrentPose(targetPose, dt, alpha);
+    } else {
+      this.poseInzLive = false;
+      this.blendIntoCurrentPose(targetPose, alpha);
+    }
     this.applyPoseToJoints(this.currentPose);
 
     // Keep eyes & head tracking the net/shuttle cleanly while hips turn 45°-90°!
@@ -1628,12 +2078,22 @@ export class ProceduralCharacter {
     if (this.strokeIkActive && STROKE_TIMING[this.animState]) {
       // Reach for the shuttle in a narrow window centred on contact
       const tRel = this.animTimer - this.strokeContactTime;
-      const w = THREE.MathUtils.clamp(1 - Math.abs(tRel) / 0.1, 0, 1);
-      if (w > 0) this.applyRacketContactIK(w);
-      if (tRel > 0.1) this.strokeIkActive = false;
+      if (motionOn('m10') && motionOn('m1')) {
+        // M10: additive bell-weighted correction that keeps the curves' velocity profile
+        this.applyContactIKM10(tRel, dt);
+        if (tRel > IK10_RELEASE * IK10_HALF * this.strokeCurveScale) this.strokeIkActive = false;
+      } else {
+        const w = THREE.MathUtils.clamp(1 - Math.abs(tRel) / 0.1, 0, 1);
+        if (w > 0) this.applyRacketContactIK(w);
+        if (tRel > 0.1) this.strokeIkActive = false;
+      }
     } else if (this.ikTimer > 0) {
       this.applyRacketContactIK(this.ikTimer / this.ikMaxDuration);
     }
+
+    if (motionOn('m5')) this.applyLookAtM5(dt);
+    else this.lookInit = false;
+    this.updateGripM10(dt);
 
     // Apply Dual-Leg Analytical 2-Bone Leg IK + World-Space Foot-Lock (ZERO ice-skating!)
     const steppedFoot = this.updateFootLockIK(dt, horizSpeed);
@@ -1678,17 +2138,46 @@ export class ProceduralCharacter {
 
     const targetBlend = isAirborneOrSpecial ? 0.0 : 1.0;
     this.legIkBlend += (targetBlend - this.legIkBlend) * Math.min(1, dt * 22);
+    const m3 = m3On();
+    this.legIkDt = dt;
+    this.legIkFrame += 1;
+    this.strikeDipT += dt;
+    if (this.heelRollTimer > 0) this.heelRollTimer = Math.max(0, this.heelRollTimer - dt);
 
     this.root.updateMatrixWorld(true);
 
+    this.footIkSolved = !isAirborneOrSpecial;
     if (isAirborneOrSpecial) {
+      if (m3 && this.legIkBlend > 0.03) {
+        // M3 take-off: keep the planted anchors and fade the leg IK out with legIkBlend instead of
+        // dropping it in one frame (the legs used to snap to the FK pose: ~1-1.5 rad hip/knee pops on
+        // jump smashes and dives)
+        this.leftFoot.stepping = false;
+        this.rightFoot.stepping = false;
+        this.lungeStepInFlight = false;
+        this.solveTwoBoneLegIK(this.leftHip, this.leftKnee, this.leftAnkle, this.leftFoot.worldPos, this.legIkBlend, false, false, 0.16);
+        this.solveTwoBoneLegIK(this.rightHip, this.rightKnee, this.rightAnkle, this.rightFoot.worldPos, this.legIkBlend, false, false, -0.16);
+        this.root.updateMatrixWorld(true);
+        return false;
+      }
       // Keep foot anchors synced to actual sole world positions for seamless landing blend!
-      this.leftSoleMarker.getWorldPosition(this.leftFoot.worldPos);
-      this.rightSoleMarker.getWorldPosition(this.rightFoot.worldPos);
+      if (m3) {
+        // the IK pins the ankle above the anchor, so the anchor is the ankle's ground point
+        // (the sole marker sits 5.5 cm ahead of the ankle: syncing to it made every landing shift the foot)
+        const hs = 0.056 * this.heightScale;
+        this.leftAnkle.getWorldPosition(this.leftFoot.worldPos);
+        this.rightAnkle.getWorldPosition(this.rightFoot.worldPos);
+        this.leftFoot.worldPos.y -= hs;
+        this.rightFoot.worldPos.y -= hs;
+      } else {
+        this.leftSoleMarker.getWorldPosition(this.leftFoot.worldPos);
+        this.rightSoleMarker.getWorldPosition(this.rightFoot.worldPos);
+      }
       this.leftFoot.worldPos.y = Math.max(0, this.leftFoot.worldPos.y);
       this.rightFoot.worldPos.y = Math.max(0, this.rightFoot.worldPos.y);
       this.leftFoot.stepping = false;
       this.rightFoot.stepping = false;
+      this.lungeStepInFlight = false;
       return false;
     }
 
@@ -1703,12 +2192,33 @@ export class ProceduralCharacter {
       foot.progress = Math.min(1, foot.progress + dt / foot.duration);
       const smoothT = foot.progress * foot.progress * (3 - 2 * foot.progress);
       foot.worldPos.lerpVectors(foot.startPos, foot.targetPos, smoothT);
-      foot.worldPos.y = Math.sin(foot.progress * Math.PI) * foot.liftHeight;
+      foot.worldPos.y = Math.sin(foot.progress * Math.PI) * foot.liftHeight + foot.startY * (1 - smoothT);
       if (foot.progress >= 1) {
         foot.worldPos.copy(foot.targetPos);
         foot.worldPos.y = 0;
         foot.stepping = false;
         landedStep = true;
+        if (m3) {
+          // Foot strike event: pelvis loads (dips) on the landing leg; a lunge lands heel first.
+          // A dip still running from the other foot continues from its current depth (restarting it
+          // at 0 lifted the pelvis ~4-5 cm in one frame and snapped both knees).
+          const dipNow =
+            this.strikeDipT < this.strikeDipDur
+              ? this.strikeDipDepth * Math.sin((Math.PI * this.strikeDipT) / this.strikeDipDur)
+              : 0;
+          if (foot === this.rightFoot && this.lungeStepInFlight) {
+            this.lungeStepInFlight = false;
+            this.lungeStanceTimer = 0;
+            this.heelRollTimer = 0.14;
+            this.strikeDipDepth = 0.06;
+            this.strikeDipDur = 0.26;
+          } else {
+            this.strikeDipDepth = THREE.MathUtils.clamp(0.014 + 0.01 * horizSpeed, 0.018, 0.05);
+            this.strikeDipDur = 0.16;
+          }
+          this.strikeDipDepth = Math.max(this.strikeDipDepth, dipNow);
+          this.strikeDipT = (Math.asin(Math.min(1, dipNow / this.strikeDipDepth)) / Math.PI) * this.strikeDipDur;
+        }
       }
     };
     stepFoot(this.leftFoot);
@@ -1755,6 +2265,7 @@ export class ProceduralCharacter {
       // Shoot lead (right) foot aggressively into the front lunge once, then LOCK HARD on the mat!
       if (!this.rightFoot.stepping && rErr > 0.42 && !this.leftFoot.stepping) {
         this.startFootStep(this.rightFoot, rIdeal, 0.13, 0.12);
+        if (m3) this.lungeStepInFlight = true;
       }
       // Trailing (left) foot stays anchored on the mat unless stretched past 0.92m!
       if (!this.leftFoot.stepping && lErr > 0.92 && !this.rightFoot.stepping) {
@@ -1787,6 +2298,7 @@ export class ProceduralCharacter {
         const swapLift = this.animState === 'swing_smash' ? 0.17 : 0.13;
         this.startFootStep(this.rightFoot, rightSwapTarget, swapDur, swapLift);
         this.startFootStep(this.leftFoot, leftSwapTarget, swapDur, swapLift * 0.85);
+        this.scissorInFlight = true;
         this.pendingDust = 'step';
       } else if (!this.leftFoot.stepping && !this.rightFoot.stepping) {
         // Foot-locked wide base during 90° trophy coil!
@@ -1806,13 +2318,50 @@ export class ProceduralCharacter {
       const stepDur = THREE.MathUtils.clamp(0.205 - horizSpeed * 0.013, 0.12, 0.19);
       const liftH = horizSpeed > 2.2 ? 0.15 : 0.10;
 
-      const leftReady = !this.leftFoot.stepping && (!this.rightFoot.stepping || this.rightFoot.progress > 0.72);
-      const rightReady = !this.rightFoot.stepping && (!this.leftFoot.stepping || this.leftFoot.progress > 0.72);
 
-      if (leftReady && lErr > triggerDist && (!rightReady || lErr >= rErr)) {
+      // M3: a planted foot the leg can no longer reach (the body ran past it) steps now instead of
+      // skating along with the hip
+      const lOut = m3 && this.leftFoot.resid > 0.012;
+      const rOut = m3 && this.rightFoot.resid > 0.012;
+      // (a foot left out of reach may also launch earlier in the other foot's swing)
+      const leftReady =
+        !this.leftFoot.stepping && (!this.rightFoot.stepping || this.rightFoot.progress > (lOut ? 0.45 : 0.72));
+      const rightReady =
+        !this.rightFoot.stepping && (!this.leftFoot.stepping || this.leftFoot.progress > (rOut ? 0.45 : 0.72));
+      if (leftReady && (lErr > triggerDist || lOut) && (!rightReady || lErr >= rErr || (lOut && !rOut))) {
         this.startFootStep(this.leftFoot, lIdeal, stepDur, liftH);
-      } else if (rightReady && rErr > triggerDist) {
+      } else if (rightReady && (rErr > triggerDist || rOut)) {
         this.startFootStep(this.rightFoot, rIdeal, stepDur, liftH);
+      }
+    }
+
+    // M3 catch-up step: a planted foot the leg can no longer reach (body ran / turned past it) skated
+    // along with the hip wherever the reactive stepping above is off (footwork patterns, overhead lock,
+    // split step) -- ~80% of the planted-foot slide. Step it under the body instead. Not the lunge feet
+    // (lead foot stays planted, the rear foot is dragged) and not during a scissor swap.
+    if (m3 && !this.scissorInFlight && !(isLungeState && this.lungeRecoilTimer <= 0)) {
+      const freeRun = !this.footPattern && !isOverheadLock && this.animState !== 'split_step';
+      const pat = this.footPattern;
+      const plannedSoon = (side: 'L' | 'R'): boolean => {
+        if (!pat) return false;
+        for (let i = this.patternNextStep; i < pat.steps.length; i++) {
+          const st = pat.steps[i];
+          if (st.start - this.patternClock > 0.1) break;
+          if (st.foot === side) return true;
+        }
+        return false;
+      };
+      if (!freeRun) {
+        for (const [f, other, ideal, side] of [
+          [this.leftFoot, this.rightFoot, lIdeal, 'L'],
+          [this.rightFoot, this.leftFoot, rIdeal, 'R'],
+        ] as const) {
+          if (f.stepping || f.resid <= 0.008) continue;
+          if (other.stepping && other.progress < 0.4) continue;
+          if (plannedSoon(side)) continue;
+          this.startFootStep(f, ideal, 0.13, 0.06);
+          break;
+        }
       }
     }
 
@@ -1824,17 +2373,61 @@ export class ProceduralCharacter {
     const maxLegReach = 0.80 * this.heightScale;
     const halfSpan = Math.min(maxLegReach * 0.90, footSpan * 0.5);
     const maxPelvisY = Math.sqrt(Math.max(0.14, maxLegReach * maxLegReach - halfSpan * halfSpan)) + 0.055;
-    const isScissorAir = isOverheadLock && this.leftFoot.stepping && this.rightFoot.stepping;
-    const stepBounce = isScissorAir
+    if (!this.rightFoot.stepping) this.scissorInFlight = false; // the racket-leg swap step landed
+    // M3: the swap stays airborne until both feet land, even when the stroke state ends mid-swap
+    // (that used to drop the pelvis ~0.1 m in one frame and snap both knees)
+    const isScissorAir = m3
+      ? this.scissorInFlight && this.rightFoot.stepping
+      : isOverheadLock && this.leftFoot.stepping && this.rightFoot.stepping;
+    let stepBounce = isScissorAir
       ? Math.sin(this.rightFoot.progress * Math.PI) * 0.14
       : (this.leftFoot.stepping ? Math.sin(this.leftFoot.progress * Math.PI) * 0.045 : 0) +
         (this.rightFoot.stepping ? Math.sin(this.rightFoot.progress * Math.PI) * 0.045 : 0);
+    if (m3 && !isScissorAir) {
+      // M3 vertical bob from foot events only: rise through the push-off / swing (peaks early in
+      // the swing), dip when the foot strikes and the leg loads
+      const swingRise = (f: typeof this.leftFoot) =>
+        f.stepping ? Math.sin(Math.min(1, f.progress * 1.25) * Math.PI) * Math.min(0.04, f.liftHeight * 0.4) : 0;
+      stepBounce = Math.max(swingRise(this.leftFoot), swingRise(this.rightFoot));
+      if (this.strikeDipT < this.strikeDipDur) {
+        stepBounce -= this.strikeDipDepth * Math.sin((Math.PI * this.strikeDipT) / this.strikeDipDur);
+      }
+    }
 
     const desiredPelvisY = isScissorAir
-      ? this.bodyPivot.position.y + stepBounce
+      ? m3
+        ? // the legs' reach clamp stays on through the swap (removing it lifted the pelvis in one frame)
+          Math.min(this.bodyPivot.position.y, maxPelvisY) + stepBounce
+        : this.bodyPivot.position.y + stepBounce
       : Math.min(this.bodyPivot.position.y + stepBounce, maxPelvisY);
     this.bodyPivot.position.y = Math.max(0.42 * this.heightScale, desiredPelvisY);
     this.root.updateMatrixWorld(true);
+    if (m3) {
+      // M3 reach: the span clamp above assumes both feet sit symmetrically under the pelvis. A planted
+      // foot farther from its own hip (trailing foot, stance foot while the body travels) could not be
+      // reached, so the ankle hung short of its anchor and slid as the body moved. Lower the pelvis
+      // until every planted ankle is within reach (eased in so a landing far foot does not drop it at once).
+      const hs = this.heightScale;
+      const reach = (2 * 0.41 - 0.012) * hs;
+      let need = 0;
+      const hipW = new THREE.Vector3();
+      for (const [f, hip] of [
+        [this.leftFoot, this.leftHip],
+        [this.rightFoot, this.rightHip],
+      ] as const) {
+        if (f.stepping) continue;
+        hip.getWorldPosition(hipW);
+        const d = Math.hypot(hipW.x - f.worldPos.x, hipW.z - f.worldPos.z);
+        const maxHipY = f.worldPos.y + 0.056 * hs + Math.sqrt(Math.max(0, reach * reach - d * d));
+        need = Math.max(need, hipW.y - maxHipY);
+      }
+      const k = 1 - Math.exp(-dt * 40);
+      this.reachDrop += (need - this.reachDrop) * (need > this.reachDrop ? k : k * 0.5);
+      if (this.reachDrop > 1e-4) {
+        this.bodyPivot.position.y = Math.max(0.42 * hs, this.bodyPivot.position.y - this.reachDrop);
+        this.root.updateMatrixWorld(true);
+      }
+    }
 
     // Compute independent toe-out / lunge / coil ankle Y yaw for authentic shoe angles!
     let leftToeYaw = 0.16;
@@ -1865,6 +2458,16 @@ export class ProceduralCharacter {
       isTrailingLungeFoot,
       leftToeYaw
     );
+    // M3 lunge: lead foot reaches heel first (toes up) and rolls flat over ~0.14 s after the strike
+    let rightAnkleBias = 0;
+    if (m3) {
+      if (this.lungeStepInFlight && this.rightFoot.stepping) {
+        const u = THREE.MathUtils.clamp((this.rightFoot.progress - 0.4) / 0.5, 0, 1);
+        rightAnkleBias = -0.42 * u * u * (3 - 2 * u);
+      } else if (this.heelRollTimer > 0) {
+        rightAnkleBias = -0.42 * (this.heelRollTimer / 0.14);
+      }
+    }
     this.solveTwoBoneLegIK(
       this.rightHip,
       this.rightKnee,
@@ -1873,14 +2476,45 @@ export class ProceduralCharacter {
       this.legIkBlend,
       this.rightFoot.stepping,
       false,
-      rightToeYaw
+      rightToeYaw,
+      rightAnkleBias
     );
     this.root.updateMatrixWorld(true);
+    if (m3) this.updateFootResidual(isLungeState);
 
     if (landedStep && horizSpeed > 3.6 && this.pendingDust === 'none') {
       this.pendingDust = 'step';
     }
     return landedStep;
+  }
+
+  /**
+   * M3: how far the leg IK left each ankle from its anchor. In a lunge the rear foot that cannot be
+   * reached is dragged: its anchor slides toward the reached point (Kuntze's rear-foot drag) and it is
+   * flagged as dragging, not planted. Elsewhere the residual triggers a step next frame.
+   */
+  private updateFootResidual(isLungeState: boolean): void {
+    const a = new THREE.Vector3();
+    for (const [f, ankle] of [
+      [this.leftFoot, this.leftAnkle],
+      [this.rightFoot, this.rightAnkle],
+    ] as const) {
+      f.dragging = false;
+      if (f.stepping || this.legIkBlend < 0.5) {
+        f.resid = 0;
+        continue;
+      }
+      ankle.getWorldPosition(a);
+      f.resid = Math.hypot(a.x - f.worldPos.x, a.z - f.worldPos.z);
+      if (isLungeState && f === this.leftFoot && f.resid > 0.01) {
+        // rear-foot drag: the anchor slides toward the reached point at <= 1.2 m/s
+        f.dragging = true;
+        const step = Math.min(f.resid, 1.2 * this.legIkDt);
+        f.worldPos.x += ((a.x - f.worldPos.x) / f.resid) * step;
+        f.worldPos.z += ((a.z - f.worldPos.z) / f.resid) * step;
+        f.resid -= step;
+      }
+    }
   }
 
   /**
@@ -1896,7 +2530,8 @@ export class ProceduralCharacter {
     weight: number,
     isStepping: boolean,
     isTrailingLungeDrag: boolean,
-    targetToeYaw: number
+    targetToeYaw: number,
+    ankleBias = 0
   ): void {
     if (weight <= 0.01) return;
 
@@ -1915,21 +2550,54 @@ export class ProceduralCharacter {
     const halfAngle = Math.acos(cosHalf);
     const ikKneeX = THREE.MathUtils.clamp(2 * halfAngle, 0.10, 2.25);
 
-    const ikHipZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(u.x, -0.84, 0.84)), -0.95, 0.95);
-    const pitchToTarget = Math.atan2(-u.z, -u.y);
-    const ikHipX = THREE.MathUtils.clamp(pitchToTarget - halfAngle, -1.85, 1.35);
+    let ikHipZ: number;
+    let ikHipX: number;
+    if (m3On()) {
+      // Exact solve for hip = Rx(a)·Rz(z), knee = Rx(k): the ankle lies along Rx(a)·Rz(z)·Rx(k/2)·(0,-1,0).
+      // The legacy split (z = asin(u.x), a = pitch - k/2) ignores that Rz and Rx(k/2) do not commute, which
+      // left the planted ankle up to several cm off its anchor whenever the hip rolled (foot slide).
+      const ch = Math.cos(halfAngle);
+      const sh = Math.sin(halfAngle);
+      ikHipZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(u.x / Math.max(0.2, ch), -0.84, 0.84)), -0.95, 0.95);
+      // after Rz(z): w = (ch·sin z, -ch·cos z, -sh); Rx(a) turns (w.y, w.z) onto (u.y, u.z)
+      const a = Math.atan2(u.z, u.y) - Math.atan2(-sh, -ch * Math.cos(ikHipZ));
+      ikHipX = THREE.MathUtils.clamp(Math.atan2(Math.sin(a), Math.cos(a)), -1.85, 1.35);
+    } else {
+      ikHipZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(u.x, -0.84, 0.84)), -0.95, 0.95);
+      const pitchToTarget = Math.atan2(-u.z, -u.y);
+      ikHipX = THREE.MathUtils.clamp(pitchToTarget - halfAngle, -1.85, 1.35);
+    }
 
     // Orient ankle flat onto the green court mat (or trailing inner-toe drag on deep lunges!)
     const totalPitch = this.bodyPivot.rotation.x + ikHipX + ikKneeX;
     const totalRoll = this.bodyPivot.rotation.z + ikHipZ;
-    const ikAnkleX = isTrailingLungeDrag
+    let ikAnkleX = isTrailingLungeDrag
       ? 0.72
       : isStepping
-        ? THREE.MathUtils.clamp(-totalPitch + 0.16, -0.65, 0.65)
-        : THREE.MathUtils.clamp(-totalPitch, -0.78, 0.78);
-    const ikAnkleZ = isTrailingLungeDrag
+        ? THREE.MathUtils.clamp(-totalPitch + 0.16 + ankleBias, -0.65, 0.65)
+        : THREE.MathUtils.clamp(-totalPitch + ankleBias, -0.78, 0.78);
+    let ikAnkleZ = isTrailingLungeDrag
       ? -0.42
       : THREE.MathUtils.clamp(-totalRoll, -0.52, 0.52);
+    if (m3On()) {
+      // M3: the drag / stepping / toe-out targets switch with the foot state; ease them (~70 ms) so the
+      // ankle does not pop by up to 1.5 rad in one frame when a lunge starts or the trailing foot steps
+      let sm = this.ankleSmooth.get(ankle);
+      if (!sm) {
+        sm = { drag: 0, step: 0, yaw: targetToeYaw, init: false };
+        this.ankleSmooth.set(ankle, sm);
+      }
+      const k = sm.init ? 1 - Math.exp(-this.legIkDt * 14) : 1;
+      sm.init = true;
+      sm.drag += ((isTrailingLungeDrag ? 1 : 0) - sm.drag) * k;
+      sm.step += ((isStepping ? 1 : 0) - sm.step) * k;
+      sm.yaw += (targetToeYaw - sm.yaw) * k;
+      const lim = THREE.MathUtils.lerp(0.78, 0.65, sm.step);
+      const free = THREE.MathUtils.clamp(-totalPitch + 0.16 * sm.step + ankleBias, -lim, lim);
+      ikAnkleX = THREE.MathUtils.lerp(free, 0.72, sm.drag);
+      ikAnkleZ = THREE.MathUtils.lerp(THREE.MathUtils.clamp(-totalRoll, -0.52, 0.52), -0.42, sm.drag);
+      targetToeYaw = sm.yaw;
+    }
 
     hip.rotation.x = THREE.MathUtils.lerp(hip.rotation.x, ikHipX, weight);
     hip.rotation.z = THREE.MathUtils.lerp(hip.rotation.z, ikHipZ, weight);
@@ -1937,6 +2605,23 @@ export class ProceduralCharacter {
     ankle.rotation.x = THREE.MathUtils.lerp(ankle.rotation.x, ikAnkleX, weight);
     ankle.rotation.y = THREE.MathUtils.lerp(ankle.rotation.y, targetToeYaw, weight);
     ankle.rotation.z = THREE.MathUtils.lerp(ankle.rotation.z, ikAnkleZ, weight);
+    if (m3On()) {
+      // M3 joint-speed limit (45 rad/s): the closed-form solve is hypersensitive when the ankle target
+      // comes close to the hip (deep lunge / pelvis drop: hip roll = asin(u.x / cos(half knee angle)))
+      // and when a target switches; that swept hip roll / knee by 0.3-0.5 rad per 1/240 s frame
+      const cur = [hip.rotation.x, hip.rotation.z, knee.rotation.x, ankle.rotation.x, ankle.rotation.z];
+      const prev = this.legIkPrev.get(ankle);
+      if (prev && prev.frame === this.legIkFrame - 1) {
+        const lim = 45 * this.legIkDt;
+        for (let i = 0; i < cur.length; i++) cur[i] = prev.v[i] + THREE.MathUtils.clamp(cur[i] - prev.v[i], -lim, lim);
+        hip.rotation.x = cur[0];
+        hip.rotation.z = cur[1];
+        knee.rotation.x = cur[2];
+        ankle.rotation.x = cur[3];
+        ankle.rotation.z = cur[4];
+      }
+      this.legIkPrev.set(ankle, { frame: this.legIkFrame, v: cur });
+    }
   }
 
   private applyRacketContactIK(weight: number): void {
@@ -1968,6 +2653,315 @@ export class ProceduralCharacter {
     this.rightShoulder.rotation.z = THREE.MathUtils.lerp(this.rightShoulder.rotation.z, ikShZ, w);
     this.rightElbow.rotation.x = THREE.MathUtils.lerp(this.rightElbow.rotation.x, ikElX, w);
     this.root.updateMatrixWorld(true);
+  }
+
+  /**
+   * M5: shuttle position this frame (null = not in play -> head goes back to the legacy net-facing
+   * pose). Called by BadmintonGame before update().
+   */
+  public setLookTarget(pos: THREE.Vector3 | null): void {
+    if (pos) {
+      this.lookTarget.copy(pos);
+      this.hasLookTarget = true;
+    } else {
+      this.hasLookTarget = false;
+    }
+  }
+
+  /**
+   * M5 (motion-model-plan M5 / realism P1): head & eyes look at the shuttle (yaw +-80 deg,
+   * pitch +-60 deg, gaze point smoothed in world space with a 70 ms time constant, so the head
+   * does not lag when the trunk rotates), lock on the expected contact point ~100 ms before
+   * contact and stay world-stable through contact (the torso whips underneath), then resume
+   * tracking. The non-racket hand points at the shuttle during the overhead prep / coil and lets
+   * go before the left-arm pull-down of the kinetic chain starts. Works on the joint rotations
+   * after the pose is applied; the skinned avatar copies headGroup / leftShoulder quaternions.
+   */
+  private applyLookAtM5(dt: number): void {
+    const st = this.animState;
+    const free = st !== 'dive' && st !== 'celebrate' && st !== 'dejected';
+    const want = this.hasLookTarget && free;
+    this.lookW += ((want ? 1 : 0) - this.lookW) * (1 - Math.exp(-dt / 0.18));
+
+    const timing = STROKE_TIMING[st];
+    const tRel = this.animTimer - this.strokeContactTime;
+    const scale = this.strokeCurveScale;
+    const inLock = Boolean(timing) && tRel >= -0.1 * scale && tRel <= 0.06;
+    if (inLock && !this.lookLocked) {
+      this.lookLocked = true;
+      this.lookLockPoint.copy(this.strokeIkActive ? this.ikTargetWorld : this.lookTarget);
+    } else if (!inLock) {
+      this.lookLocked = false;
+    }
+    if (this.lookW < 1e-3 && !want) {
+      this.lookInit = false;
+      this.pointW = 0;
+      return;
+    }
+
+    this.root.updateMatrixWorld(true);
+    if (want || this.lookLocked) {
+      const aim = this.lookLocked ? this.lookLockPoint : this.lookTarget;
+      // smooth pursuit of the shuttle (tau 70 ms); quick settle onto the lock point (30 ms)
+      const tau = this.lookLocked ? 0.03 : 0.07;
+      if (this.lookInit) this.lookPoint.lerp(aim, 1 - Math.exp(-dt / tau));
+      else this.lookPoint.copy(aim);
+      const local = _m5v.copy(this.lookPoint);
+      this.torso.worldToLocal(local);
+      local.sub(this.headGroup.position);
+      const hor = Math.hypot(local.x, local.z);
+      let yaw = Math.atan2(local.x, local.z);
+      // Directly behind: keep turning to the side the head already favours (no left/right flip)
+      if (Math.abs(yaw) > 2.6 && this.lookInit) yaw = (this.lookYaw >= 0 ? 1 : -1) * Math.PI;
+      yaw = THREE.MathUtils.clamp(yaw, -M5_YAW_LIMIT, M5_YAW_LIMIT);
+      // YXZ head: negative pitch = looking up
+      const pitch = THREE.MathUtils.clamp(-Math.atan2(local.y, Math.max(1e-4, hor)), -M5_PITCH_LIMIT, M5_PITCH_LIMIT);
+      if (this.lookInit) {
+        // rate limit (25 rad/s): only bites on a left/right flip, never on trunk counter-rotation
+        const maxStep = 25 * dt;
+        this.lookYaw += THREE.MathUtils.clamp(yaw - this.lookYaw, -maxStep, maxStep);
+        this.lookPitch += THREE.MathUtils.clamp(pitch - this.lookPitch, -maxStep, maxStep);
+      } else {
+        this.lookYaw = yaw;
+        this.lookPitch = pitch;
+      }
+      this.lookInit = true;
+    }
+    const w = this.lookW;
+    const hr = this.headGroup.rotation;
+    hr.set(
+      THREE.MathUtils.lerp(hr.x, this.lookPitch, w),
+      THREE.MathUtils.lerp(hr.y, this.lookYaw, w),
+      0
+    );
+
+    // Non-racket hand points at the shuttle while the overhead coil builds
+    const overheadStroke = st === 'swing_overhead' || st === 'swing_smash' || st === 'jump_smash';
+    const pointing =
+      want &&
+      (st === 'prep_overhead' || (st === 'run' && this.upperPrep === 'overhead' && this.upperPrepBlend > 0.3) || overheadStroke);
+    this.pointW += ((pointing ? 1 : 0) - this.pointW) * (1 - Math.exp(-dt / 0.12));
+    // Let go before the left-arm pull-down (chain onset ~ -190 ms) so the kinetic chain is untouched.
+    // The fade is consumed into pointW: once released the arm stays released when the stroke hands
+    // over to run / prep (a stateless fade jumped back to full weight there: ~2.6 rad one-frame lShX pop)
+    if (overheadStroke) {
+      const strokeFade = 1 - THREE.MathUtils.smoothstep(tRel, -0.27 * scale, -0.2 * scale);
+      // at most a 100 ms release, so a reflex stroke that starts past -200 ms does not drop the arm in one frame
+      this.pointW = Math.max(Math.min(this.pointW, strokeFade), this.pointW - dt / 0.1);
+    }
+    const wArm = this.pointW * 0.9;
+    if (wArm > 1e-3) {
+      const d = _m5v.copy(this.lookTarget);
+      this.torso.worldToLocal(d);
+      d.sub(this.leftShoulder.position).normalize();
+      // Arm hangs along -Y: lShZ abducts toward +X (character left), lShX raises it forward/up
+      // Branch cut of atan2 moved opposite the usable range (centre ~-2.2 rad): a target passing over /
+      // behind the head used to wrap +-pi and the clamp then jumped -3.05 -> -1.4 in one frame
+      let ax = Math.atan2(-d.z, -d.y);
+      if (ax > 0.94) ax -= Math.PI * 2;
+      let desX = THREE.MathUtils.clamp(ax, -3.05, -1.4);
+      let desZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(d.x, -0.9, 0.9)), -0.3, 1.0);
+      // Rate-limited aim (a lob target can swing across the shoulder quickly)
+      if (this.pointAimInit) {
+        const maxStep = 10 * dt;
+        desX = this.pointAimX + THREE.MathUtils.clamp(desX - this.pointAimX, -maxStep, maxStep);
+        desZ = this.pointAimZ + THREE.MathUtils.clamp(desZ - this.pointAimZ, -maxStep, maxStep);
+      }
+      this.pointAimX = desX;
+      this.pointAimZ = desZ;
+      this.pointAimInit = true;
+      const ls = this.leftShoulder.rotation;
+      ls.x = THREE.MathUtils.lerp(ls.x, desX, wArm);
+      ls.z = THREE.MathUtils.lerp(ls.z, desZ, wArm);
+      this.leftElbow.rotation.x = THREE.MathUtils.lerp(this.leftElbow.rotation.x, -0.12, wArm);
+    } else {
+      this.pointAimInit = false;
+    }
+  }
+
+  /**
+   * M10 (realism S7): forehand grip vs backhand (thumb) grip. The racket turns ~24 deg about the
+   * handle inside the hand (and the skinned thumb moves onto the back bevel) while a backhand is
+   * prepared; the grip never changes in the last 80 ms before / 100 ms after contact.
+   */
+  private updateGripM10(dt: number): void {
+    const on = motionOn('m10');
+    let target = 0;
+    if (on) {
+      const st = this.animState;
+      const tRel = this.animTimer - this.strokeContactTime;
+      const lungeBh = this.lungeSide < 0;
+      const backhandStroke =
+        st === 'swing_backhand' || ((st === 'swing_net_touch' || st === 'swing_underhand_lunge') && lungeBh);
+      const backhandPrep =
+        st === 'prep_backhand' ||
+        (st === 'prep_lunge' && lungeBh) ||
+        (st === 'run' && this.upperPrepBlend > 0.2 && (this.upperPrep === 'backhand' || (this.upperPrep === 'lunge' && lungeBh)));
+      target = backhandPrep || (backhandStroke && tRel < 0.2) ? 1 : 0;
+      if (STROKE_TIMING[st] && tRel > -0.08 && tRel < 0.1) target = this.gripBlend; // hold through contact
+    }
+    this.gripBlend += (target - this.gripBlend) * (1 - Math.exp(-dt / 0.06));
+    if (Math.abs(this.gripBlend - target) < 1e-4) this.gripBlend = target;
+    if (this.gripBlend === this.gripApplied) return;
+    this.gripApplied = this.gripBlend;
+    if (this.racketHolder) this.racketHolder.rotation.y = GRIP_BACKHAND_ROT * this.gripBlend;
+    this.avatar?.setGripBlend(this.gripBlend);
+  }
+
+  /**
+   * M10 contact IK. The M1 curves already bring the racket close to the shuttle; this adds the
+   * remaining correction as an additive offset  delta * bell(tRel)  (bell = cos^2, 1 at contact
+   * with zero slope), so every curve channel keeps its velocity profile (shoulder IR / elbow
+   * extension peaks are not flattened). The correction is solved on the predicted CONTACT pose
+   * (curves sampled at tRel = 0, root advanced by the current velocity) and distributed
+   * proximal -> distal: thorax side bend (and a little trunk pitch) first, then the shoulder,
+   * the wrist, and the elbow only covers the last <= 3 cm.
+   */
+  private applyContactIKM10(tRel: number, dt: number): void {
+    const ik = this.ik10;
+    const H = IK10_HALF * this.strokeCurveScale;
+    ik.ramp = Math.min(1, ik.ramp + dt / 0.05);
+    if (tRel <= 0.004 && tRel > -H * IK10_ONSET - 0.03) this.solveContactCorrectionM10(tRel);
+    ik.appliedW = 0;
+    if (!ik.init) return;
+    const x = THREE.MathUtils.clamp(tRel < 0 ? tRel / (H * IK10_ONSET) : tRel / (H * IK10_RELEASE), -1, 1);
+    const c = Math.cos(x * Math.PI * 0.5);
+    const w = c * c * ik.ramp;
+    if (w < 1e-4) return;
+    ik.appliedW = w;
+    this.torso.rotation.z += ik.torsoRoll * w;
+    this.torso.rotation.x += ik.torsoPitch * w;
+    this.rightShoulder.rotation.x += ik.shX * w;
+    this.rightShoulder.rotation.z += ik.shZ * w;
+    this.rightWrist.rotation.x += ik.wrX * w;
+    this.rightWrist.rotation.z += ik.wrZ * w;
+    this.rightElbow.rotation.x += ik.elX * w;
+    this.root.updateMatrixWorld(true);
+  }
+
+  /** Move the correction the rig carried last frame into the pose (M2: blended out by a transition) */
+  private releaseContactIKM10(): void {
+    const ik = this.ik10;
+    const w = ik.appliedW;
+    ik.appliedW = 0;
+    if (!(w > 0)) return;
+    const add: Array<[keyof JointPose, number]> = [
+      ['torsoRoll', ik.torsoRoll * w],
+      ['torsoPitch', ik.torsoPitch * w],
+      ['rShX', ik.shX * w],
+      ['rShZ', ik.shZ * w],
+      ['rWristX', ik.wrX * w],
+      ['rWristZ', ik.wrZ * w],
+      ['rElX', ik.elX * w],
+    ];
+    const inz = motionOn('m2') && this.poseInzLive ? this.poseInz : null;
+    for (const [k, d] of add) {
+      this.currentPose[k] += d;
+      inz?.addToOutput(k, d);
+    }
+    if (inz) inz.requestTransition(this.chooseInertialBlend());
+  }
+
+  private solveContactCorrectionM10(tRel: number): void {
+    const ik = this.ik10;
+    const c0 = sampleStroke(this.curveKind(), 0, this.strokeCurveOpts(), {});
+    const bp = this.bodyPivot;
+    const to = this.torso.rotation;
+    const sh = this.rightShoulder.rotation;
+    const el = this.rightElbow.rotation;
+    const wr = this.rightWrist.rotation;
+    const saved = [bp.rotation.y, bp.position.y, to.x, to.y, to.z, sh.x, sh.y, sh.z, el.x, el.y, wr.x, wr.y, wr.z];
+    const rootX = this.root.position.x;
+    const rootZ = this.root.position.z;
+
+    // Predicted contact pose
+    const lead = Math.max(0, -tRel);
+    this.root.position.x += this.vel.x * lead;
+    this.root.position.z += this.vel.z * lead;
+    if (this.animState === 'jump_smash' && lead < this.jumpRise) {
+      const q = lead / this.jumpRise;
+      bp.position.y += this.jumpHeight * q * q;
+    }
+    if (c0.bodyYaw !== undefined) bp.rotation.y = c0.bodyYaw;
+    to.set(c0.torsoPitch ?? to.x, c0.torsoYaw ?? to.y, c0.torsoRoll ?? to.z);
+    sh.set(c0.rShX ?? sh.x, c0.rShY ?? sh.y, c0.rShZ ?? sh.z);
+    el.set(c0.rElX ?? el.x, c0.rElY ?? el.y, 0);
+    wr.set(c0.rWristX ?? wr.x, c0.rWristY ?? wr.y, wr.z);
+    this.root.updateMatrixWorld(true);
+
+    const T = this.ikTargetWorld;
+    const P = this.racketCenterMarker.getWorldPosition(_ikV1);
+    const out = { torsoRoll: 0, torsoPitch: 0, shX: 0, shZ: 0, wrX: 0, wrZ: 0, elX: 0 };
+    const axis = new THREE.Vector3();
+    const pivot = _ikV2;
+    const err0 = P.distanceTo(T);
+    if (err0 > 0.004) {
+      const step = (
+        obj: THREE.Object3D,
+        comp: 'x' | 'y' | 'z',
+        key: keyof typeof out,
+        gain: number,
+        limit: number,
+        subtree: THREE.Object3D
+      ) => {
+        eulerAxisWorld(obj, comp, axis);
+        obj.getWorldPosition(pivot);
+        let a = ccdAngle(axis, pivot, P, T) * gain;
+        if (key === 'elX') {
+          // the elbow only closes the last few cm, and never hyper-extends
+          const lever = Math.max(0.05, P.distanceTo(pivot));
+          const lim = Math.min(limit, IK10_ELBOW_MAX / lever);
+          a = THREE.MathUtils.clamp(a, -lim, Math.min(lim, -0.02 - obj.rotation.x));
+        } else {
+          a = THREE.MathUtils.clamp(a, -limit, limit);
+        }
+        obj.rotation[comp] += a;
+        out[key] = a;
+        subtree.updateMatrixWorld(true);
+        this.racketCenterMarker.getWorldPosition(P);
+      };
+      // proximal -> distal: thorax side bend > trunk pitch > shoulder > wrist > elbow (last cm)
+      step(this.torso, 'z', 'torsoRoll', 0.6, 0.3, this.torso);
+      step(this.torso, 'x', 'torsoPitch', 0.3, 0.15, this.torso);
+      step(this.rightShoulder, 'z', 'shZ', 0.55, 0.35, this.rightShoulder);
+      step(this.rightShoulder, 'x', 'shX', 0.55, 0.35, this.rightShoulder);
+      step(this.rightWrist, 'z', 'wrZ', 0.6, 0.3, this.rightWrist);
+      step(this.rightWrist, 'x', 'wrX', 0.6, 0.3, this.rightWrist);
+      step(this.rightElbow, 'x', 'elX', 1, 0.2, this.rightElbow);
+    }
+    ik.residual = P.distanceTo(T);
+
+    // restore the actual (current-frame) pose
+    this.root.position.x = rootX;
+    this.root.position.z = rootZ;
+    bp.rotation.y = saved[0];
+    bp.position.y = saved[1];
+    to.set(saved[2], saved[3], saved[4]);
+    sh.set(saved[5], saved[6], saved[7]);
+    el.set(saved[8], saved[9], 0);
+    wr.set(saved[10], saved[11], saved[12]);
+    this.root.updateMatrixWorld(true);
+
+    const k = ik.init ? 0.5 : 1;
+    ik.torsoRoll += (out.torsoRoll - ik.torsoRoll) * k;
+    ik.torsoPitch += (out.torsoPitch - ik.torsoPitch) * k;
+    ik.shX += (out.shX - ik.shX) * k;
+    ik.shZ += (out.shZ - ik.shZ) * k;
+    ik.wrX += (out.wrX - ik.wrX) * k;
+    ik.wrZ += (out.wrZ - ik.wrZ) * k;
+    ik.elX += (out.elX - ik.elX) * k;
+    ik.init = true;
+  }
+
+  /** M3: run-cycle increment that tracks the swing foot of the running pattern */
+  private footPhaseDelta(): number {
+    const lf = this.leftFoot;
+    const rf = this.rightFoot;
+    const active = lf.stepping && (!rf.stepping || lf.progress < rf.progress) ? lf : rf.stepping ? rf : null;
+    if (!active) return 0;
+    const target = (active === lf ? 0 : Math.PI) + Math.PI * active.progress;
+    const d = target - this.runCycle;
+    return Math.atan2(Math.sin(d), Math.cos(d));
   }
 
   private computeTargetPose(dt: number, horizSpeed: number): JointPose {
@@ -2037,7 +3031,16 @@ export class ProceduralCharacter {
 
         // DISTANCE-LOCKED STRIDE CYCLE (advances strictly by meters traveled -> ZERO treadmill sliding!)
         const strideLength = isChasse ? 0.60 : isRecoveryJog ? 0.64 : 0.82;
-        this.runCycle += (horizSpeed * dt) * (Math.PI / strideLength);
+        const m3 = m3On();
+        if (m3 && this.footPattern) {
+          // M3: a running pattern owns the rhythm -> the cycle follows the planned steps (left
+          // swing = 0..pi, right swing = pi..2pi) so arms / torso stay in phase with the feet
+          this.runCycle += this.footPhaseDelta();
+        } else {
+          this.runCycle += (horizSpeed * dt) * (Math.PI / strideLength);
+        }
+        // M3: vertical bob comes from foot events (updateFootLockIK), not from the cycle
+        const bobW = m3 ? 0 : 1;
 
         const s = Math.sin(this.runCycle);
         const c = Math.cos(this.runCycle);
@@ -2064,7 +3067,7 @@ export class ProceduralCharacter {
           // Video-accurate Low-Center Lateral Chasse Shuffle (低重心橫向側併步)
           const glideHop = Math.abs(s);
           const dirSign = Math.sign(localVx) || 1;
-          pose.bodyY += glideHop * 0.085 * speedNorm - 0.10;
+          pose.bodyY += glideHop * 0.085 * speedNorm * bobW - 0.10 + (1 - bobW) * 0.035 * speedNorm;
           pose.bodyPitch = 0.30;
           pose.bodyRoll = THREE.MathUtils.clamp(-localVx * 0.055 + localAx * 0.012, -0.26, 0.26);
 
@@ -2089,7 +3092,7 @@ export class ProceduralCharacter {
           pose.lShZ = 0.58;
         } else if (isRetreat) {
           // Backward Sideways Crossover Retreat (root facingYaw already turns ~58°; bodyYaw adds subtle 14° coil -> ~72°!)
-          pose.bodyY += Math.abs(c) * 0.075 * speedNorm - 0.06;
+          pose.bodyY += Math.abs(c) * 0.075 * speedNorm * bobW - 0.06 + (1 - bobW) * 0.03 * speedNorm;
           pose.bodyYaw = -0.24;
           pose.torsoYaw = -0.22 + s * 0.12;
           pose.headYaw = 0.44;
@@ -2115,7 +3118,7 @@ export class ProceduralCharacter {
           // Video-accurate Low-Center Forward Sprint & Recovery Stride (低重心前傾跨步、拍置腰前準備!)
           const strideAmp = (isRecoveryJog ? 0.56 : 0.98) * speedNorm;
           const accelLean = THREE.MathUtils.clamp(localAz * 0.018, -0.14, 0.22);
-          pose.bodyY += Math.abs(c) * 0.065 * speedNorm - 0.08;
+          pose.bodyY += Math.abs(c) * 0.065 * speedNorm * bobW - 0.08 + (1 - bobW) * 0.026 * speedNorm;
           pose.bodyPitch = (isRecoveryJog ? 0.28 : 0.38) + accelLean;
           pose.bodyRoll = THREE.MathUtils.clamp(-localVx * 0.044, -0.22, 0.22) + s * 0.045;
 
@@ -2288,6 +3291,17 @@ export class ProceduralCharacter {
           pose.rAnkleX = -0.32;
           pose.lAnkleX = -0.34;
         }
+        if (this.isRoundHead()) {
+          // M10 round-the-head: trunk bends to the left, head back, arm over the head (the curve
+          // table overrides torsoRoll / rShZ when M1 is on; bodyRoll / headPitch stay from here)
+          const rw =
+            tRel < 0 ? THREE.MathUtils.smoothstep(tRel, -0.3, -0.02) : 1 - THREE.MathUtils.smoothstep(tRel, 0.1, 0.4);
+          pose.torsoRoll = -0.33 * rw;
+          pose.bodyRoll -= 0.07 * rw;
+          pose.headPitch -= 0.12 * rw;
+          pose.rShZ += 0.12 * rw;
+        }
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2297,6 +3311,7 @@ export class ProceduralCharacter {
         const takeoffT = this.strokeContactTime - this.jumpRise;
         const landT = this.strokeContactTime + this.jumpRise;
         let airArch = 0;
+        let landBend = 0;
         if (this.animTimer < takeoffT) {
           pose.bodyY -= 0.24 * easeOutCubic(this.animTimer / Math.max(0.05, takeoffT));
         } else if (this.animTimer < landT) {
@@ -2305,6 +3320,13 @@ export class ProceduralCharacter {
           pose.bodyY += this.jumpHeight * airFrac;
           // Peak back-arch right as the player rises into the trophy coil before contact!
           airArch = tRel < 0.04 ? airFrac : airFrac * Math.max(0, 1 - tRel / 0.14);
+        } else if (motionOn('m10')) {
+          // M10 (P4): fast knee / hip absorption (~45 ms), held low through the landing buffer,
+          // then a slower rise while the recovery steps start
+          const u = (this.animTimer - landT) / JUMP_LAND_BUFFER;
+          landBend =
+            u < 0.35 ? Math.sin((u / 0.35) * Math.PI * 0.5) : u < 1.6 ? 0.5 + 0.5 * Math.cos(((u - 0.35) / 1.25) * Math.PI) : 0;
+          pose.bodyY -= (0.1 + 0.25 * this.jumpHeight) * landBend;
         } else {
           const c = (this.animTimer - landT) / 0.15;
           pose.bodyY -= c < 1 ? 0.18 * Math.sin(c * Math.PI) : 0;
@@ -2341,6 +3363,15 @@ export class ProceduralCharacter {
         pose.rKneeX = THREE.MathUtils.lerp(1.66, 0.82, strike);
         pose.lAnkleX = THREE.MathUtils.lerp(0.64, -0.32, recov);
         pose.rAnkleX = THREE.MathUtils.lerp(0.64, -0.34, recov);
+        if (landBend > 0) {
+          // landing: trunk folds forward over the flexed knees / hips
+          pose.bodyPitch += 0.16 * landBend;
+          pose.lKneeX += 0.5 * landBend;
+          pose.rKneeX += 0.5 * landBend;
+          pose.lHipX -= 0.3 * landBend;
+          pose.rHipX -= 0.3 * landBend;
+        }
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2373,6 +3404,7 @@ export class ProceduralCharacter {
         pose.lHipZ = (0.24 + 0.36 * st) * (1 - recov) + 0.16 * recov;
         pose.lKneeX = (0.72 * (1 - st * 0.7)) * (1 - recov) + 0.78 * recov;
         pose.lAnkleX = (0.48 + 0.28 * st) * (1 - recov) - 0.34 * recov;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2405,6 +3437,7 @@ export class ProceduralCharacter {
         pose.lHipX = (0.46 + 0.42 * st) * (1 - recov) - 0.44 * recov;
         pose.lKneeX = (0.68 * (1 - st * 0.68)) * (1 - recov) + 0.78 * recov;
         pose.lAnkleX = (0.55 + 0.24 * st) * (1 - recov) - 0.34 * recov;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2445,9 +3478,17 @@ export class ProceduralCharacter {
         const sweepEnd = isNet ? -1.18 : -1.78;
         pose.rShX =
           THREE.MathUtils.lerp(sweepStart, sweepEnd, flick) * lungePeak - 0.58 * (1 - lungePeak);
+        // M1: the racket arm's abduction / face yaw are not curve channels here; release them with the
+        // curve's lunge weight (smooth, ~0.3 s) instead of the legs' fast easeOutCubic push-back (~0.14 s),
+        // which flicked rShZ / rWristY at 10-20 rad/s in the follow-through
+        const armPeak = motionOn('m1')
+          ? tRel < holdEnd
+            ? lungePeak
+            : 1 - smoothstep01((tRel - holdEnd) / (isNet ? 0.3 : 0.34))
+          : lungePeak;
         pose.rShZ =
-          ((this.lungeSide > 0 ? -0.20 : 0.38) + faceYaw * 0.34) * lungePeak -
-          0.28 * (1 - lungePeak);
+          ((this.lungeSide > 0 ? -0.20 : 0.38) + faceYaw * 0.34) * armPeak -
+          0.28 * (1 - armPeak);
         pose.rElX =
           THREE.MathUtils.lerp(-0.40, -0.10, flick) * lungePeak - 1.04 * (1 - lungePeak);
         pose.rElY = THREE.MathUtils.lerp(-0.2, 0.45 * Math.sign(faceYaw || 1), flick) * lungePeak;
@@ -2455,7 +3496,8 @@ export class ProceduralCharacter {
         pose.rWristX =
           THREE.MathUtils.lerp(1.04, isNet ? openPitch : openPitch - 0.52, flick) * lungePeak +
           0.14 * (1 - lungePeak);
-        pose.rWristY = faceYaw * lungePeak;
+        pose.rWristY = faceYaw * armPeak;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2479,6 +3521,7 @@ export class ProceduralCharacter {
         pose.lHipX = 0.26;
         pose.lKneeX = 0.46;
         pose.lAnkleX = 0.24;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2615,7 +3658,111 @@ export class ProceduralCharacter {
       }
     }
 
+    // M8 motion matching (off by default, ?mm=1): lower body of the run pose from the matcher
+    if (motionOn('m8')) this.applyMotionMatching(pose, dt);
+
     return pose;
+  }
+
+  // ---- M8 motion-matching hook (logic in MotionMatchingDriver.ts / MotionMatching.ts) ----------
+  private mmDriver: MotionMatchingDriver | null = null;
+  private readonly mmIntent: MMIntent = createMMIntent();
+
+  /**
+   * M8: movement intent for the matcher's desired trajectory, set by the game every frame
+   * ('goal' = AI move target, 'velocity' = human desired velocity). Only stored; nothing reads it
+   * while m8 is off.
+   */
+  public setMotionIntent(mode: 'goal' | 'velocity', x: number, z: number, limits: MoveLimits): void {
+    const it = this.mmIntent;
+    it.mode = mode;
+    it.x = x;
+    it.z = z;
+    it.limits = limits;
+    it.age = 0;
+  }
+
+  private applyMotionMatching(pose: JointPose, dt: number): void {
+    if (this.animState !== 'run') {
+      this.mmDriver?.deactivate();
+      return;
+    }
+    const drv = (this.mmDriver ??= new MotionMatchingDriver());
+    const c = drv.ctx;
+    c.dt = dt;
+    c.posX = this.pos.x;
+    c.posZ = this.pos.z;
+    c.velX = this.vel.x;
+    c.velZ = this.vel.z;
+    c.facingYaw = this.facingYaw;
+    c.baseYaw = this.team === 'near' ? Math.PI : 0;
+    c.heightScale = this.heightScale;
+    c.pattern = this.footPattern;
+    c.patternClock = this.patternClock;
+    c.lFootX = this.leftFoot.worldPos.x;
+    c.lFootZ = this.leftFoot.worldPos.z;
+    c.rFootX = this.rightFoot.worldPos.x;
+    c.rFootZ = this.rightFoot.worldPos.z;
+    c.intent = this.mmIntent;
+    drv.applyRun(pose as unknown as Record<string, number>);
+  }
+
+  /**
+   * M1: replace the stroke's arm / torso channels by the per-joint kinetic-chain curves
+   * (StrokeCurves.ts). Legs, bodyY / bodyPitch / bodyRoll and the head stay on the legacy pose.
+   */
+  private overlayStrokeCurves(pose: JointPose): void {
+    const vals = sampleStroke(this.curveKind(), this.animTimer - this.strokeContactTime, this.strokeCurveOpts());
+    const target = pose as unknown as Record<string, number>;
+    for (const k in vals) target[k] = vals[k as keyof typeof vals]!;
+  }
+
+  private strokeCurveOpts() {
+    return {
+      timeScale: this.strokeCurveScale,
+      aimYaw: this.strokeAimYawRad,
+      facePitch: this.strokeFacePitchRad,
+      stretch: this.lateralStretch,
+      side: this.lungeSide,
+    };
+  }
+
+  /** M2: blend duration (s) for a transition into the current state / stroke time */
+  private chooseInertialBlend(): number {
+    if (!STROKE_TIMING[this.animState]) return 0.16;
+    const ttc = this.strokeContactTime - this.animTimer;
+    if (ttc < 0) return 0.08;
+    // Stroke entry: the offset must be gone when the forward swing starts (kinetic chain intact)
+    const lead = ttc + strokeForwardOnset(this.curveKind()) * this.strokeCurveScale;
+    return lead > 0.05 ? Math.min(0.25, lead) : THREE.MathUtils.clamp(ttc * 0.7, 0.03, 0.08);
+  }
+
+  /**
+   * M2: no low-pass on stroke curves. Every animState change (or stroke-clock jump: contact sync,
+   * restart) captures offset = previous output - new target (and its velocity) and blends it out
+   * with a quintic inertialization; stroke curve channels then follow the target exactly. Legacy
+   * channels (legs, head, locomotion poses) keep their old exponential follow underneath.
+   */
+  private inertializeIntoCurrentPose(target: JointPose, dt: number, alpha: number): void {
+    const cur = this.currentPose as unknown as Record<string, number>;
+    if (!this.poseInz) this.poseInz = new PoseInertializer();
+    const inz = this.poseInz;
+    if (!this.poseInzLive || inz.poseRef !== this.currentPose) {
+      // first frame with m2, or resetPose() replaced the pose: re-seed, then blend into the target
+      inz.reset(cur);
+      inz.requestTransition(this.chooseInertialBlend());
+    } else if (
+      this.animState !== this.inzLastState ||
+      Math.abs(this.animTimer - (this.inzLastTimer + dt)) > 1e-3
+    ) {
+      inz.requestTransition(this.chooseInertialBlend());
+    }
+    const unfiltered =
+      STROKE_TIMING[this.animState] && motionOn('m1') ? strokeCurveChannelSet(this.curveKind()) : null;
+    inz.update(target as unknown as Record<string, number>, dt, alpha, unfiltered, cur);
+    this.poseInzLive = true;
+    this.inzLastState = this.animState;
+    this.inzLastTimer = this.animTimer;
   }
 
   private blendIntoCurrentPose(target: JointPose, alpha: number): void {
@@ -2629,11 +3776,18 @@ export class ProceduralCharacter {
     this.bodyPivot.position.y = p.bodyY;
     this.bodyPivot.rotation.set(p.bodyPitch, p.bodyYaw, p.bodyRoll);
     this.torso.rotation.set(p.torsoPitch, p.torsoYaw, p.torsoRoll);
+    // M5: yaw-then-pitch head order for the look-at (identical to 'XYZ' while headYaw = 0)
+    const headOrder = motionOn('m5') ? 'YXZ' : 'XYZ';
+    if (this.headGroup.rotation.order !== headOrder) this.headGroup.rotation.order = headOrder;
     this.headGroup.rotation.set(p.headPitch, p.headYaw, 0);
 
     this.leftShoulder.rotation.set(p.lShX, p.lShY, p.lShZ);
     this.leftElbow.rotation.set(p.lElX, 0, 0);
 
+    // M1: 'XZY' applies rShY innermost = pure twist about the upper arm (positive = internal
+    // rotation). Identical to the legacy 'XYZ' whenever rShY = 0.
+    const shOrder = motionOn('m1') ? 'XZY' : 'XYZ';
+    if (this.rightShoulder.rotation.order !== shOrder) this.rightShoulder.rotation.order = shOrder;
     this.rightShoulder.rotation.set(p.rShX, p.rShY, p.rShZ);
     this.rightElbow.rotation.set(p.rElX, p.rElY, 0);
     this.rightWrist.rotation.set(p.rWristX, p.rWristY, p.rWristZ);
