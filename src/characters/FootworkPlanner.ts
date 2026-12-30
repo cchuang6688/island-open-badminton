@@ -522,9 +522,10 @@ export function planRecovery(p: {
     // back (lead foot still planted) ~0.26 s before that
     const tLead = Math.min(0.5, Math.max(0.2, getLungeStanceTarget() - stance));
     leadLiftAt = tLead;
-    // N2: the pelvis braked to a stop at the front-knee flexion peak and pushes straight back from
-    // there (a longer, gentler push before the lead foot lifts; the lift time is unchanged)
-    hold = Math.max(0, tLead - (motionOn('n2') ? 0.36 : 0.26));
+    // (N2 keeps this: a longer pre-lift push lifts the lead foot early via fitStepsToPelvis and cuts
+    // the planned stance below the M6 target; the push back then starts at tLead - 0.26, which a
+    // shorter match-timing stance target (N3) brings close to the knee-flexion peak)
+    hold = Math.max(0, tLead - 0.26);
     const run = Math.max(getNetRecoveryTarget() * THREE.MathUtils.clamp(D / 1.9, 0.75, 1.1), need * 1.08 + 0.03);
     total = hold + run;
     // rear foot: the trailing foot comes in toward the lead foot (drag / step-in) or hops
