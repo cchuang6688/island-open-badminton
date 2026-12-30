@@ -325,6 +325,9 @@ export class ProceduralCharacter {
   private footIkSolved = true;
   /** M3: low-passed ankle targets per leg (trailing-drag / stepping offsets and toe yaw switch without pops) */
   private ankleSmooth = new Map<THREE.Object3D, { drag: number; step: number; yaw: number; init: boolean }>();
+  /** M3: last leg-IK output per leg (joint-speed limit against one-frame leg snaps) */
+  private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[] }>();
+  private legIkFrame = 0;
   private legIkDt = 1 / 60;
   /** M3: the overhead scissor-kick swap is in the air (independent of the stroke state, which may end mid-swap) */
   private scissorInFlight = false;
@@ -2137,6 +2140,7 @@ export class ProceduralCharacter {
     this.legIkBlend += (targetBlend - this.legIkBlend) * Math.min(1, dt * 22);
     const m3 = m3On();
     this.legIkDt = dt;
+    this.legIkFrame += 1;
     this.strikeDipT += dt;
     if (this.heelRollTimer > 0) this.heelRollTimer = Math.max(0, this.heelRollTimer - dt);
 
@@ -2601,6 +2605,23 @@ export class ProceduralCharacter {
     ankle.rotation.x = THREE.MathUtils.lerp(ankle.rotation.x, ikAnkleX, weight);
     ankle.rotation.y = THREE.MathUtils.lerp(ankle.rotation.y, targetToeYaw, weight);
     ankle.rotation.z = THREE.MathUtils.lerp(ankle.rotation.z, ikAnkleZ, weight);
+    if (m3On()) {
+      // M3 joint-speed limit (45 rad/s): the closed-form solve is hypersensitive when the ankle target
+      // comes close to the hip (deep lunge / pelvis drop: hip roll = asin(u.x / cos(half knee angle)))
+      // and when a target switches; that swept hip roll / knee by 0.3-0.5 rad per 1/240 s frame
+      const cur = [hip.rotation.x, hip.rotation.z, knee.rotation.x, ankle.rotation.x, ankle.rotation.z];
+      const prev = this.legIkPrev.get(ankle);
+      if (prev && prev.frame === this.legIkFrame - 1) {
+        const lim = 45 * this.legIkDt;
+        for (let i = 0; i < cur.length; i++) cur[i] = prev.v[i] + THREE.MathUtils.clamp(cur[i] - prev.v[i], -lim, lim);
+        hip.rotation.x = cur[0];
+        hip.rotation.z = cur[1];
+        knee.rotation.x = cur[2];
+        ankle.rotation.x = cur[3];
+        ankle.rotation.z = cur[4];
+      }
+      this.legIkPrev.set(ankle, { frame: this.legIkFrame, v: cur });
+    }
   }
 
   private applyRacketContactIK(weight: number): void {
