@@ -21,7 +21,7 @@ import { RulesEngine, ScoreSnapshot } from './RulesEngine';
 import { ProceduralCharacter } from '../characters/ProceduralCharacter';
 import { planFootwork, planRecovery, m3On } from '../characters/FootworkPlanner';
 import { getRosterForDiscipline, DisciplineRoster } from '../characters/RosterPresets';
-import { BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
+import { AIDecision, BadmintonAI, getHitQuality } from '../ai/BadmintonAI';
 import {
   QueuedShotCommand,
   TouchButtonId,
@@ -43,6 +43,13 @@ import {
 import { ReplayManager } from './ReplayManager';
 import { toggleCharacterStyle } from '../characters/CharacterStyle';
 import { motionOn, toggleLegacyMotion } from '../characters/MotionConfig';
+import {
+  ContactMotionShape,
+  N2_LUNGE_STEP_TIME,
+  contactMotionRemaining,
+  contactMotionSpeed,
+  makeContactMotion,
+} from '../characters/ContactMotion';
 import type { MotionRecorder } from '../debug/MotionRecorder';
 import { StickFigureOverlay, StickMode } from '../debug/StickFigureOverlay';
 
@@ -170,6 +177,20 @@ export class BadmintonGame {
   private roster: DisciplineRoster;
 
   private shotSequence = 0;
+  /** N2: per AI actor, the contact-anchored pelvis profile of the coming / just played contact */
+  private contactMotion = new Map<
+    string,
+    {
+      seq: number;
+      shape: ContactMotionShape;
+      dirX: number;
+      dirZ: number;
+      stopX: number;
+      stopZ: number;
+      tauPlan: number;
+      lungeStepped: boolean;
+    }
+  >();
   private elapsed = 0;
   private phaseTimer = 0;
   private aiServeDelay = 0.7;
@@ -2058,6 +2079,59 @@ export class BadmintonGame {
     };
   }
 
+  /**
+   * N2: keep the contact-anchored pelvis profile of this actor's coming (or just played) contact
+   * and return it with the time relative to contact, or null when none applies. Before the swing the
+   * time comes from the contact plan (flight clock); once the stroke animation runs, from the
+   * animation's own contact phase (the instant the recorder and the swing sync use).
+   */
+  private updateContactMotion(
+    actor: ProceduralCharacter,
+    decision: AIDecision
+  ): { m: NonNullable<ReturnType<BadmintonGame['contactMotion']['get']>>; tau: number } | null {
+    let m = this.contactMotion.get(actor.id);
+    const tr = actor.getStrokeTRel();
+    if (decision.n2 && decision.contactT !== undefined) {
+      const tauPlan = this.shuttlePhysics.flightTime - decision.contactT;
+      if (!m || m.seq !== this.shotSequence || m.shape.kind !== decision.n2.kind) {
+        m = {
+          seq: this.shotSequence,
+          shape: makeContactMotion(decision.n2.kind, decision.n2.lead),
+          dirX: decision.n2.dirX,
+          dirZ: decision.n2.dirZ,
+          stopX: decision.n2.stopX,
+          stopZ: decision.n2.stopZ,
+          tauPlan,
+          lungeStepped: false,
+        };
+        this.contactMotion.set(actor.id, m);
+      }
+      if (tauPlan < m.shape.t0) {
+        // the profile has not started: follow the plan (shape, direction); frozen once it runs
+        m.shape = makeContactMotion(decision.n2.kind, decision.n2.lead);
+        m.dirX = decision.n2.dirX;
+        m.dirZ = decision.n2.dirZ;
+      }
+      m.stopX = decision.n2.stopX;
+      m.stopZ = decision.n2.stopZ;
+      m.tauPlan = tauPlan;
+    }
+    if (!m) return null;
+    let tau: number | null = null;
+    if (m.seq === this.shotSequence) {
+      // before contact: the swing of this contact (tr < 0) or the plan
+      if (decision.contactT === undefined && !(tr !== null && tr < 0)) tau = null;
+      else tau = tr !== null && tr < 0 ? tr : m.tauPlan;
+    } else if (m.seq === this.shotSequence - 1 && tr !== null && tr >= -0.02) {
+      tau = tr; // after this actor's contact (the hit advanced the shot sequence)
+    }
+    if (tau === null || tau > m.shape.t1 + 0.3) {
+      this.contactMotion.delete(actor.id);
+      return null;
+    }
+    return { m, tau };
+  }
+
   private updateAIPlayer(
     actor: ProceduralCharacter,
     teammate: ProceduralCharacter | null,
@@ -2087,6 +2161,27 @@ export class BadmintonGame {
     });
     actor.setMotionIntent('goal', decision.moveTargetX, decision.moveTargetZ, limits); // M8 matcher trajectory (stored only)
 
+    // N2: contact-anchored pelvis profile (weight shift / braking lunge through contact)
+    const cmo = motionOn('n2') ? this.updateContactMotion(actor, decision) : null;
+    const cmoRunning = cmo !== null && cmo.tau >= cmo.m.shape.t0;
+    if (cmo && cmo.m.shape.kind === 'lunge') {
+      const sh = cmo.m.shape;
+      if (!cmo.m.lungeStepped && cmo.tau >= sh.tHeel - N2_LUNGE_STEP_TIME) {
+        cmo.m.lungeStepped = true;
+        const st = actor.animState;
+        // heel-first lead-foot strike ~100 ms before contact (only when the stroke is a lunge)
+        // (or while still running in: the swing of a net lunge may start after the step)
+        const lungeOk =
+          st === 'prep_lunge' || st === 'swing_net_touch' || st === 'swing_underhand_lunge' || actor.getStrokeTRel() === null;
+        if (cmo.tau < 0 && lungeOk && actor.animState !== 'split_step' && actor.animState !== 'dive') {
+          actor.n2LungeStep(cmo.m.stopX, cmo.m.stopZ);
+        }
+      }
+      actor.n2LungeStepPending = !cmo.m.lungeStepped && cmo.tau < 0;
+    } else {
+      actor.n2LungeStepPending = false;
+    }
+
     // Footwork patterns: once the AI knows where & when it will hit, plan the textbook step sequence
     // for that corner and let the planned steps carry the body there.
     // M3: patterns may also start while moving (continuing from the current velocity), the first
@@ -2105,7 +2200,12 @@ export class BadmintonGame {
     if (actor.hasFootPattern()) {
       const g = actor.getFootPatternGoal()!;
       const drift = Math.hypot(g.x - decision.moveTargetX, g.z - decision.moveTargetZ);
-      if (drift > 0.45 || actor.patternSeq !== this.shotSequence || actor.lungeRecoilTimer > 0) {
+      if (
+        drift > 0.45 ||
+        actor.patternSeq !== this.shotSequence ||
+        actor.lungeRecoilTimer > 0 ||
+        (cmoRunning && !actor.isRecoveryPattern())
+      ) {
         actor.abortFootPattern();
       }
     } else if (
@@ -2116,7 +2216,8 @@ export class BadmintonGame {
       actor.animState !== 'split_step' &&
       actor.animState !== 'dive' &&
       headingOk &&
-      goalDist > 0.55
+      goalDist > 0.55 &&
+      !(cmo && cmo.tau >= cmo.m.shape.t0 - 0.06)
     ) {
       actor.patternSeq = this.shotSequence;
       const fwdZ = actor.team === 'near' ? -1 : 1;
@@ -2131,7 +2232,9 @@ export class BadmintonGame {
         limits,
         isFrontCourtContact: isFront,
         // M3: a net lunge lands heel first just before contact
-        landBeforeContact: !lowContact ? 0.14 : m3 && isFront ? 0.06 : 0.0,
+        // N2: the pattern ends where the contact-anchored profile starts (that carries the lunge step)
+        landBeforeContact: cmo ? -cmo.m.shape.t0 : !lowContact ? 0.14 : m3 && isFront ? 0.06 : 0.0,
+        lungeAtEnd: !(cmo && cmo.m.shape.kind === 'lunge'),
         vel: m3 ? actor.vel : undefined,
         pushFoot: m3
           ? actor.getLoadedFootWorld(decision.moveTargetX - actor.pos.x, decision.moveTargetZ - actor.pos.z)
@@ -2211,6 +2314,32 @@ export class BadmintonGame {
       if (actor.lungeRecoilTimer > 0) {
         desiredVx = actor.lungeRecoilDir.x * LUNGE_RECOIL_SPEED;
         desiredVz = actor.lungeRecoilDir.y * LUNGE_RECOIL_SPEED;
+      }
+
+      // N2: inside the contact-anchored window the profile sets the speed (no stop-and-wait at the
+      // stance, no recovery start at the contact instant); before contact a small correction keeps
+      // the profile's end on the stance
+      if (cmoRunning && cmo && actor.lungeRecoilTimer <= 0 && landPhase === 0) {
+        const m = cmo.m;
+        const sh = m.shape;
+        if (cmo.tau <= sh.t1 + (sh.kind === 'oh' ? 0.04 : 0)) {
+          const v = contactMotionSpeed(sh, cmo.tau);
+          let cx = 0;
+          let cz = 0;
+          // the lunge brakes on its own profile once the lead heel is down (no catching up)
+          if (cmo.tau < (sh.kind === 'lunge' ? sh.tHeel : 0)) {
+            const rem = contactMotionRemaining(sh, cmo.tau);
+            cx = (m.stopX - m.dirX * rem - actor.pos.x) * 4;
+            cz = (m.stopZ - m.dirZ * rem - actor.pos.z) * 4;
+          }
+          desiredVx = m.dirX * v + cx;
+          desiredVz = m.dirZ * v + cz;
+          const dl = Math.hypot(desiredVx, desiredVz);
+          if (dl > limits.vmax) {
+            desiredVx *= limits.vmax / dl;
+            desiredVz *= limits.vmax / dl;
+          }
+        }
       }
 
       if (landPhase !== 1) stepVelocity(actor.vel, desiredVx, desiredVz, limits, dt);

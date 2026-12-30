@@ -261,6 +261,8 @@ export function planFootwork(p: {
   pushFoot?: THREE.Vector3 | null;
   /** M3: current world foot positions (keeps planted feet inside the leg reach) */
   feet?: { L: THREE.Vector3; R: THREE.Vector3 };
+  /** N2: false = the net pattern ends with a small racket-foot step (the heel-first lunge step is timed to contact separately) */
+  lungeAtEnd?: boolean;
 }): FootworkPattern | null {
   const d = tmp.subVectors(p.goal, p.pos).setY(0);
   const D = d.length();
@@ -304,14 +306,27 @@ export function planFootwork(p: {
         specs.push({ foot: 'L', kind: 'small', land: at(0.42, 0, -0.16), body: at(0.4), lift: 0.09, w: 0.9 });
       }
       // Racket-foot lunge: lead foot lands well ahead of the pelvis, heel first, on the contact beat
-      specs.push({
-        foot: 'R',
-        kind: 'lunge',
-        land: goal.clone().addScaledVector(p.fwd, lungeLeadFore()).addScaledVector(p.right, 0.14 * side),
-        body: goal,
-        lift: 0.12,
-        w: 1.4,
-      });
+      if (p.lungeAtEnd === false && motionOn('n2')) {
+        // N2: approach step to the start of the braking lunge (the lunge step itself lands ~100 ms
+        // before contact while the pelvis is still moving forward)
+        specs.push({
+          foot: 'R',
+          kind: 'small',
+          land: goal.clone().addScaledVector(p.fwd, 0.18).addScaledVector(p.right, 0.14 * side),
+          body: goal,
+          lift: 0.08,
+          w: 1.0,
+        });
+      } else {
+        specs.push({
+          foot: 'R',
+          kind: 'lunge',
+          land: goal.clone().addScaledVector(p.fwd, lungeLeadFore()).addScaledVector(p.right, 0.14 * side),
+          body: goal,
+          lift: 0.12,
+          w: 1.4,
+        });
+      }
       break;
     }
     case 'FH_REAR':
@@ -589,7 +604,9 @@ export function planRecovery(p: {
   } else if (p.kind === 'rear') {
     if (df < 0.3) return null; // base must be in front
     zone = 'RECOVER_FROM_REAR';
-    hold = 0.06; // scissor landing absorption
+    // scissor landing absorption; N2: the weight-shift profile already braked the pelvis onto the
+    // front foot, so the first step follows the landing directly
+    hold = motionOn('n2') ? 0.02 : 0.06;
     total = hold + Math.max(0.78, need * 1.12 + 0.04);
     const run = total - hold;
     const t1 = hold + run * 0.3;

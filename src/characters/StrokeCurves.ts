@@ -104,6 +104,8 @@ export interface StrokeCurveOpts {
    * round-1 keys (racket still above the shoulder at +200 ms). Only swing_overhead / swing_smash differ.
    */
   followThrough?: 'r1' | 'n3';
+  /** N2 (motionOn('n2')): net lunges release the racket arm at the knee-flexion peak (no post-contact hold) */
+  lungeRelease?: boolean;
 }
 
 /** Women's forward swing is ~15% slower (Towler & King 2023: men 183 ms, women 211 ms) */
@@ -190,6 +192,8 @@ interface StrokeTable {
   hold: CurveKey[];
   /** lunge depth weight (net / underhand lunges); deep pose = track, shallow = neutral */
   lunge?: CurveKey[];
+  /** N2: lunge weight when the pelvis does not park after contact (motionOn n2) */
+  lungeN2?: CurveKey[];
   /** proximal -> distal chain targets */
   chain: ChainTarget[];
   /** true when the chain should satisfy the overhead shoulder-IR speed band */
@@ -549,6 +553,9 @@ function lungeTable(net: boolean): StrokeTable {
     hold: seq(R(start, 1), R(end, 1)),
     // Deep by contact, held, released after the lunge hold (legacy holdEnd 0.18)
     lunge: seq(K(start, 0, 4), R(-0.02, 1), R(0.18, 1), R(0.18 + (net ? 0.3 : 0.34), 0)),
+    // N2: no post-contact hold: the racket arm starts back toward the chest (LUNGE_NEUTRAL) at the
+    // front-knee flexion peak (+70 ms), while the body pushes straight back
+    lungeN2: seq(K(start, 0, 4), R(-0.02, 1), R(0.07, 1), R(0.07 + (net ? 0.26 : 0.3), 0)),
   };
 }
 
@@ -658,6 +665,7 @@ interface CompiledStroke {
   face: CompiledTrack;
   hold: CompiledTrack;
   lunge: CompiledTrack | null;
+  lungeN2: CompiledTrack | null;
   channels: readonly CurveChannel[];
   channelSet: ReadonlySet<string>;
 }
@@ -700,6 +708,7 @@ function compileStroke(src: StrokeTable): CompiledStroke {
     face: compile(src.face),
     hold: compile(src.hold),
     lunge: src.lunge ? compile(src.lunge) : null,
+    lungeN2: src.lungeN2 ? compile(src.lungeN2) : null,
     channels,
     channelSet: new Set<string>(channels),
   };
@@ -722,6 +731,7 @@ for (const kind of STROKE_KINDS) {
     face: compile(src.face),
     hold: compile(src.hold),
     lunge: src.lunge ? compile(src.lunge) : null,
+    lungeN2: src.lungeN2 ? compile(src.lungeN2) : null,
     channels,
     channelSet: new Set<string>(channels),
   };
@@ -834,8 +844,9 @@ function sampleInto(
     case 'swing_underhand_lunge': {
       const faceYaw = -aimYaw * 1.18;
       let lw = 1;
-      if (cs.lunge) {
-        evalTrack(cs.lunge, x, _r);
+      const lungeTrack = opts?.lungeRelease && cs.lungeN2 ? cs.lungeN2 : cs.lunge;
+      if (lungeTrack) {
+        evalTrack(lungeTrack, x, _r);
         lw = _r[0];
       }
       // rElY: open-face track; mirror for a closed face (legacy: 0.45 * sign(faceYaw))

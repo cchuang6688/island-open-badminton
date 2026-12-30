@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
 import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
-import { FootworkPattern, samplePatternBody, m3On } from './FootworkPlanner';
+import { N2_LUNGE_STEP_TIME, N2_LUNGE_STOP, N2_OH_LAND, N2_RECOIL_STANCE_FRAC } from './ContactMotion';
+import { FootworkPattern, getLungeStanceTarget, samplePatternBody, m3On } from './FootworkPlanner';
 import { createCelMat } from './CelMaterial';
 import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
@@ -1119,10 +1120,11 @@ export class ProceduralCharacter {
     switch (this.animState) {
       case 'swing_net_touch':
       case 'swing_underhand_lunge':
-        return tRel >= 0.16 ? 'net' : null;
+        return tRel >= this.lungeHoldTime() ? 'net' : null;
       case 'swing_overhead':
       case 'swing_smash':
-        return 'rear';
+        // N2: the recovery starts from the front-foot landing after the weight transfer, not at contact
+        return !motionOn('n2') || tRel >= N2_OH_LAND ? 'rear' : null;
       case 'jump_smash':
         return tRel > this.jumpRise + (motionOn('m10') ? getJumpLandBuffer() : 0.04) ? 'rear' : null;
       case 'swing_forehand':
@@ -1136,7 +1138,50 @@ export class ProceduralCharacter {
   /** M3: in the absorbing part of a net lunge (from the strike until the push back may start) */
   public isInLungeHold(): boolean {
     if (this.animState !== 'swing_net_touch' && this.animState !== 'swing_underhand_lunge') return false;
-    return this.animTimer - this.strokeContactTime < 0.16;
+    if (motionOn('n2')) return !this.n2LungeRecoilReady();
+    return this.animTimer - this.strokeContactTime < this.lungeHoldTime();
+  }
+
+  /**
+   * N2, free-running push back out of a net lunge (no recovery pattern): not before the knee-flexion
+   * peak, and not earlier after the heel strike than round 1 did relative to the stance target
+   * (0.22 s of the 0.603 s target), so the stance (read from M6TimingParams) is not cut short.
+   */
+  private n2LungeRecoilReady(): boolean {
+    if (this.animTimer - this.strokeContactTime < N2_LUNGE_STOP) return false;
+    return this.lungeStanceTimer < 0 || this.lungeStanceTimer >= getLungeStanceTarget() * N2_RECOIL_STANCE_FRAC;
+  }
+
+  /**
+   * Net lunge: seconds after contact until the push back may start. Round 1: 0.16 s of absorption
+   * with the pelvis parked; N2: the pelvis brakes through contact and stops at the front-knee
+   * flexion peak, then pushes straight back.
+   */
+  private lungeHoldTime(): number {
+    return motionOn('n2') ? N2_LUNGE_STOP : 0.16;
+  }
+
+  /** N2: seconds since the current stroke's contact (negative before it), or null outside a stroke */
+  public getStrokeTRel(): number | null {
+    if (!STROKE_TIMING[this.animState]) return null;
+    return this.animTimer - this.strokeContactTime;
+  }
+
+  /** N2: the AI times the heel-first lunge step itself (the reactive lunge step is suppressed) */
+  public n2LungeStepPending = false;
+
+  /**
+   * N2: launch the heel-first lead-foot lunge step so it lands ~100 ms before contact, placed for
+   * where the pelvis will stop (not where it is now: it is still moving forward).
+   */
+  public n2LungeStep(stopX: number, stopZ: number): void {
+    const ideal = this.computeIdealFootWorld(false, 0);
+    ideal.x += stopX - this.pos.x;
+    ideal.z += stopZ - this.pos.z;
+    this.startFootStep(this.rightFoot, ideal, N2_LUNGE_STEP_TIME, 0.12);
+    this.lungeStepInFlight = true;
+    this.pendingDust = 'lunge';
+    this.n2LungeStepPending = false;
   }
 
   /**
@@ -1245,7 +1290,7 @@ export class ProceduralCharacter {
     ) {
       // The lunge IS the last step into contact; the body plants only after the racket meets the shuttle
       const tRel = this.animTimer - this.strokeContactTime;
-      return tRel < 0 ? 1.0 : tRel < 0.16 ? 0.42 : 1.15;
+      return tRel < 0 ? 1.0 : tRel < this.lungeHoldTime() ? 0.42 : 1.15;
     }
     const active = this.leftFoot.stepping
       ? this.leftFoot
@@ -1420,6 +1465,10 @@ export class ProceduralCharacter {
       // M10 (P4): a jump smash stays locked through the flight and the landing absorption
       if (this.animState === 'jump_smash' && motionOn('m10')) {
         return this.animTimer < this.strokeContactTime + this.jumpRise + getJumpLandBuffer();
+      }
+      // N2: a braking net lunge hands over to the push back at the front-knee flexion peak
+      if (motionOn('n2') && (this.animState === 'swing_net_touch' || this.animState === 'swing_underhand_lunge')) {
+        return this.animTimer < this.strokeContactTime + Math.min(0.12, this.lungeHoldTime());
       }
       return this.animTimer < this.strokeContactTime + 0.12;
     }
@@ -1986,7 +2035,7 @@ export class ProceduralCharacter {
     if (
       (this.animState === 'swing_net_touch' || this.animState === 'swing_underhand_lunge') &&
       !this.lungeRecoilFired &&
-      this.animTimer >= this.strokeContactTime + 0.16
+      (motionOn('n2') ? this.n2LungeRecoilReady() : this.animTimer >= this.strokeContactTime + this.lungeHoldTime())
     ) {
       this.lungeRecoilFired = true;
       // M3: a running recovery pattern already carries the push back (no free-running recoil hop)
@@ -2305,7 +2354,7 @@ export class ProceduralCharacter {
       // Steps are planned by the footwork pattern (feet lead the body): no reactive stepping
     } else if (isLungeState && this.lungeRecoilTimer <= 0) {
       // Shoot lead (right) foot aggressively into the front lunge once, then LOCK HARD on the mat!
-      if (!this.rightFoot.stepping && rErr > 0.42 && !this.leftFoot.stepping) {
+      if (!this.rightFoot.stepping && rErr > 0.42 && !this.leftFoot.stepping && !(motionOn('n2') && this.n2LungeStepPending)) {
         this.startFootStep(this.rightFoot, rIdeal, 0.13, 0.12);
         if (m3) this.lungeStepInFlight = true;
       }
@@ -3770,6 +3819,7 @@ export class ProceduralCharacter {
       side: this.lungeSide,
       // N3: match-video overhead follow-through (racket below the shoulder ~140 ms after contact)
       followThrough: motionOn('n3') ? ('n3' as const) : ('r1' as const),
+      lungeRelease: motionOn('n2'),
     };
   }
 
