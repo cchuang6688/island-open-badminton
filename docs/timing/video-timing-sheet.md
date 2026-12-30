@@ -39,13 +39,15 @@
 
 ### a) 分腿跳（split step）
 - a1：對手擊球幀 → 本方分腿跳落地幀（兩腳中先著地那一腳）。可為負值（在對手擊球前就落地）。
-- a2：分腿跳落地 → 第一步離地（第一隻腳腳跟或整隻腳離地的第一幀）。
+- a2：分腿跳落地 → 第一步離地（第一隻腳腳跟或整隻腳離地的第一幀）。落地和 a1 一樣取「兩腳中先著地那一腳」。遊戲量測（`n0.splitToFirstStep`）用同一個定義：分腿跳兩腳離地後第一隻腳重新踩穩 → 下一次有腳離地。
 
 ### b) 啟動到網前弓步
 - b1：第一步離地 → 弓步前腳腳跟著地。
 - b2：前腳腳跟著地 → 擊球（弓步擊球時刻；負值代表著地前已擊球）。
 - b3：弓步支撐時間：前腳腳跟著地 → 前腳蹬離地面（推回）。
-- b4：回位：前腳蹬離 → 回到中場/下一次分腿跳落地。
+- b4：回位節奏：前腳蹬離 → **下一個分腿跳落地**（第二輪 N3 統一定義；不再用「回到中場」，因為比賽中常在回到中場前就做下一個分腿跳）。
+- b5：回位第一步：前腳蹬離 → 回位第一步著地（第二輪 N3 新增）。
+- 舊資料 V015（233 ms）終點記為「回到中場（短回位）」，不確定是不是分腿跳落地，校正時先算半筆（`scripts/calibrate-timing.mjs` 的 `ROW_WEIGHTS`），重量後把權重拿掉。
 
 ### c) 後場
 - c1：第一步啟動 → 起跳/剪刀腳離地。
@@ -65,7 +67,14 @@
 - 頭頂前揮（d2）只有約 50–150 ms，即時畫面只有 3–8 幀，誤差 ±1 幀就是 ±15–30%，需要多量幾筆取平均。
 - 轉播主鏡頭在底線後方高處，遠端選手腳步較小、近端選手前後方向有透視壓縮；腳跟著地與蹬離的判定誤差通常比擊球大，建議填 uncertainty_ms 至少 2 幀。
 - 精彩片段（highlights）可能被剪接、加速或放慢；比賽全場重播（full match）通常是原速，優先使用。
-- 建議每類至少 5 筆、男女各半；頭頂前揮與弓步至少 10 筆。
+- 建議每類至少 5 筆男、5 筆女。第二輪起校正對每個事件都用 `minSamples = 5`（權重 w = n / (n + 5)，3–5 筆約一半權重）。
+- 女子 12 列（V027–V038）目前沒有量測值。校正不會自己填數字：女子時序仍是男子數值按身高比例（211/183）放慢，量到女子資料後才會分開。
+
+## 校正方式（第二輪 N3，`npm run m6:apply`）
+
+- 基準值改成比賽值的先驗：a2 140 ms、b3 450 ms、b4 350 ms、b5 250 ms、d3 150 ms；實驗室值只當上限（b3 640、b4 880 ms）。
+- `src/characters/M6TimingParams.ts` 會同時產生兩組：`M6_TIMING_PARAMS_N3`（預設）與 `M6_TIMING_PARAMS_R1`（第一輪原值，`?motion=r1` 或 `?motion=-n3`）。
+- 遊戲用法（N3）：分腿跳狀態長度 = 先落地腳 0.15 s + a2；弓步支撐目標 = b3；網前回位第一步著地 = 蹬離後 b5；第二步著地（可做下一個分腿跳）= 蹬離後 b4；回到中心只受移動上限限制。
 
 ## 對應遊戲參數（量完後比對用）
 
@@ -74,7 +83,8 @@
 | a2 | splitStepBoostTimer（ProceduralCharacter.ts，第一步加速窗）、split_step animDuration | 0.45 s、0.20 s |
 | b1 | MOVE_PROFILE accel / vmax（MovementModel.ts） | sim 10 m/s²、3.8 m/s |
 | b3 | LUNGE_STANCE_TARGET（FootworkPlanner.ts） | 0.64 s |
-| b4 | NET_RECOVERY_TARGET（FootworkPlanner.ts）、LUNGE_RECOIL_TIME（MovementModel.ts） | 0.88 s、0.36 s |
+| b4 | NET_RECOVERY_TARGET（FootworkPlanner.ts）、LUNGE_RECOIL_TIME（MovementModel.ts）；N3：`netRecoveryTarget`（蹬離 → 第二步著地） | 0.88 s、0.36 s；N3 0.339 s |
+| b5 | N3：`netRecoveryFirstStep`（FootworkPlanner 推回步長度；第一輪固定 0.26 s） | N3 0.25 s |
 | c2 | jump_smash duration − contact（STROKE_TIMING） | 0.96 − 0.44 = 0.52 s |
 | d1 | StrokeTable.onset（overheadTable，StrokeCurves.ts） | −0.185 s |
 | d2 | STROKE_TIMING.fwd（swing_overhead / swing_smash / jump_smash） | 0.18 / 0.17 / 0.17 s |

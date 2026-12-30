@@ -522,10 +522,13 @@ export function planRecovery(p: {
     const stance = Math.max(0, p.stanceSoFar ?? 0);
     // the lead (racket) foot lifts when the stance reaches its target; the pelvis starts pushing
     // back (lead foot still planted) ~0.26 s before that
+    const n3 = n3NetTiming();
     const tLead = Math.min(0.5, Math.max(0.2, getLungeStanceTarget() - stance));
     leadLiftAt = tLead;
-    hold = Math.max(0, tLead - 0.26);
-    const n3 = n3NetTiming();
+    // N3: the pelvis starts back only 0.14 s before the lead foot lifts (R1: 0.26 s). With 0.26 s the pelvis
+    // pulled away from the planted lead foot so early that the foot re-planted ~0.1 s before the planned
+    // push-off (measured stance 0.47 s vs target 0.60 in R1, 0.34 s vs 0.44 s with the N3 target)
+    hold = Math.max(0, tLead - (n3 ? 0.14 : 0.26));
     // R1: push-off -> base target, floored by the travel time. N3: the targets are the match step times below
     // (b5 / b4, from the lead-foot lift), so base arrival is only the physical travel time (+8 % + 30 ms)
     const run = n3
@@ -571,8 +574,18 @@ export function planRecovery(p: {
     const rem = Math.max(0.2, total - tR);
     // N3: the second recovery step lands (split-ready) netRecoveryTarget after the lead-foot lift (match b4)
     const tL = n3 ? Math.max(tR + 0.06, tLead + getNetRecoveryTarget()) : tR - 0.05 + rem * 0.55;
-    specs.push({ foot: 'L', kind: 'chasse', land: stanceL, start: tR - 0.05, end: tL, lift: 0.06 });
-    specs.push({ foot: 'R', kind: 'settle', land: stanceR, start: tL - 0.05, end: Math.max(tL + 0.1, total), lift: 0.05 });
+    if (n3) {
+      // N3: the split-ready step lands on the way back (not at base: it comes ~0.1 s earlier than in R1 and the
+      // pelvis is still well short of base), then two settle steps bring both feet into the base stance
+      const fL = Math.min(0.85, tL / total + 0.2);
+      const tS = tL + Math.max(0.12, (total - tL) * 0.55);
+      specs.push({ foot: 'L', kind: 'chasse', land: at(fL, -0.22), start: tR - 0.05, end: tL, lift: 0.06 });
+      specs.push({ foot: 'R', kind: 'settle', land: stanceR, start: tL - 0.05, end: tS, lift: 0.05 });
+      specs.push({ foot: 'L', kind: 'settle', land: stanceL, start: tS - 0.05, end: Math.max(tS + 0.1, total), lift: 0.04 });
+    } else {
+      specs.push({ foot: 'L', kind: 'chasse', land: stanceL, start: tR - 0.05, end: tL, lift: 0.06 });
+      specs.push({ foot: 'R', kind: 'settle', land: stanceR, start: tL - 0.05, end: Math.max(tL + 0.1, total), lift: 0.05 });
+    }
   } else if (p.kind === 'rear') {
     if (df < 0.3) return null; // base must be in front
     zone = 'RECOVER_FROM_REAR';
