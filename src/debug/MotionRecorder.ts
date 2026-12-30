@@ -550,7 +550,10 @@ export class MotionRecorder {
       }
       tr.restTime = 0;
       const st = tr.start;
-      if (st) {
+      if (st && isDive) {
+        // a start that ends in a dive: the dive launch (scripted slide) is not start-up acceleration
+        this.finishStart(tr);
+      } else if (st) {
         const since = t - st.t0;
         if (Number.isFinite(aT) && aT > st.peak) {
           st.peak = aT;
@@ -559,7 +562,7 @@ export class MotionRecorder {
         }
         st.maxSpeed = Math.max(st.maxSpeed, v);
         if (st.speed50 == null && since >= 0.05) st.speed50 = v;
-        if (since > 0.35 || isDive) this.finishStart(tr);
+        if (since > 0.35) this.finishStart(tr);
       }
     }
 

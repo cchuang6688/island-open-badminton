@@ -223,7 +223,13 @@ export class BadmintonGame {
   };
   private touchAimWorld = new THREE.Vector3(0, 0, -3.9);
   private screenVec = new THREE.Vector3();
-  private pendingServe: { server: ProceduralCharacter; short: boolean; timer: number } | null = null;
+  private pendingServe: {
+    server: ProceduralCharacter;
+    short: boolean;
+    timer: number;
+    /** M1: serve target picked when the swing starts (so the racket face is known before contact) */
+    target?: { x: number; z: number };
+  } | null = null;
 
   private rafId = 0;
   private lastFrameMs = 0;
@@ -637,17 +643,48 @@ export class BadmintonGame {
   private beginServe(server: ProceduralCharacter, isShortLowServe: boolean): void {
     if (this.pendingServe) return;
     const lead = server.getLeadTimeFor('serve', false, false, true);
+    // M1: pick the target now and give the swing its racket face (rWristY / aim offsets used to snap
+    // to it on the contact frame)
+    const target = motionOn('m1') ? this.pickServeTarget(isShortLowServe) : undefined;
     server.beginStroke({
       shotType: 'serve',
       isBackhand: false,
       isJumpSmash: false,
       isUnderhand: true,
       timeToContact: lead,
+      faceContact: target ? this.solveServe(server, isShortLowServe, target).faceContact : undefined,
     });
-    this.pendingServe = { server, short: isShortLowServe, timer: lead };
+    this.pendingServe = { server, short: isShortLowServe, timer: lead, target };
   }
 
-  private executeServe(server: ProceduralCharacter, isShortLowServe: boolean): void {
+  private pickServeTarget(isShortLowServe: boolean): { x: number; z: number } {
+    const doubles = this.rules.isDoubles();
+    const box = this.rules.getServiceBox();
+    const server = this.rules.servingTeam;
+    const oppSide: TeamSide = server === 'near' ? 'far' : 'near';
+    const oppSignZ = oppSide === 'far' ? -1 : 1;
+    const rightSign = oppSide === 'far' ? -1 : 1;
+    const xSign = box === 'right' ? rightSign : -rightSign;
+    return {
+      x: xSign * (0.95 + Math.random() * 0.75),
+      z: oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65),
+    };
+  }
+
+  private solveServe(server: ProceduralCharacter, isShortLowServe: boolean, target: { x: number; z: number }) {
+    return solveShotWithRacketFace({
+      origin: server.getRacketHitOrigin(1.08),
+      actorPos: server.pos,
+      hitterTeam: server.team,
+      targetX: target.x,
+      targetZ: target.z,
+      shotType: isShortLowServe ? 'drop' : 'serve',
+      quality: 'good',
+      powerScale: this.roster.powerScale,
+    });
+  }
+
+  private executeServe(server: ProceduralCharacter, isShortLowServe: boolean, picked?: { x: number; z: number }): void {
     const doubles = this.rules.isDoubles();
     const box = this.rules.getServiceBox();
     const oppSide: TeamSide = server.team === 'near' ? 'far' : 'near';
@@ -656,8 +693,8 @@ export class BadmintonGame {
     const rightSign = oppSide === 'far' ? -1 : 1;
     const xSign = box === 'right' ? rightSign : -rightSign;
 
-    const targetX = xSign * (0.95 + Math.random() * 0.75);
-    const targetZ = oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65);
+    const targetX = picked ? picked.x : xSign * (0.95 + Math.random() * 0.75);
+    const targetZ = picked ? picked.z : oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65);
 
     const origin = server.getRacketHitOrigin(1.08);
     const { velocity: vel, faceContact } = solveShotWithRacketFace({
@@ -1088,7 +1125,7 @@ export class BadmintonGame {
         if (this.pendingServe.timer <= 0) {
           const ps = this.pendingServe;
           this.pendingServe = null;
-          this.executeServe(ps.server, ps.short);
+          this.executeServe(ps.server, ps.short, ps.target);
         }
       }
     } else if (this.phase === 'point_celebration') {
