@@ -1321,6 +1321,9 @@ export class ProceduralCharacter {
         r: foot(this.rightFoot, this.rightAnkle, this.rightSoleMarker),
       },
       racketTip: wp(this.racketTipMarker),
+      // N0 measurement only (no effect on motion): racket-head centre and racket shoulder for head-height metrics
+      racketCenter: wp(this.racketCenterMarker),
+      rShoulder: wp(this.rightShoulder),
       joints: withJoints
         ? {
             pelvis: wp(this.bodyPivot),
