@@ -43,6 +43,8 @@ import {
 import { ReplayManager } from './ReplayManager';
 import { toggleCharacterStyle } from '../characters/CharacterStyle';
 import { toggleLegacyMotion } from '../characters/MotionConfig';
+import type { MotionRecorder } from '../debug/MotionRecorder';
+import { StickFigureOverlay, StickMode } from '../debug/StickFigureOverlay';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -196,6 +198,11 @@ export class BadmintonGame {
   /** Debug (?stats&pausehit): freeze on every racket contact so frames can be inspected */
   public debugPauseOnHit = false;
   public debugFrozen = false;
+  /** M7 motion telemetry (`?stats` / `?motionlog`), stick-figure overlay (`?stick`, key B) */
+  public motionRec: MotionRecorder | null = null;
+  public stickOverlay: StickFigureOverlay | null = null;
+  /** Fixed simulation step rate used with simSpeed > 1 (`?simhz=240` for finer motion sampling); simSpeed 0 = manual stepping */
+  public simStepHz = 60;
 
   private scheduledHits = new Map<string, ScheduledHit>();
 
@@ -674,6 +681,7 @@ export class BadmintonGame {
     receivers.forEach((p) => p.triggerSplitStep(false));
 
     this.stats?.onServe();
+    this.motionRec?.onContact(server, { shotType: 'serve', swingSyncErr: server.getSwingSyncError() });
 
     this.rules.isServeShotInFlight = true;
     this.rules.rallyCount = 1;
@@ -872,6 +880,7 @@ export class BadmintonGame {
         airborneAtContact: isJumpSmash ? actor.getPelvisLift() > 0.12 : null,
       });
     }
+    this.motionRec?.onContact(actor, { shotType, isDive, swingSyncErr: isDive ? null : actor.getSwingSyncError() });
 
     const event: ShotEvent = {
       hitterId: actor.id,
@@ -927,11 +936,14 @@ export class BadmintonGame {
     const dt = Math.min(0.04, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));
     this.lastFrameMs = nowMs;
 
-    const steps = this.simSpeed > 1 ? Math.round(this.simSpeed) : 1;
+    const fixedStep = this.simSpeed > 1 || this.simStepHz !== 60;
+    const steps =
+      this.simSpeed <= 0 ? 0 : fixedStep ? Math.max(1, Math.round((this.simSpeed * this.simStepHz) / 60)) : 1;
     for (let i = 0; i < steps; i++) {
-      this.stepFrame(steps > 1 ? 1 / 60 : dt);
+      this.stepFrame(fixedStep ? 1 / this.simStepHz : dt);
     }
 
+    this.updateStickOverlay();
     this.renderer.render(this.scene, this.dynamicCam.camera);
   };
 
@@ -1251,6 +1263,8 @@ export class BadmintonGame {
       }
     }
 
+    this.motionRec?.onFrame(dt, allPlayers, isRallyLive, (p) => this.getMotionAccelLimit(p));
+
     // 4. Update Venue, Camera, and Shuttle Visuals
     this.venueManager.update(dt, this.elapsed, this.shuttlePhysics.pos);
 
@@ -1324,6 +1338,43 @@ export class BadmintonGame {
       this.uiEmitAccum = 0;
       this.emitUIState();
     }
+  }
+
+  // --- M7 motion debug (src/debug/MotionRecorder.ts, StickFigureOverlay.ts) ---
+
+  /** Create (once) the stick-figure skeleton overlay; mode 'off' still allows the B hotkey to turn it on */
+  public enableStickOverlay(mode: StickMode = 'replay', trail = true): StickFigureOverlay {
+    if (!this.stickOverlay) {
+      this.stickOverlay = new StickFigureOverlay(THREE, mode, { trail });
+      this.scene.add(this.stickOverlay.root);
+    } else {
+      this.stickOverlay.setMode(mode);
+      this.stickOverlay.showTrail = trail;
+    }
+    return this.stickOverlay;
+  }
+
+  private updateStickOverlay(): void {
+    if (!this.stickOverlay) return;
+    this.stickOverlay.update(
+      [...this.nearPlayers, ...this.farPlayers],
+      this.replay.active,
+      this.replay.active ? this.replay.playClock : this.elapsed
+    );
+  }
+
+  /** Current MoveLimits.accel for a player, as the movement integrator uses it (M7 start-up check) */
+  public getMotionAccelLimit(actor: ProceduralCharacter): number {
+    const realism = this.config.realism ?? DEFAULT_REALISM;
+    if (actor.isHumanControlled && this.phase !== 'menu' && this.config.controlMode !== 'ai_vs_ai') {
+      return getMoveLimits(actor, realism, this.roster.speedScale).accel;
+    }
+    const team = actor.team === 'near' ? this.nearPlayers : this.farPlayers;
+    const mate = team.find((p) => p !== actor);
+    const scale =
+      this.roster.speedScale *
+      this.ai.getSpeedMultiplier(this.config.difficulty, actor.team === 'near' && Boolean(mate?.isHumanControlled));
+    return getMoveLimits(actor, realism, scale).accel;
   }
 
   private updateHumanPlayer(actor: ProceduralCharacter, baseMoveSpeed: number, dt: number): void {

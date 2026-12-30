@@ -989,6 +989,84 @@ export class ProceduralCharacter {
   }
 
   /**
+   * Telemetry (M7 motion recorder / stick-figure overlay, `src/debug/`). Read-only snapshot of what the
+   * rig shows right now: every JointPose channel read back from the joints (so contact IK / leg IK /
+   * head tracking are included), the stroke clock relative to contact, pelvis + feet in world space and
+   * whether each foot is planted (locked). `withJoints` adds world positions for a skeleton overlay.
+   * Only refreshes world matrices; changes no animation state.
+   */
+  public getMotionProbe(withJoints = false) {
+    this.root.updateMatrixWorld(true);
+    const wp = (o: THREE.Object3D, lx = 0, ly = 0, lz = 0): { x: number; y: number; z: number } => {
+      const v = new THREE.Vector3(lx, ly, lz).applyMatrix4(o.matrixWorld);
+      return { x: v.x, y: v.y, z: v.z };
+    };
+    const pose: Record<string, number> = { ...(this.currentPose as unknown as Record<string, number>) };
+    const rig: Array<[string, THREE.Object3D, 'x' | 'y' | 'z']> = [
+      ['bodyPitch', this.bodyPivot, 'x'], ['bodyYaw', this.bodyPivot, 'y'], ['bodyRoll', this.bodyPivot, 'z'],
+      ['torsoPitch', this.torso, 'x'], ['torsoYaw', this.torso, 'y'], ['torsoRoll', this.torso, 'z'],
+      ['headPitch', this.headGroup, 'x'], ['headYaw', this.headGroup, 'y'],
+      ['lShX', this.leftShoulder, 'x'], ['lShY', this.leftShoulder, 'y'], ['lShZ', this.leftShoulder, 'z'],
+      ['lElX', this.leftElbow, 'x'],
+      ['rShX', this.rightShoulder, 'x'], ['rShY', this.rightShoulder, 'y'], ['rShZ', this.rightShoulder, 'z'],
+      ['rElX', this.rightElbow, 'x'], ['rElY', this.rightElbow, 'y'],
+      ['rWristX', this.rightWrist, 'x'], ['rWristY', this.rightWrist, 'y'], ['rWristZ', this.rightWrist, 'z'],
+      ['lHipX', this.leftHip, 'x'], ['lHipZ', this.leftHip, 'z'], ['lKneeX', this.leftKnee, 'x'],
+      ['lAnkleX', this.leftAnkle, 'x'], ['lAnkleZ', this.leftAnkle, 'z'],
+      ['rHipX', this.rightHip, 'x'], ['rHipZ', this.rightHip, 'z'], ['rKneeX', this.rightKnee, 'x'],
+      ['rAnkleX', this.rightAnkle, 'x'], ['rAnkleZ', this.rightAnkle, 'z'],
+    ];
+    for (const [k, o, ax] of rig) pose[k] = o.rotation[ax];
+    pose.bodyY = this.bodyPivot.position.y;
+    const planted = this.legIkBlend > 0.5;
+    const foot = (f: typeof this.leftFoot, ankle: THREE.Object3D, sole: THREE.Object3D) => ({
+      ankle: wp(ankle),
+      sole: wp(sole),
+      anchor: { x: f.worldPos.x, y: f.worldPos.y, z: f.worldPos.z },
+      stepping: f.stepping,
+      locked: planted && !f.stepping,
+    });
+    return {
+      state: this.animState as AnimState,
+      animTimer: this.animTimer,
+      tRelToContact: STROKE_TIMING[this.animState] ? this.animTimer - this.strokeContactTime : null,
+      facingYaw: this.facingYaw,
+      pose,
+      pelvis: wp(this.bodyPivot),
+      vel: { x: this.vel.x, z: this.vel.z },
+      feet: {
+        l: foot(this.leftFoot, this.leftAnkle, this.leftSoleMarker),
+        r: foot(this.rightFoot, this.rightAnkle, this.rightSoleMarker),
+      },
+      racketTip: wp(this.racketTipMarker),
+      joints: withJoints
+        ? {
+            pelvis: wp(this.bodyPivot),
+            chest: wp(this.torso, 0, 0.39, 0),
+            neck: wp(this.headGroup),
+            head: wp(this.headGroup, 0, 0.16, 0),
+            lShoulder: wp(this.leftShoulder),
+            lElbow: wp(this.leftElbow),
+            lHand: wp(this.leftElbow, 0, -0.25, 0),
+            rShoulder: wp(this.rightShoulder),
+            rElbow: wp(this.rightElbow),
+            rWrist: wp(this.rightWrist),
+            racketBase: wp(this.racketBaseMarker),
+            racketTip: wp(this.racketTipMarker),
+            lHip: wp(this.leftHip),
+            lKnee: wp(this.leftKnee),
+            lAnkle: wp(this.leftAnkle),
+            lSole: wp(this.leftSoleMarker),
+            rHip: wp(this.rightHip),
+            rKnee: wp(this.rightKnee),
+            rAnkle: wp(this.rightAnkle),
+            rSole: wp(this.rightSoleMarker),
+          }
+        : null,
+    };
+  }
+
+  /**
    * Body-height based contact heights (m). Elite contact heights are ~159% (men) / ~144% (women) of
    * stature for jump smashes (Towler & King 2023); standing overhead reach is that minus the jump.
    */
