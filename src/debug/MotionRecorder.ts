@@ -237,6 +237,8 @@ export class MotionRecorder {
   private contMaxState = '';
   private contOver = new Map<string, number>();
   private contOverFrames = 0;
+  /** Largest over-limit single-frame jumps (debug: what pops, where) */
+  private contEvents: Array<{ t: number; id: string; state: string; prev: string; ch: string; d: number; tRel: number | null; same: Record<string, number> }> = [];
   private teleports = 0;
   private anchorTravel = 0;
   private ikErrSum = 0;
@@ -321,6 +323,7 @@ export class MotionRecorder {
     this.contMaxState = '';
     this.contOver.clear();
     this.contOverFrames = 0;
+    this.contEvents = [];
     this.teleports = 0;
     this.anchorTravel = 0;
     this.ikErrSum = 0;
@@ -449,7 +452,7 @@ export class MotionRecorder {
         !NON_MOTION_STATES.has(String(probe.state)) &&
         !NON_MOTION_STATES.has(tr.prevState),
     };
-    if (sample.cont) this.recordContinuity(sample);
+    if (sample.cont) this.recordContinuity(sample, tr);
     tr.prevState = String(probe.state);
     tr.samples.push(sample);
     for (const pc of this.pending) {
@@ -481,7 +484,7 @@ export class MotionRecorder {
     return limit240 * Math.max(1, dt * 240);
   }
 
-  private recordContinuity(s: Sample): void {
+  private recordContinuity(s: Sample, tr?: PlayerTrack): void {
     this.contFrames += 1;
     const lim = this.jumpLimitFor(s.dt);
     let over = false;
@@ -499,6 +502,18 @@ export class MotionRecorder {
       if (d > lim) {
         over = true;
         this.contOver.set(`${name}@${s.state}`, (this.contOver.get(`${name}@${s.state}`) ?? 0) + 1);
+        if (tr && d > 0.3) {
+          const same: Record<string, number> = {};
+          for (let j = 0; j < this.channels.length; j++) {
+            const w2 = s.omega[j];
+            if (j !== i && Number.isFinite(w2) && Math.abs(w2) * s.dt > 0.1) same[this.channels[j]] = Number((w2 * s.dt).toFixed(3));
+          }
+          this.contEvents.push({ t: Number(s.t.toFixed(4)), id: String(tr.id), state: s.state, prev: tr.prevState, ch: name, d: Number((w * s.dt).toFixed(3)), tRel: s.tRel, same });
+          if (this.contEvents.length > 400) {
+            this.contEvents.sort((a, b) => Math.abs(b.d) - Math.abs(a.d));
+            this.contEvents.length = 200;
+          }
+        }
       }
     }
     if (over) this.contOverFrames += 1;
@@ -1029,6 +1044,7 @@ export class MotionRecorder {
         overLimitFraction: r3(this.contFrames ? this.contOverFrames / this.contFrames : null, 5),
         overLimitByChannelState: Object.fromEntries(contOver),
         teleportsExcluded: this.teleports,
+        bigJumps: [...this.contEvents].sort((a, b) => Math.abs(b.d) - Math.abs(a.d)).slice(0, 60),
       },
       followThroughInfo: {
         strokeWindowLower: r3(followFrac),

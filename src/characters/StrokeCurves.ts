@@ -905,6 +905,16 @@ export class PoseInertializer {
     this.pendingDuration = Math.max(MIN_BLEND, duration);
   }
 
+  /**
+   * Add a held additive offset (e.g. a contact-IK correction that the rig carried on top of the pose)
+   * to the inertializer's output state, so the next transition captures it and blends it out instead of
+   * dropping it in one frame. Call before update(), together with requestTransition().
+   */
+  addToOutput(k: string, dx: number): void {
+    if (!this.initialized || !(k in this.prevOut)) return;
+    this.prevOut[k] += dx;
+  }
+
   /** Current offset of one channel */
   private offsetAt(k: string, t: number): number {
     if (t >= this.dur[k]) return 0;

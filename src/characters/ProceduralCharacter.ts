@@ -144,6 +144,19 @@ const JUMP_LAND_BUFFER = 0.13;
 const GRIP_BACKHAND_ROT = 0.42;
 /** M10 contact IK: half-width of the bell around contact (s, male timing) */
 const IK10_HALF = 0.11;
+/**
+ * Post-contact release of the M10 correction, in units of IK10_HALF: a slow cos^2 release, so the
+ * correction adds (almost) no velocity to the follow-through (a symmetric bell gave follow-through
+ * peaks equal to the contact peaks on torsoRoll / rWristZ / rShZ). What is left when the stroke hands
+ * over is blended out by the M2 transition (releaseContactIKM10).
+ */
+const IK10_RELEASE = 4;
+/**
+ * Onset width in units of IK10_HALF: the correction is in place by contact but blends in over the
+ * forward swing (~-200 ms), so a correction that opposes the swing (shoulder held back on a drop)
+ * does not eat the pre-contact peak of that channel
+ */
+const IK10_ONSET = 1.8;
 /** M10 contact IK: the elbow only covers the last few cm (m) */
 const IK10_ELBOW_MAX = 0.03;
 const _ikV1 = new THREE.Vector3();
@@ -370,6 +383,9 @@ export class ProceduralCharacter {
   private lookLockPoint = new THREE.Vector3();
   /** Non-racket hand pointing at the shuttle during the overhead prep / coil */
   private pointW = 0;
+  private pointAimX = 0;
+  private pointAimZ = 0;
+  private pointAimInit = false;
 
   // M10: grip state (0 = forehand grip, 1 = backhand thumb grip), racket holder inside the hand
   private gripBlend = 0;
@@ -387,6 +403,8 @@ export class ProceduralCharacter {
     wrZ: 0,
     elX: 0,
     residual: 0,
+    /** bell weight applied on the rig last frame (0 = no correction on the rig) */
+    appliedW: 0,
   };
 
   private currentPose: JointPose;
@@ -1532,6 +1550,7 @@ export class ProceduralCharacter {
     const femaleSlow = this.palette.gender === 'F' ? 1.1 : 1.0;
     this.animState = state;
     this.strokeVariant = variant;
+    this.releaseContactIKM10();
     this.ik10.init = false;
     this.ik10.ramp = 0;
     this.animDuration = tm.duration;
@@ -1996,6 +2015,10 @@ export class ProceduralCharacter {
     );
     this.facingYaw += yawDiff * Math.min(1, dt * 13);
 
+    // M10: the contact-IK correction is held through the follow-through; once the rig stops carrying it
+    // (stroke handed over), it moves into the pose and the M2 transition blends it out
+    if (this.ik10.appliedW > 0 && !(this.strokeIkActive && STROKE_TIMING[this.animState])) this.releaseContactIKM10();
+
     // Compute upper-body & base keyframe pose & blend
     const targetPose = this.computeTargetPose(dt, horizSpeed);
     const nearContact =
@@ -2037,7 +2060,7 @@ export class ProceduralCharacter {
       if (motionOn('m10') && motionOn('m1')) {
         // M10: additive bell-weighted correction that keeps the curves' velocity profile
         this.applyContactIKM10(tRel, dt);
-        if (tRel > IK10_HALF * this.strokeCurveScale) this.strokeIkActive = false;
+        if (tRel > IK10_RELEASE * IK10_HALF * this.strokeCurveScale) this.strokeIkActive = false;
       } else {
         const w = THREE.MathUtils.clamp(1 - Math.abs(tRel) / 0.1, 0, 1);
         if (w > 0) this.applyRacketContactIK(w);
@@ -2649,20 +2672,41 @@ export class ProceduralCharacter {
       want &&
       (st === 'prep_overhead' || (st === 'run' && this.upperPrep === 'overhead' && this.upperPrepBlend > 0.3) || overheadStroke);
     this.pointW += ((pointing ? 1 : 0) - this.pointW) * (1 - Math.exp(-dt / 0.12));
-    // Let go before the left-arm pull-down (chain onset ~ -190 ms) so the kinetic chain is untouched
-    const strokeFade = overheadStroke ? 1 - THREE.MathUtils.smoothstep(tRel, -0.27 * scale, -0.2 * scale) : 1;
-    const wArm = this.pointW * strokeFade * 0.9;
+    // Let go before the left-arm pull-down (chain onset ~ -190 ms) so the kinetic chain is untouched.
+    // The fade is consumed into pointW: once released the arm stays released when the stroke hands
+    // over to run / prep (a stateless fade jumped back to full weight there: ~2.6 rad one-frame lShX pop)
+    if (overheadStroke) {
+      const strokeFade = 1 - THREE.MathUtils.smoothstep(tRel, -0.27 * scale, -0.2 * scale);
+      // at most a 100 ms release, so a reflex stroke that starts past -200 ms does not drop the arm in one frame
+      this.pointW = Math.max(Math.min(this.pointW, strokeFade), this.pointW - dt / 0.1);
+    }
+    const wArm = this.pointW * 0.9;
     if (wArm > 1e-3) {
       const d = _m5v.copy(this.lookTarget);
       this.torso.worldToLocal(d);
       d.sub(this.leftShoulder.position).normalize();
       // Arm hangs along -Y: lShZ abducts toward +X (character left), lShX raises it forward/up
-      const desX = THREE.MathUtils.clamp(Math.atan2(-d.z, -d.y), -3.05, -1.4);
-      const desZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(d.x, -0.9, 0.9)), -0.3, 1.0);
+      // Branch cut of atan2 moved opposite the usable range (centre ~-2.2 rad): a target passing over /
+      // behind the head used to wrap +-pi and the clamp then jumped -3.05 -> -1.4 in one frame
+      let ax = Math.atan2(-d.z, -d.y);
+      if (ax > 0.94) ax -= Math.PI * 2;
+      let desX = THREE.MathUtils.clamp(ax, -3.05, -1.4);
+      let desZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(d.x, -0.9, 0.9)), -0.3, 1.0);
+      // Rate-limited aim (a lob target can swing across the shoulder quickly)
+      if (this.pointAimInit) {
+        const maxStep = 10 * dt;
+        desX = this.pointAimX + THREE.MathUtils.clamp(desX - this.pointAimX, -maxStep, maxStep);
+        desZ = this.pointAimZ + THREE.MathUtils.clamp(desZ - this.pointAimZ, -maxStep, maxStep);
+      }
+      this.pointAimX = desX;
+      this.pointAimZ = desZ;
+      this.pointAimInit = true;
       const ls = this.leftShoulder.rotation;
       ls.x = THREE.MathUtils.lerp(ls.x, desX, wArm);
       ls.z = THREE.MathUtils.lerp(ls.z, desZ, wArm);
       this.leftElbow.rotation.x = THREE.MathUtils.lerp(this.leftElbow.rotation.x, -0.12, wArm);
+    } else {
+      this.pointAimInit = false;
     }
   }
 
@@ -2708,12 +2752,14 @@ export class ProceduralCharacter {
     const ik = this.ik10;
     const H = IK10_HALF * this.strokeCurveScale;
     ik.ramp = Math.min(1, ik.ramp + dt / 0.05);
-    if (tRel <= 0.004 && tRel > -H - 0.03) this.solveContactCorrectionM10(tRel);
+    if (tRel <= 0.004 && tRel > -H * IK10_ONSET - 0.03) this.solveContactCorrectionM10(tRel);
+    ik.appliedW = 0;
     if (!ik.init) return;
-    const x = THREE.MathUtils.clamp(tRel / H, -1, 1);
+    const x = THREE.MathUtils.clamp(tRel < 0 ? tRel / (H * IK10_ONSET) : tRel / (H * IK10_RELEASE), -1, 1);
     const c = Math.cos(x * Math.PI * 0.5);
     const w = c * c * ik.ramp;
     if (w < 1e-4) return;
+    ik.appliedW = w;
     this.torso.rotation.z += ik.torsoRoll * w;
     this.torso.rotation.x += ik.torsoPitch * w;
     this.rightShoulder.rotation.x += ik.shX * w;
@@ -2722,6 +2768,29 @@ export class ProceduralCharacter {
     this.rightWrist.rotation.z += ik.wrZ * w;
     this.rightElbow.rotation.x += ik.elX * w;
     this.root.updateMatrixWorld(true);
+  }
+
+  /** Move the correction the rig carried last frame into the pose (M2: blended out by a transition) */
+  private releaseContactIKM10(): void {
+    const ik = this.ik10;
+    const w = ik.appliedW;
+    ik.appliedW = 0;
+    if (!(w > 0)) return;
+    const add: Array<[keyof JointPose, number]> = [
+      ['torsoRoll', ik.torsoRoll * w],
+      ['torsoPitch', ik.torsoPitch * w],
+      ['rShX', ik.shX * w],
+      ['rShZ', ik.shZ * w],
+      ['rWristX', ik.wrX * w],
+      ['rWristZ', ik.wrZ * w],
+      ['rElX', ik.elX * w],
+    ];
+    const inz = motionOn('m2') && this.poseInzLive ? this.poseInz : null;
+    for (const [k, d] of add) {
+      this.currentPose[k] += d;
+      inz?.addToOutput(k, d);
+    }
+    if (inz) inz.requestTransition(this.chooseInertialBlend());
   }
 
   private solveContactCorrectionM10(tRel: number): void {
