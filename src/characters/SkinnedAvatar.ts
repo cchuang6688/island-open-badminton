@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { CharacterPalette } from '../types';
 import { AthleteMatOptions, createAthleteMat } from './CelMaterial';
 import { AvatarClipKey, LAYER_BONES, LayerBone, buildAvatarClips } from './AvatarClips';
+import { motionOn } from './MotionConfig';
+import { RACKET_ARM_LIMITS } from './ArmLimits';
+import { limitConeTwist, limitFlexDeviation, quatFromRotVec, quatToRotVec, swingTwist, twistAngle, wrapPi } from './SwingTwist';
 
 /**
  * Code-generated rigged athlete (THREE.Bone skeleton + SkinnedMeshes, no external asset / licence).
@@ -20,6 +23,12 @@ import { AvatarClipKey, LAYER_BONES, LayerBone, buildAvatarClips } from './Avata
  *                  to the procedural wrist, so the visible contact point and the swing trail are
  *                  unchanged and physics (getRacketHitOrigin) is untouched. Legs are pure copies of the
  *                  foot-locked IK legs, so the shoes stay planted exactly where the old feet were.
+ *                  With motion feature M4 on (MotionConfig), the correction also keeps the procedural
+ *                  arm's twist about each bone's long axis (swing-twist transfer: shoulder internal /
+ *                  external rotation on the upper arm, pronation on the forearm, shared ~50% with a
+ *                  forearm twist bone so the wrist no longer wraps like a candy wrapper) and applies
+ *                  generous joint limits (ArmLimits.ts). With M4 off the twist bone stays at identity
+ *                  (rigid with the forearm) and the legacy solve runs unchanged.
  */
 
 export interface AvatarRigRefs {
@@ -74,7 +83,9 @@ type BoneName =
   | 'thighR'
   | 'shinR'
   | 'footR'
-  | 'skirt';
+  | 'skirt'
+  /** M4: racket-forearm twist bone (child of foreR, halfway to the wrist; identity when M4 is off) */
+  | 'foreTwistR';
 
 type Influence = Array<[BoneName, number]>;
 
@@ -152,10 +163,19 @@ const _q1 = new THREE.Quaternion();
 const _q2 = new THREE.Quaternion();
 const _q3 = new THREE.Quaternion();
 const _qProc = new THREE.Quaternion();
+// M4 solver scratch
+const _m4q1 = new THREE.Quaternion();
+const _m4q2 = new THREE.Quaternion();
+const _m4q3 = new THREE.Quaternion();
+const _m4q4 = new THREE.Quaternion();
+const _m4q5 = new THREE.Quaternion();
+const _m4rv = { x: 0, y: 0, z: 0 };
 
 export class SkinnedAvatar {
   /** Debug telemetry: residual distance between skinned hand and procedural wrist (m) */
   public static stats = { frames: 0, sumHandErr: 0, maxHandErr: 0 };
+  /** Debug telemetry (M4): how often each racket-arm joint limit acted (counters only, no logging) */
+  public static m4Stats = { frames: 0, shoulder: 0, elbow: 0, wrist: 0, foreTwistCap: 0 };
 
   public readonly group = new THREE.Group();
   private readonly rig: AvatarRigRefs;
@@ -181,6 +201,20 @@ export class SkinnedAvatar {
   /** Replay override of the layer deltas (null = live mixer output) */
   private replayLayer: number[] | null = null;
 
+  // M4 racket-arm frames (bone-local), filled once after the skeleton is built
+  /** upper-arm long axis (unit, upperR local) */
+  private readonly axisUpperR = new THREE.Vector3(0, -1, 0);
+  /** forearm long axis (unit, foreR local; also the hand's twist axis) */
+  private readonly axisForeR = new THREE.Vector3(0, -1, 0);
+  /** wrist flexion axis (hand local X, orthogonalised to the forearm axis) */
+  private readonly wristFlexAxisR = new THREE.Vector3(1, 0, 0);
+  /** wrist deviation axis (hand local Z) */
+  private readonly wristDevAxisR = new THREE.Vector3(0, 0, 1);
+  /** shoulder swing-cone reference orientation (clavR local): rest arm rotated onto the cone centre */
+  private readonly shoulderRefR = new THREE.Quaternion();
+  /** last forearm twist (rad), to keep the twist branch continuous past +-180 deg */
+  private foreTwistPrev = 0;
+
   constructor(rig: AvatarRigRefs, palette: CharacterPalette) {
     this.rig = rig;
     this.palette = palette;
@@ -190,6 +224,7 @@ export class SkinnedAvatar {
     }
 
     this.buildSkeleton();
+    this.initArmFrames();
     this.buildBody();
     this.buildRigidParts();
     this.finalizeMeshes();
@@ -289,7 +324,28 @@ export class SkinnedAvatar {
     this.addBone('shinR', 'thighR', r.rightKnee.position.clone());
     this.addBone('footR', 'shinR', r.rightAnkle.position.clone());
     if (r.skirtGroup) this.addBone('skirt', 'spine', r.skirtGroup.position.clone());
+    // M4 forearm twist bone, added last so every existing skin index is unchanged. Sits on the
+    // forearm axis halfway to the wrist; skinned to the distal forearm of the racket arm only.
+    this.addBone('foreTwistR', 'foreR', r.rightWrist.position.clone().multiplyScalar(0.5));
     this.group.updateMatrixWorld(true);
+  }
+
+  /** M4: bone axes and the shoulder cone reference of the racket arm (bind pose = identity rotations) */
+  private initArmFrames(): void {
+    const L = RACKET_ARM_LIMITS;
+    const fore = this.bone('foreR').position;
+    const hand = this.bone('handR').position;
+    if (fore.lengthSq() > 1e-10) this.axisUpperR.copy(fore).normalize();
+    if (hand.lengthSq() > 1e-10) this.axisForeR.copy(hand).normalize();
+    const a = this.axisForeR;
+    const fx = new THREE.Vector3(1, 0, 0);
+    fx.addScaledVector(a, -fx.dot(a));
+    if (fx.lengthSq() < 1e-8) fx.set(0, 0, 1).addScaledVector(a, -a.z);
+    this.wristFlexAxisR.copy(fx.normalize());
+    this.wristDevAxisR.crossVectors(a, this.wristFlexAxisR).normalize();
+    const c = L.shoulder.coneCentre;
+    const centre = new THREE.Vector3(c.x, c.y, c.z).normalize();
+    this.shoulderRefR.setFromUnitVectors(this.axisUpperR, centre);
   }
 
   /** Bind-pose world (= avatar-group) position of a bone */
@@ -616,10 +672,16 @@ export class SkinnedAvatar {
         const f = ss(ys, -0.235, -0.305);
         const h = ss(ys, -0.46, -0.52) * 0.45;
         const c = ss(ys, -0.01, 0.05) * 0.35;
+        // M4: the distal racket forearm blends from the forearm bone into the forearm twist bone.
+        // The ramp starts below -0.305 where clav = upper = 0, so a vertex never has more than three
+        // influences (fore / foreTwistR / hand) and the 4-influence cap drops nothing. With M4 off the
+        // twist bone is rigid with the forearm, so the deformation equals the old fore-only weighting.
+        const t = side === 'R' ? ss(ys, -0.33, -0.47) : 0;
         return [
           [clav, c],
           [upper, (1 - f) * (1 - c)],
-          [fore, f * (1 - h)],
+          [fore, f * (1 - h) * (1 - t)],
+          ['foreTwistR', f * (1 - h) * t],
           [hand, f * h],
         ];
       };
@@ -1349,6 +1411,7 @@ export class SkinnedAvatar {
     B('upperR').quaternion.copy(r.rightShoulder.quaternion).multiply(this.layerDelta('upperR', d));
     B('foreR').quaternion.copy(r.rightElbow.quaternion).multiply(this.layerDelta('foreR', d));
     B('handR').quaternion.copy(r.rightWrist.quaternion);
+    B('foreTwistR').quaternion.identity();
 
     B('thighL').quaternion.copy(r.leftHip.quaternion);
     B('shinL').quaternion.copy(r.leftKnee.quaternion);
@@ -1367,7 +1430,12 @@ export class SkinnedAvatar {
 
     // World matrices for both the procedural rig (source) and the skeleton
     r.root.updateMatrixWorld(true);
-    this.solveRacketArm();
+    if (motionOn('m4')) {
+      this.solveRacketArmM4();
+    } else {
+      this.foreTwistPrev = 0;
+      this.solveRacketArm();
+    }
   }
 
   private solveRacketArm(): void {
@@ -1452,9 +1520,179 @@ export class SkinnedAvatar {
     st.sumHandErr += err;
     if (err > st.maxHandErr) st.maxHandErr = err;
   }
+
+  /**
+   * M4 racket-arm solve. Same two-bone IK as solveRacketArm() for the bone directions, but the twist
+   * about each bone's long axis is taken from the procedural rig instead of being whatever the
+   * minimal-rotation alignment leaves behind:
+   *
+   *   upper arm  aim at the solved elbow, then swing-twist transfer of the procedural shoulder's world
+   *              twist (internal / external rotation, rShY); shoulder cone + twist limit.
+   *   forearm    aim at the procedural wrist, keep only the elbow hinge (swing) and re-add the full
+   *              elbow-to-hand twist (pronation rElY + the procedural wrist twist rWristY), split
+   *              between foreR and the foreTwistR bone (RACKET_ARM_LIMITS.foreTwistShare).
+   *   hand       still lands exactly on the procedural wrist orientation (the racket is parented
+   *              there); relative to the twist bone it carries only flexion / deviation.
+   *
+   * Limits (ArmLimits.ts): shoulder swing cone + twist, elbow flexion (via the IK reach), wrist
+   * flexion / deviation measured in the procedural forearm frame (rWristX / rWristZ convention).
+   */
+  private solveRacketArmM4(): void {
+    const r = this.rig;
+    const L = RACKET_ARM_LIMITS;
+    const upper = this.bone('upperR');
+    const fore = this.bone('foreR');
+    const twistBone = this.bone('foreTwistR');
+    const hand = this.bone('handR');
+    const axU = this.axisUpperR;
+    const axF = this.axisForeR;
+
+    const Sp = new THREE.Vector3().setFromMatrixPosition(r.rightShoulder.matrixWorld);
+    const Ep = new THREE.Vector3().setFromMatrixPosition(r.rightElbow.matrixWorld);
+    const W = new THREE.Vector3().setFromMatrixPosition(r.rightWrist.matrixWorld);
+    const a = Sp.distanceTo(Ep);
+    const b = Ep.distanceTo(W);
+    let S = new THREE.Vector3().setFromMatrixPosition(upper.matrixWorld);
+    // Clavicle reach correction (as in solveRacketArm)
+    const reach = a + b;
+    const k = ss(S.distanceTo(W), reach - 0.04, reach - 0.002);
+    if (k > 0) {
+      const clav = this.bone('clavR');
+      const C = new THREE.Vector3().setFromMatrixPosition(clav.matrixWorld);
+      const fromC = new THREE.Vector3().subVectors(S, C).normalize();
+      const toC = new THREE.Vector3().subVectors(Sp, C).normalize();
+      const rotC = new THREE.Quaternion().setFromUnitVectors(fromC, toC);
+      rotC.slerp(new THREE.Quaternion(), 1 - k);
+      const clavWorld = clav.getWorldQuaternion(new THREE.Quaternion());
+      const parentC = clav.parent!.getWorldQuaternion(new THREE.Quaternion());
+      clav.quaternion.copy(parentC.invert().multiply(rotC.multiply(clavWorld)));
+      clav.updateMatrixWorld(true);
+      S = new THREE.Vector3().setFromMatrixPosition(upper.matrixWorld);
+    }
+    const pole = new THREE.Vector3().subVectors(Ep, Sp);
+
+    const toW = new THREE.Vector3().subVectors(W, S);
+    const dRaw = toW.length();
+    if (dRaw < 1e-5) return;
+    const dir = toW.divideScalar(dRaw);
+    // Elbow flexion limit through the reach: flex = pi - interior angle, |SW|^2 = a^2 + b^2 + 2ab cos(flex)
+    const dFlexMax = Math.sqrt(Math.max(0, a * a + b * b + 2 * a * b * Math.cos(L.elbow.flexMax)));
+    const dFlexMin = Math.sqrt(Math.max(0, a * a + b * b + 2 * a * b * Math.cos(L.elbow.flexMin)));
+    const dLo = Math.max(Math.abs(a - b) + 1e-4, dFlexMax);
+    const dHi = Math.max(dLo, Math.min(a + b - 1e-4, dFlexMin));
+    const dist = THREE.MathUtils.clamp(dRaw, dLo, dHi);
+    pole.addScaledVector(dir, -pole.dot(dir));
+    if (pole.lengthSq() < 1e-10) {
+      pole.set(0, 0, 1).applyQuaternion(upper.getWorldQuaternion(_m4q1));
+      pole.addScaledVector(dir, -pole.dot(dir));
+    }
+    pole.normalize();
+    const x = (a * a - b * b + dist * dist) / (2 * dist);
+    const h = Math.sqrt(Math.max(0, a * a - x * x));
+    const Enew = new THREE.Vector3().copy(S).addScaledVector(dir, x).addScaledVector(pole, h);
+
+    // ---- Upper arm: aim, then transfer the procedural twist about the bone axis
+    const Ecur = new THREE.Vector3().setFromMatrixPosition(fore.matrixWorld);
+    const from = new THREE.Vector3().subVectors(Ecur, S).normalize();
+    const to = new THREE.Vector3().subVectors(Enew, S).normalize();
+    const upperAim = _m4q1.setFromUnitVectors(from, to).multiply(upper.getWorldQuaternion(_m4q2));
+    const procShoulder = r.rightShoulder.getWorldQuaternion(_m4q2);
+    // delta = aim^-1 * proc: rotation (in the bone frame) from the aimed arm to the procedural arm;
+    // both point (nearly) the same way, so its twist about the bone axis is the lost roll
+    const deltaU = _m4q3.copy(upperAim).invert().multiply(procShoulder);
+    upperAim.multiply(_m4q4.setFromAxisAngle(axU, twistAngle(deltaU, axU)));
+    const upperLocal = _m4q3.copy(upper.parent!.getWorldQuaternion(_m4q2)).invert().multiply(upperAim);
+    const m4 = SkinnedAvatar.m4Stats;
+    m4.frames += 1;
+    const shoulderClamped = limitConeTwist(
+      upperLocal,
+      upperLocal,
+      this.shoulderRefR,
+      axU,
+      L.shoulder.coneHalfAngle,
+      L.shoulder.twistMin,
+      L.shoulder.twistMax
+    );
+    if (shoulderClamped) m4.shoulder += 1;
+    upper.quaternion.copy(upperLocal);
+    upper.updateMatrixWorld(true);
+
+    // ---- Forearm: aim at the wrist, keep the elbow hinge (swing) only
+    const Enow = new THREE.Vector3().setFromMatrixPosition(fore.matrixWorld);
+    const Hcur = new THREE.Vector3().setFromMatrixPosition(hand.matrixWorld);
+    const from2 = new THREE.Vector3().subVectors(Hcur, Enow).normalize();
+    const to2 = new THREE.Vector3().subVectors(W, Enow).normalize();
+    const foreAim = _m4q1.setFromUnitVectors(from2, to2).multiply(fore.getWorldQuaternion(_m4q2));
+    const upperW = upper.getWorldQuaternion(new THREE.Quaternion());
+    const hinge = _m4q3.copy(upperW).invert().multiply(foreAim); // forearm local (upper frame)
+    swingTwist(hinge, axF, hinge, null);
+    // explicit elbow flexion clamp (the reach clamp covers the IK; this covers a cone-clamped shoulder)
+    quatToRotVec(hinge, _m4rv);
+    const flex = Math.sqrt(_m4rv.x * _m4rv.x + _m4rv.y * _m4rv.y + _m4rv.z * _m4rv.z);
+    if (flex > L.elbow.flexMax && flex > 1e-9) {
+      m4.elbow += 1;
+      const kf = L.elbow.flexMax / flex;
+      quatFromRotVec(hinge, _m4rv.x * kf, _m4rv.y * kf, _m4rv.z * kf);
+    }
+    const foreSwingW = new THREE.Quaternion().copy(upperW).multiply(hinge); // world, hinge only
+
+    // Procedural forearm twist (pronation) -> anatomical wrist frame for the wrist limit
+    const procElbow = r.rightElbow.getWorldQuaternion(_m4q1);
+    const twE = twistAngle(_m4q2.copy(foreSwingW).invert().multiply(procElbow), axF);
+    const radiusW = _m4q4.copy(foreSwingW).multiply(_m4q5.setFromAxisAngle(axF, twE));
+    const handTarget = r.rightWrist.getWorldQuaternion(new THREE.Quaternion());
+    const wristLocal = _m4q2.copy(radiusW).invert().multiply(handTarget);
+    if (
+      limitFlexDeviation(
+        wristLocal,
+        wristLocal,
+        axF,
+        this.wristFlexAxisR,
+        this.wristDevAxisR,
+        L.wrist.flexMin,
+        L.wrist.flexMax,
+        L.wrist.devMin,
+        L.wrist.devMax
+      )
+    ) {
+      m4.wrist += 1;
+      handTarget.copy(radiusW).multiply(wristLocal);
+    }
+
+    // Full elbow-to-hand twist, distributed over forearm + twist bone; the hand keeps only the swing
+    let twT = twistAngle(_m4q1.copy(foreSwingW).invert().multiply(handTarget), axF);
+    // Near +-180 deg follow the previous frame's branch so the forearm does not flip sides; elsewhere
+    // use the shortest twist so a stale value (new point, replay seek) can never lock in a wrong branch
+    if (Math.abs(twT) > 0.75 * Math.PI) {
+      const cont = this.foreTwistPrev + wrapPi(twT - this.foreTwistPrev);
+      if (Math.abs(cont) <= L.foreTwistMax) twT = cont;
+    }
+    if (Math.abs(twT) > L.foreTwistMax) {
+      m4.foreTwistCap += 1;
+      twT = THREE.MathUtils.clamp(twT, -L.foreTwistMax, L.foreTwistMax);
+    }
+    this.foreTwistPrev = twT;
+    const share = L.foreTwistShare;
+    fore.quaternion.copy(hinge).multiply(_m4q1.setFromAxisAngle(axF, twT * (1 - share)));
+    twistBone.quaternion.setFromAxisAngle(axF, twT * share);
+    fore.updateMatrixWorld(true);
+
+    // Hand: match the (limited) procedural wrist orientation
+    const foreW = fore.getWorldQuaternion(_m4q1);
+    hand.quaternion.copy(foreW.invert().multiply(handTarget));
+    hand.updateMatrixWorld(true);
+
+    const Hfinal = new THREE.Vector3().setFromMatrixPosition(hand.matrixWorld);
+    const err = Hfinal.distanceTo(W);
+    const st = SkinnedAvatar.stats;
+    st.frames += 1;
+    st.sumHandErr += err;
+    if (err > st.maxHandErr) st.maxHandErr = err;
+  }
 }
 
 // Telemetry hook for headless verification (`?stats`): hand-vs-procedural-wrist residuals
 if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('stats')) {
   (window as unknown as { __avatarStats: typeof SkinnedAvatar.stats }).__avatarStats = SkinnedAvatar.stats;
+  (window as unknown as { __avatarM4Stats: typeof SkinnedAvatar.m4Stats }).__avatarM4Stats = SkinnedAvatar.m4Stats;
 }
