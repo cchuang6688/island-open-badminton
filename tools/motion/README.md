@@ -1,4 +1,4 @@
-# Motion measurement (M7)
+# Motion measurement (M7, round-2 N0)
 
 Tools for checking the motion model against `motion-model-plan.md` section 8.
 
@@ -25,7 +25,7 @@ Console (`?stats` or `?motionlog`):
 
 ```js
 __island.motion.summary()          // per stroke kind: peaks, chain order, shoulder IR, jumps, follow-through, sync; run + feet; checks
-__island.motion.summary({ chain: ['bodyYaw', 'torsoYaw', 'rElY', 'rShY', 'rWristX'] })
+__island.motion.summary({ chain: ['bodyYaw', 'torsoYaw', 'rShY', 'rElY', 'rWristX'], wristAfter: null }) // round-1 order
 __island.motion.exportCSV()        // CSV of contact +-0.3 s windows (all kinds), also downloads it
 __island.motion.exportCSV('swing_smash', { download: false })
 __island.motion.compact()          // one line
@@ -37,7 +37,8 @@ Every summary carries the current motion flags (`flags`, `legacy`), so legacy an
 Contact time is the instant the stroke animation passes its contact phase; angular velocities are
 finite differences of the pose read back from the rig (after contact IK, leg IK and head tracking).
 The 0.15 rad single-frame jump limit is defined at 240 Hz and is scaled up for coarser recordings, so
-measure with `simhz=240`.
+measure with `simhz=240`. Since N0 it is info only; the pass/fail joint checks use per-joint angular-velocity
+limits (see "Round 2 (N0)" below).
 
 ## Headless runner
 
@@ -60,6 +61,10 @@ node tools/motion/run-headless.mjs \
   Chrome profile and prints both columns.
 - `--sync-baseline MS`: mean |swing sync error| the main run must not exceed (+ `--sync-tol`, default
   0.5 ms). Without it the compare run is the baseline.
+- `--enforce n2,n4` / `flags` / `all`: rows tagged `[N1]`..`[N7]` (round-2 targets, motion-plan-r2 section 4)
+  count as PASS/FAIL only when enforced; otherwise they print as `(PASS)` / `(FAIL)` and do not set the exit
+  code. `flags` = the items whose `?motion` flag is on in that run (n1-n4; n5-n7 have no flag yet).
+  `(info)` rows are never enforced.
 - Prints the full JSON report on stdout, then a PASS/FAIL table (stderr carries progress).
   Exit code 0 = no FAIL, 1 = at least one FAIL, 2 = runner error.
 - Run as root (containers) adds `--no-sandbox` automatically; `--chrome-arg ARG` passes extra flags.
@@ -88,15 +93,43 @@ locomotion and continuity; hit-stop frames are not simulated and are never recor
 | Start-up accel | from rest (< 0.25 m/s for >= 50 ms) to >= 1 m/s: peak tangential pelvis acceleration over >= 1/120 s within 0.35 s, / `MoveLimits.accel` at that frame (split-step boost included); p95 <= 1.05 | starts that begin in a dive, and the dive frames of a start that ends in one (the scripted dive launch). Pelvis horizontal position = the root position (`bodyPivot` has no x/z offset), so this is body acceleration |
 | Planted-foot slide | while a foot is `locked`, horizontal travel of its ankle joint, per metre of pelvis travel (<= 2 cm/m) and per plant (<= 3 cm) | `locked` = the leg IK really pinned the foot this frame (`footIkSolved`: not airborne / diving / celebrating, where the IK is skipped while `legIkBlend` is still > 0.5), `legIkBlend > 0.5`, not stepping and not `dragging` (M3 lunge rear-foot drag, a deliberate slide; its travel is reported as `footSlide.dragM` / `dragPerMeter`). `anchorDriftM` = anchor moves while locked (tether), `meanIkErrM` = mean ankle-to-anchor distance |
 
-Criteria summary (section 8): no JS errors; overhead strokes peak in the order pelvis (bodyYaw) -> torso
-(torsoYaw) -> shoulder IR (rShY) -> forearm (rElY) -> wrist (rWristX) in >= 80% of strokes (the coordinator
-runs use `--chain bodyYaw,torsoYaw,rElY,rShY`); median shoulder IR peak 25-35 rad/s within +-10 ms of
-contact; follow-through peaks below the contact-window peaks in >= 90% of strokes; no single-frame joint jump
-> 0.15 rad; swing sync error not worse than the baseline; median detrended per-step pelvis speed range >= 5%;
-p95 start-up peak acceleration <= 1.05 x `MoveLimits.accel`; planted-foot (ankle) slide <= 2 cm per metre
-travelled and <= 3 cm per plant; rallies happen.
-The report also lists the trunk-to-arm order (pelvis <= torso <= every arm channel), which matches the
-published clear data better (forearm pronation peaks ~15 ms before contact, before shoulder IR).
+Criteria summary (section 8, as changed by round-2 N0): no JS errors; overhead strokes peak in the design
+order pelvis (bodyYaw) -> torso (torsoYaw) -> forearm pronation (rElY) -> shoulder IR (rShY), with wrist
+flexion (rWristX) not before pronation, in >= 95% of strokes; median shoulder IR peak 25-35 rad/s within
++-10 ms of contact; follow-through peaks below the contact-window peaks in >= 90% of strokes; racket arm,
+racket elbow and trunk within their per-joint angular-velocity limits; swing sync error not worse than the
+baseline; median detrended per-step pelvis speed range >= 5%; p95 start-up peak acceleration <= 1.05 x
+`MoveLimits.accel`; planted-foot (ankle) slide <= 2 cm per metre travelled and <= 3 cm per plant; rallies
+happen. The round-1 tool order (`...rShY>rElY>rWristX`, always ~0 % because it contradicts the StrokeCurves
+design) and the trunk-to-arm order are reported as info.
+
+### Round 2 (N0): per-joint limits and new metrics
+
+Plan: `motion-plan-r2/motion-model-plan-r2.md` sections 2-4. JSON: `main.motion.n0` (details) and
+`main.motion.checks` (one entry per table row; `item` = the round-2 item that owns a target).
+
+| Metric (JSON) | Definition | Target (owner) |
+|---|---|---|
+| per-joint velocity (`n0.jointVelocity`) | every live frame (same exclusions as the 0.15 rad jump), \|omega\| per channel vs a limit in rad/s, i.e. limit x dt per frame (at 240 Hz: 70 -> 0.29, 45 -> 0.19, 35 -> 0.15, 30 -> 0.125, 25 -> 0.104, 15 -> 0.0625 rad): racket elbow extension `rElX` 70, shoulder `rShY` (IR) 45, `rShX`/`rShZ` 45 (not in the plan: shoulder value), pronation `rElY` 30, wrist 35, torso and pelvis (`torso*`, `body*`) 15, legs, non-racket arm and head 25. 0.1 % tolerance (the rig clamps some channels at exactly 25 / 45 rad/s). `overLimitByChannelState` = frames per channel@state | racket arm / elbow / trunk = 0 (base); legs @run = 0 (N4); non-racket arm = 0 (N6) |
+| kink acceleration (`n0.kinkAccel`) | legs and non-racket arm: \|omega(t) - omega(t - dt)\| / dt on consecutive valid frames; limit 2500 rad/s^2 (= 10.4 rad/s velocity step in one 240 Hz frame). Chosen from the round-1 MS baseline: legs p99 2.1k / p99.9 5.8k, arm p99 0.55k / p99.9 4.2k with a flat arm histogram 1.5k-3k (a separate kink population); human knee/hip peaks in cutting ~1-2k. `distribution` lists quantiles and the share above 1k..10k | legs @run = 0 (N4) |
+| pelvis speed at contact (`kinds.*.arrive`, `n0.arrive`) | horizontal pelvis speed on the frame nearest contact; median and share > 0.3 m/s | overhead share >= 40 %; lunge median 0.3-1.0 m/s (N2) |
+| still before contact | time the pelvis stayed < 0.2 m/s right before contact (looked back <= 1.0 s; same rule as `motion-plan-r2/scripts/arrive.py`); share >= 290 ms | overhead <= 10 % (N2) |
+| lunge foot-down -> contact | `swing_net_touch` / `swing_underhand_lunge`: last racket-side (front) foot touchdown (`rLocked` 0 -> 1) in [-600, +150] ms -> contact | median 70-130 ms (N2) |
+| post-contact freeze | longest run of consecutive frames in (0, +600] ms where no body channel changes by >= 1e-4 rad (head excluded: it tracks the shuttle) and the pelvis moves < 0.1 mm; count of strokes >= 100 ms. `lowerFreeze*` = legs + pelvis only (info) | count = 0 (N2) |
+| pelvis re-acceleration | after contact: first frame where the speed is 0.2 m/s above its minimum since contact; onset = last frame within 0.05 m/s of that minimum; `reaccelNoneWithin600ms` counts strokes without one | overhead median 120-200 ms (N2) |
+| dive share (`n0.diveShare`) | dive contacts / all recorded contacts | <= 3 % singles (N1) |
+| overhead racket drop | overhead kinds: first frame after contact with the racket-head centre below the racket-shoulder joint; not within +600 ms = censored at 600 | median 110-160 ms (N3) |
+| lunge support (`run.lungeStanceS`) | front-foot plant -> push-off (unchanged definition) | median 354-480 ms = video 417 +-15 % (N3) |
+| split-step -> first step (`n0.splitToFirstStep`) | landing = the first foot planted again after the split-step hop lifted both feet (asymmetric landing, loaded foot first); first step = the next foot lift-off within 1 s. `fromBothFeetDownMedianMs` = from the second foot (info) | median 110-160 ms (N3) |
+| ready racket head (`n0.readyRacketHead`) | live `idle` + `split_step` time with racket-head centre >= racket shoulder - 0.25 m | >= 80 % (N5) |
+| overhead IR CV (`n0.overheadIrCv`) | `swing_overhead` shoulder-IR swing peak std / mean (`robustCv` = 1.4826 MAD / median, info) | 5-10 % (N7) |
+
+Post-contact metrics need +600 ms of samples, so strokes in the last 0.6 s of a run have none (`postN`).
+The probe (`getMotionProbe`) carries `racketCenter` and `rShoulder` for these metrics; this adds no motion.
+
+`check-footwork.mjs` compiles with `node_modules/.bin/tsc` (no global `tsc` needed) and checks lunge stance and
+net recovery against `M6TimingParams` (`lungeStanceTarget`, `netRecoveryTarget`) +-15 % instead of the lab
+0.6-0.7 s / 0.8-1.0 s.
 
 ## Motion matching (M8)
 

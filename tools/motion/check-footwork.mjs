@@ -3,7 +3,7 @@
  * M3 footwork check (no browser, no node_modules).
  *
  * Compiles the pure footwork modules (FootworkProfile, FootworkPlanner, MovementModel, MotionConfig)
- * with the global `tsc` into a temp dir, maps the `three` import to a tiny Vector3/MathUtils shim
+ * with the repo's own `node_modules/.bin/tsc` (falls back to a global `tsc`) into a temp dir, maps the `three` import to a tiny Vector3/MathUtils shim
  * (only the handful of methods the planner uses), then plans real patterns and measures the pelvis:
  *   - FH rear 2.6 m (pattern time 1.05 s, plus a roomier budget) vs the legacy smoothstep
  *   - FH rear after a split step (loaded-foot first push) and re-planned while moving
@@ -13,7 +13,7 @@
  *   node tools/motion/check-footwork.mjs
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -29,9 +29,12 @@ const srcs = [
   'src/characters/MotionConfig.ts',
   'src/engine/MovementModel.ts',
 ].map((f) => join(repo, f));
+// N0: use the repo's TypeScript (a clean environment has no global tsc)
+const localTsc = join(repo, 'node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc');
+const tscBin = existsSync(localTsc) ? localTsc : 'tsc';
 try {
   execFileSync(
-    'tsc',
+    tscBin,
     ['--outDir', out, '--rootDir', join(repo, 'src'), '--module', 'esnext', '--target', 'es2022', '--skipLibCheck', ...srcs],
     { stdio: 'pipe' }
   );
@@ -78,6 +81,13 @@ const imp = (p) => import(pathToFileURL(join(out, p)).href);
 const MC = await imp('characters/MotionConfig.js');
 const FP = await imp('characters/FootworkPlanner.js');
 const MM = await imp('engine/MovementModel.js');
+// N0: lunge stance / net recovery are checked against the app's own M6 timing targets (+-15 %), which come from
+// CC's match-video measurements, instead of the hard-coded lab values (0.6-0.7 s / 0.8-1.0 s)
+const M6 = (await imp('characters/M6TimingParams.js')).M6_TIMING_PARAMS;
+const TOL = 0.15;
+const band = (target) => [target * (1 - TOL), target * (1 + TOL)];
+const [stanceLo, stanceHi] = band(M6.lungeStanceTarget);
+const [recLo, recHi] = band(M6.netRecoveryTarget);
 const { Vector3 } = await import(pathToFileURL(join(out, 'three-shim.js')).href);
 
 const LIM = MM.MOVE_PROFILE.sim; // vmax 3.8, accel 10, decel 15
@@ -316,8 +326,8 @@ for (const [label, oppT] of [['hop (opp. reply in 0.6 s)', 0.6], ['drag (0.9 s)'
   const recovery = pR.totalTime - pR.hold;
   console.log(`    rear foot: ${pR.rearFoot}; hold ${f2(pR.hold)} s; lead foot lifts at +${f2(pR.leadLiftAt)} s -> lunge stance ${f2(stance)} s; ` +
     `push-off -> base ${f2(recovery)} s; strike -> base ${f2(stanceSoFar + pR.totalTime)} s`);
-  check(`B2 ${pR.rearFoot}: lunge stance 0.6-0.7 s`, stance >= 0.6 && stance <= 0.7, `${f2(stance)} s`);
-  check(`B2 ${pR.rearFoot}: recovery ~0.9 s (0.8-1.0)`, recovery >= 0.8 && recovery <= 1.0, `${f2(recovery)} s`);
+  check(`B2 ${pR.rearFoot}: lunge stance ${f2(stanceLo)}-${f2(stanceHi)} s (M6 target ${f2(M6.lungeStanceTarget)} +-15%)`, stance >= stanceLo && stance <= stanceHi, `${f2(stance)} s`);
+  check(`B2 ${pR.rearFoot}: recovery ${f2(recLo)}-${f2(recHi)} s (M6 target ${f2(M6.netRecoveryTarget)} +-15%)`, recovery >= recLo && recovery <= recHi, `${f2(recovery)} s`);
   check(`B2 ${pR.rearFoot}: start-up accel <= accel`, trR.startA <= LIM.accel + 1e-6, `${f2(trR.startA)}`);
   check(`B2 ${pR.rearFoot}: speed-up/braking within limits`, trR.aMax <= LIM.accel + 0.05 && trR.dMax <= LIM.decel + 0.05, `${f2(trR.aMax)}/${f2(trR.dMax)}`);
   // lunge tether 1.18 m while the stroke animation lasts (until contact + 0.32 s = recovery clock 0.16 s)

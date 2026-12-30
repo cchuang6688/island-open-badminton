@@ -13,7 +13,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const DEFAULT_CHAIN = ['bodyYaw', 'torsoYaw', 'rShY', 'rElY', 'rWristX'];
+// N0: design order of StrokeCurves (pelvis > torso > forearm pronation > shoulder IR); wrist flexion is only
+// checked as "not earlier than pronation" (--wrist-after, default rElY). Round-1 default: bodyYaw,torsoYaw,rShY,rElY,rWristX
+const DEFAULT_CHAIN = ['bodyYaw', 'torsoYaw', 'rElY', 'rShY'];
+const DEFAULT_WRIST_AFTER = 'rElY';
+// Criterion rows owned by a later round-2 item (motion-plan-r2 section 4)
+const ITEMS = ['n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7'];
 
 // ------------------------------------------------------------------ arguments
 
@@ -33,6 +38,8 @@ function parseArgs(argv) {
     syncBaseline: null,
     syncTol: 0.5,
     chain: DEFAULT_CHAIN,
+    wristAfter: DEFAULT_WRIST_AFTER,
+    enforce: '',
     csv: '',
     json: '',
     extra: '',
@@ -64,6 +71,8 @@ function parseArgs(argv) {
       case '--sync-baseline': opts.syncBaseline = Number(need(i)); i++; break;
       case '--sync-tol': opts.syncTol = Number(need(i)); i++; break;
       case '--chain': opts.chain = need(i).split(',').map((s) => s.trim()).filter(Boolean); i++; break;
+      case '--wrist-after': opts.wristAfter = need(i) === 'none' ? null : need(i); i++; break;
+      case '--enforce': opts.enforce = need(i); i++; break;
       case '--csv': opts.csv = need(i); i++; break;
       case '--json': opts.json = need(i); i++; break;
       case '--extra': opts.extra = need(i); i++; break;
@@ -94,6 +103,10 @@ const USAGE = `usage: node tools/motion/run-headless.mjs --chrome <path> --url <
   --sync-baseline MS   mean |swing sync error| (ms) the main run must not exceed (+ --sync-tol, default 0.5);
                        without it the --compare run is the baseline
   --chain a,b,c        kinetic chain order to test (default ${DEFAULT_CHAIN.join(',')})
+  --wrist-after CH     rWristX must not peak before CH (default ${DEFAULT_WRIST_AFTER}; none = off)
+  --enforce LIST       round-2 item rows (n1..n7) that count as PASS/FAIL (exit code); the others are shown
+                       as info. LIST: comma list (n2,n4), 'flags' (items whose ?motion flag is on in the run;
+                       n5-n7 have no flag), 'all', or '' (default: base rows only)
   --csv PATH           write the stroke-window CSV (compare run: PATH with .compare before the extension)
   --json PATH          write the full JSON report
   --extra "a=1&b"      extra URL query parameters
@@ -384,7 +397,7 @@ async function runOnce(label, url, opts) {
     }
     await sleep(200);
 
-    const summaryOpts = JSON.stringify({ chain: opts.chain });
+    const summaryOpts = JSON.stringify({ chain: opts.chain, wristAfter: opts.wristAfter });
     const data = await evaluate(`(() => {
       const I = window.__island;
       const st = I.stats;
@@ -447,41 +460,78 @@ async function runOnce(label, url, opts) {
 
 // ------------------------------------------------------------------ criteria
 
+function enforcedItems(run, opts) {
+  const spec = String(opts.enforce || '').toLowerCase().trim();
+  if (!spec) return new Set();
+  if (spec === 'all') return new Set(ITEMS);
+  if (spec === 'flags') {
+    const f = run.flags ?? run.motion?.flags ?? {};
+    return new Set(ITEMS.filter((k) => f[k] === true));
+  }
+  return new Set(spec.split(',').map((x) => x.trim()).filter(Boolean));
+}
+
 function evaluateCriteria(run, baselineSyncMs, opts) {
   const c = run.motion?.checks ?? {};
   const v = (x) => (x == null ? null : x);
-  const res = (pass) => (pass == null ? 'N/A' : pass ? 'PASS' : 'FAIL');
+  const enforced = enforcedItems(run, opts);
   const syncMs = run.stats?.swingSyncErr?.meanAbsMs ?? c.swingSyncMeanAbsMs?.value ?? null;
   const rows = [];
-  rows.push({ name: 'No JS errors / exceptions', value: run.errors.length, pass: run.errors.length === 0 });
-  rows.push({ name: `Peak order ${opts.chain.join('>')} (overhead)`, value: v(c.chainOrder?.value), pass: c.chainOrder?.pass ?? null });
+  // item: null = base row (always PASS/FAIL); 'info' = never enforced; 'nX' = enforced only with --enforce
+  const add = (name, value, pass, item = null) => rows.push({ name: item && item !== 'info' ? `[${item.toUpperCase()}] ${name}` : item === 'info' ? `(info) ${name}` : name, value, pass, item });
+  const fromCheck = (name, key, item) => add(name, v(c[key]?.value), c[key]?.pass ?? null, item ?? c[key]?.item ?? null);
+  add('No JS errors / exceptions', run.errors.length, run.errors.length === 0);
+  const wrist = opts.wristAfter && !opts.chain.includes('rWristX') ? ` (wrist not before ${opts.wristAfter})` : '';
+  add(`Peak order ${opts.chain.join('>')}${wrist} >= 95% (overhead)`, v(c.chainOrder?.value), c.chainOrder?.pass ?? null);
+  add('Round-1 tool order bodyYaw>torsoYaw>rShY>rElY>rWristX', v(c.chainOrderLegacy?.value), null, 'info');
   const irPass = c.shoulderIRPeak?.pass == null || c.shoulderIRTimeMs?.pass == null ? null : c.shoulderIRPeak.pass && c.shoulderIRTimeMs.pass;
-  rows.push({
-    name: 'Shoulder IR 25-35 rad/s within +-10 ms',
-    value: c.shoulderIRPeak?.value == null ? null : `${c.shoulderIRPeak.value} @ ${c.shoulderIRTimeMs?.value ?? '-'} ms`,
-    pass: irPass,
-  });
-  rows.push({ name: 'Follow-through peaks < contact peaks', value: v(c.followThroughLower?.value), pass: c.followThroughLower?.pass ?? null });
-  rows.push({ name: 'No single-frame joint jump > 0.15 rad (stroke windows)', value: v(c.maxFrameJump?.value), pass: c.maxFrameJump?.pass ?? null });
-  rows.push({ name: 'No single-frame joint jump > 0.15 rad (all live frames)', value: v(c.continuityAll?.value), pass: c.continuityAll?.pass ?? null });
-  rows.push({
-    name: `Swing sync |err| <= baseline${baselineSyncMs == null ? '' : ` (${baselineSyncMs.toFixed(2)} ms)`}`,
-    value: syncMs == null ? null : Number(syncMs.toFixed(2)),
-    pass: syncMs == null || baselineSyncMs == null ? null : syncMs <= baselineSyncMs + opts.syncTol,
-  });
-  rows.push({ name: 'Pelvis per-step speed fluctuation present', value: v(c.pelvisStepFluctuation?.value), pass: c.pelvisStepFluctuation?.pass ?? null });
-  rows.push({ name: 'Start-up accel <= MoveLimits.accel (p95 ratio)', value: v(c.startAccel?.value), pass: c.startAccel?.pass ?? null });
-  rows.push({ name: 'Planted-foot slide ~0 (m per m travelled)', value: v(c.footSlide?.value), pass: c.footSlide?.pass ?? null });
+  add('Shoulder IR 25-35 rad/s within +-10 ms', c.shoulderIRPeak?.value == null ? null : `${c.shoulderIRPeak.value} @ ${c.shoulderIRTimeMs?.value ?? '-'} ms`, irPass);
+  add('Follow-through peaks < contact peaks', v(c.followThroughLower?.value), c.followThroughLower?.pass ?? null);
+  fromCheck('Racket arm within per-joint limits (over frames)', 'racketArmVel');
+  fromCheck('Racket elbow rElX <= 70 rad/s (over frames)', 'racketElbowVel');
+  fromCheck('Torso / pelvis <= 15 rad/s (over frames)', 'trunkVel');
+  add('Single-frame joint jump <= 0.15 rad (stroke windows)', v(c.maxFrameJump?.value), c.maxFrameJump?.pass ?? null, 'info');
+  add('Single-frame joint jump <= 0.15 rad (all live frames)', v(c.continuityAll?.value), c.continuityAll?.pass ?? null, 'info');
+  add(
+    `Swing sync |err| <= baseline${baselineSyncMs == null ? '' : ` (${baselineSyncMs.toFixed(2)} ms)`}`,
+    syncMs == null ? null : Number(syncMs.toFixed(2)),
+    syncMs == null || baselineSyncMs == null ? null : syncMs <= baselineSyncMs + opts.syncTol
+  );
+  add('Pelvis per-step speed fluctuation present', v(c.pelvisStepFluctuation?.value), c.pelvisStepFluctuation?.pass ?? null);
+  add('Start-up accel <= MoveLimits.accel (p95 ratio)', v(c.startAccel?.value), c.startAccel?.pass ?? null);
+  add('Planted-foot slide ~0 (m per m travelled)', v(c.footSlide?.value), c.footSlide?.pass ?? null);
   const st = run.stats;
   const rallies = st?.rallies ?? null;
   const shots = st?.shots ?? null;
-  rows.push({
-    name: 'Rallies happen (points / shots / longest rally)',
-    value: st ? `${rallies} / ${shots} / ${st.longestRallyShots ?? '-'}` : null,
+  add(
+    'Rallies happen (points / shots / longest rally)',
+    st ? `${rallies} / ${shots} / ${st.longestRallyShots ?? '-'}` : null,
     // a point every ~100 shots at most: a run with only one endless rally still plays, but report it
-    pass: st ? shots >= 10 && (rallies >= 1 || (st.rallyInProgressShots ?? 0) >= 30) : null,
+    st ? shots >= 10 && (rallies >= 1 || (st.rallyInProgressShots ?? 0) >= 30) : null
+  );
+  // ---- round-2 targets (motion-plan-r2 section 4), owned by later items
+  fromCheck('Dives <= 3% of strokes', 'diveShare');
+  fromCheck('Overhead: moving > 0.3 m/s at contact >= 40%', 'ohMovingAtContact');
+  fromCheck('Overhead: still >= 290 ms before contact <= 10%', 'ohStill290');
+  fromCheck('Lunge: foot down -> contact 70-130 ms (median)', 'lungeHeelToContactMs');
+  fromCheck('Lunge: pelvis speed at contact 0.3-1.0 m/s', 'lungePelvisSpeed');
+  fromCheck('Strokes frozen >= 100 ms after contact = 0', 'freeze100');
+  fromCheck('Legs + pelvis frozen >= 100 ms after contact', 'lowerFreeze100', 'info');
+  fromCheck('Overhead: re-acceleration after contact 120-200 ms', 'ohReaccelMs');
+  fromCheck('Lunge support median 354-480 ms', 'lungeStanceMs');
+  fromCheck('Overhead: racket below shoulder 110-160 ms', 'ohRacketDropMs');
+  fromCheck('Split-step landing -> first step 110-160 ms', 'splitToStepMs');
+  fromCheck('Legs @run <= 25 rad/s (over frames)', 'legVelRun');
+  fromCheck(`Legs @run kink accel (over frames)`, 'legKinkRun');
+  fromCheck('Foot slide <= 2 cm/m, <= 5 cm per plant', 'footSlideN4');
+  fromCheck('Non-racket arm <= 25 rad/s (over frames)', 'offArmVel');
+  fromCheck('Ready: racket head >= shoulder-0.25 m >= 80%', 'readyRacketHead');
+  fromCheck('Overhead IR peak CV 5-10%', 'ohIrCv');
+  return rows.map((r) => {
+    const base = r.pass == null ? 'N/A' : r.pass ? 'PASS' : 'FAIL';
+    const counts = r.item == null || (r.item !== 'info' && enforced.has(r.item));
+    return { ...r, enforced: counts, result: counts || base === 'N/A' ? base : `(${base})` };
   });
-  return rows.map((r) => ({ ...r, result: res(r.pass) }));
 }
 
 function fmt(v) {
@@ -506,6 +556,15 @@ function printTable(main, mainRows, cmp, cmpRows) {
   console.log(`main:    ${flagStr(main)}  sim ${main.simSeconds.toFixed(1)} s, ${main.motion?.strokesRecorded ?? 0} strokes, ${main.stats?.rallies ?? 0} rallies, ${main.motion?.sampleHz} Hz`);
   if (cmp) console.log(`compare: ${flagStr(cmp)}  sim ${cmp.simSeconds.toFixed(1)} s, ${cmp.motion?.strokesRecorded ?? 0} strokes, ${cmp.stats?.rallies ?? 0} rallies, ${cmp.motion?.sampleHz} Hz`);
   console.log(lines.join('\n'));
+  console.log('(PASS)/(FAIL) in parentheses = info only (row of a later round-2 item, see --enforce), not in the exit code');
+  const j = main.motion?.n0?.jointVelocity?.overLimitByChannelState;
+  if (j && Object.keys(j).length) {
+    console.log(`\nmain: per-joint velocity over limit, frames by channel@state: ${Object.entries(j).slice(0, 14).map(([k, n]) => `${k} ${n}`).join(', ')}`);
+  }
+  const ka = main.motion?.n0?.kinkAccel?.overLimitByChannelState;
+  if (ka && Object.keys(ka).length) {
+    console.log(`main: leg / non-racket-arm accel over ${main.motion.n0.kinkAccel.limitRadPerS2} rad/s^2: ${Object.entries(ka).slice(0, 14).map(([k, n]) => `${k} ${n}`).join(', ')}`);
+  }
   console.log(`\nmain:    ${main.compact}`);
   if (cmp) console.log(`compare: ${cmp.compact}`);
   for (const run of [main, cmp].filter(Boolean)) {

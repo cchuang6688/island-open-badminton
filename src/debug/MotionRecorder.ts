@@ -19,8 +19,73 @@ type XYZ = { x: number; y: number; z: number };
 
 /** Channels that are positions (m), not angles: excluded from angular statistics */
 const LINEAR_CHANNELS = new Set(['bodyY']);
-/** Default kinetic chain checked for proximal-to-distal peak order: pelvis -> torso -> shoulder IR -> forearm -> wrist */
-export const DEFAULT_CHAIN = ['bodyYaw', 'torsoYaw', 'rShY', 'rElY', 'rWristX'];
+/**
+ * Default kinetic chain checked for peak order (N0): the StrokeCurves design order pelvis -> torso -> forearm
+ * pronation -> shoulder IR. Wrist flexion peaks almost together with shoulder IR, so it is only checked as
+ * "not earlier than pronation" (DEFAULT_WRIST_AFTER).
+ */
+export const DEFAULT_CHAIN = ['bodyYaw', 'torsoYaw', 'rElY', 'rShY'];
+/** Round-1 tool default (shoulder IR before pronation, wrist last): reported as info only */
+export const LEGACY_CHAIN = ['bodyYaw', 'torsoYaw', 'rShY', 'rElY', 'rWristX'];
+/** rWristX peak must not come before this channel's peak (null: no wrist check) */
+export const DEFAULT_WRIST_AFTER = 'rElY';
+
+/**
+ * N0 per-joint angular-velocity limits (rad/s), plan section 3.4 / N0.2: real distal-joint speeds right before
+ * contact are large (King 2020: elbow extension ~49 rad/s mean over the last 38 ms), so a single 0.15 rad/frame
+ * limit flags correct swings. Limits are per joint and turned into rad/frame with each frame's dt.
+ * rShX / rShZ (racket shoulder flexion / abduction) and the head are not named in the plan: they use the shoulder-IR
+ * value (45) and the leg value (25).
+ */
+export const JOINT_VEL_LIMITS: Record<string, number> = {
+  rElX: 70, // racket elbow extension
+  rShY: 45, // shoulder internal rotation
+  rShX: 45,
+  rShZ: 45,
+  rElY: 30, // forearm pronation
+  rWristX: 35,
+  rWristY: 35,
+  rWristZ: 35,
+  torsoPitch: 15,
+  torsoYaw: 15,
+  torsoRoll: 15,
+  bodyPitch: 15, // pelvis
+  bodyYaw: 15,
+  bodyRoll: 15,
+};
+/** Limit for every other angular channel (legs, non-racket arm, head) */
+export const DEFAULT_JOINT_VEL_LIMIT = 25;
+const LEG_CHANNELS = new Set(['lHipX', 'lHipZ', 'lKneeX', 'lAnkleX', 'lAnkleZ', 'rHipX', 'rHipZ', 'rKneeX', 'rAnkleX', 'rAnkleZ']);
+const OFF_ARM_CHANNELS = new Set(['lShX', 'lShY', 'lShZ', 'lElX']);
+const RACKET_ARM_CHANNELS = new Set(['rShX', 'rShY', 'rShZ', 'rElX', 'rElY', 'rWristX', 'rWristY', 'rWristZ']);
+const TRUNK_CHANNELS = new Set(['torsoPitch', 'torsoYaw', 'torsoRoll', 'bodyPitch', 'bodyYaw', 'bodyRoll']);
+/**
+ * Angular-acceleration limit (rad/s^2) for legs and the non-racket arm: catches "kinks" (a velocity step at a
+ * state switch or IK target swap) that stay under the velocity limit. Chosen from the round-1 baseline
+ * (MS 120 s, 240 Hz, tools/motion/README.md N0): legs p99 2.1k / p99.9 5.8k rad/s^2, non-racket arm p99 0.55k /
+ * p99.9 4.2k, and the arm histogram is flat from 1.5k to 3k (a separate population of kinks). Human knee / hip
+ * peaks in cutting and sprinting are ~1-2k rad/s^2. 2500 rad/s^2 = a 10.4 rad/s velocity step inside one 240 Hz
+ * frame; round 1 has 0.7 % of leg and 0.24 % of arm samples above it.
+ */
+export const KINK_ACCEL_LIMIT = 2500;
+const ACCEL_HIST_BIN = 50; // rad/s^2
+const ACCEL_HIST_BINS = 1200; // up to 60k rad/s^2
+/** Ready / split-step states for the racket-head height metric */
+const READY_STATES = new Set(['idle', 'split_step']);
+/** Post-contact metrics (freeze, re-acceleration, racket drop) look this far after contact (s) */
+const POST_WINDOW = 0.6;
+/** Still before contact: pelvis speed below this (m/s), looked back at most STILL_LOOKBACK s */
+const STILL_SPEED = 0.2;
+const STILL_LOOKBACK = 1.0;
+/** Freeze: every body channel changes less than this per frame (rad; head excluded) and the pelvis less than FREEZE_POS (m) */
+const FREEZE_EPS = 1e-4;
+const FREEZE_POS = 1e-4;
+const FREEZE_SKIP = new Set(['headPitch', 'headYaw']);
+/** Lower-body freeze (info): legs + pelvis angles + pelvis position only (the upper body may still follow through) */
+const LOWER_FREEZE = new Set(['bodyPitch', 'bodyYaw', 'bodyRoll', 'bodyY', 'facingYaw', 'lHipX', 'lHipZ', 'lKneeX', 'lAnkleX', 'lAnkleZ', 'rHipX', 'rHipZ', 'rKneeX', 'rAnkleX', 'rAnkleZ']);
+/** Re-acceleration onset: speed rises REACCEL_RISE above its post-contact minimum, onset = last frame within REACCEL_ONSET of that minimum */
+const REACCEL_RISE = 0.2;
+const REACCEL_ONSET = 0.05;
 /** Upper-body channels used for the "follow-through slower than contact" test */
 const UPPER_CHANNELS = [
   'bodyYaw',
@@ -48,7 +113,7 @@ const SWING_END = 0.02;
 const jumpLim240 = 0.15;
 /** A channel whose peak stays below this (rad/s) is treated as unused */
 const ACTIVE_OMEGA = 1.0;
-const TRACK_KEEP = 1.6; // s of per-player history kept
+const TRACK_KEEP = 2.0; // s of per-player history kept (N0: contact -1.0 s .. +0.6 s for the post-contact metrics)
 const MAX_WINDOWS = 240; // raw windows kept for CSV export
 const MAX_RESULTS = 6000;
 
@@ -69,6 +134,12 @@ interface Sample {
   live: boolean;
   /** omega is a valid joint-continuity sample (live, previous frame valid, neither frame in a NON_MOTION state) */
   cont: boolean;
+  /** N0: pelvis world position, racket-head centre height and racket-shoulder height (m) */
+  px: number;
+  py: number;
+  pz: number;
+  headY: number;
+  shY: number;
 }
 
 interface FootTrack {
@@ -104,6 +175,11 @@ interface PlayerTrack {
   start: StartTrack | null;
   feet: { l: FootTrack; r: FootTrack };
   lunge: { contactT: number; lockStart: number | null } | null;
+  /** N0: previous valid omega (for angular acceleration) */
+  prevOmega: Float32Array | null;
+  /** N0: split-step landing -> first step tracker */
+  split: { phase: 'air' | 'landed'; sawUnlock: boolean; landT: number; bothT: number } | null;
+  locoPrevState: string;
 }
 
 interface PendingContact {
@@ -154,6 +230,28 @@ interface StrokeResult {
   followEnd: number;
   /** legacy definition: every frame (+0.02, +0.3] s, including the hand-over to run / ready / next prep */
   postLower: boolean;
+  /** N0 arrive / post-contact metrics (null when not measurable) */
+  arr: StrokeArrive;
+}
+
+interface StrokeArrive {
+  /** horizontal pelvis speed at contact (m/s) */
+  vContact: number | null;
+  /** pelvis speed < 0.2 m/s for this long right before contact (s, capped at 1.0) */
+  stillBefore: number | null;
+  /** lunge kinds: racket-side (front) foot touchdown -> contact (s; > 0 = foot down before contact) */
+  heelToContact: number | null;
+  /** longest run of frames after contact (to +0.6 s) with no joint / pelvis change (s); null until post window done */
+  freeze: number | null;
+  /** the same for the lower body + pelvis only (info) */
+  freezeLower: number | null;
+  /** pelvis re-acceleration onset after contact (s); null if none within +0.6 s or not measured */
+  reaccel: number | null;
+  /** overhead kinds: racket-head centre below racket-shoulder height after contact (s); POST_WINDOW if censored */
+  racketDrop: number | null;
+  racketDropCensored: boolean;
+  /** post-contact metrics were computed (the run went on >= +0.6 s after contact) */
+  post: boolean;
 }
 
 interface StrokeWindow {
@@ -162,7 +260,7 @@ interface StrokeWindow {
 }
 
 export interface MotionSummaryOptions {
-  /** Kinetic chain order to check (default pelvis -> torso -> shoulder IR -> forearm -> wrist) */
+  /** Kinetic chain order to check (default DEFAULT_CHAIN: pelvis -> torso -> forearm pronation -> shoulder IR) */
   chain?: string[];
   /** Shoulder internal-rotation peak range (rad/s), default [25, 35] */
   irRange?: [number, number];
@@ -172,6 +270,8 @@ export interface MotionSummaryOptions {
   jumpLimit?: number;
   /** Tolerance (ms) when testing that one chain peak comes after the previous one, default 2 */
   orderTolMs?: number;
+  /** rWristX must not peak before this channel (default 'rElY'; null = no wrist check) */
+  wristAfter?: string | null;
 }
 
 function wrapPi(a: number): number {
@@ -247,6 +347,23 @@ export class MotionRecorder {
   private ikErrN = 0;
   /** ankle travel of feet the character drags on purpose (lunge rear-foot drag): not planted, reported apart */
   private dragSlide = 0;
+  // N0: per-joint angular-velocity limits and leg / non-racket-arm angular acceleration
+  private velOver = new Map<string, number>();
+  private velOverFrames = 0;
+  private velMax = new Map<string, { w: number; state: string }>();
+  private accOver = new Map<string, number>();
+  private accOverFrames = 0;
+  private accFrames = 0;
+  private accHist = { leg: new Float64Array(ACCEL_HIST_BINS), offArm: new Float64Array(ACCEL_HIST_BINS) };
+  private accMax = { leg: 0, offArm: 0 };
+  // N0: ready-position racket-head height, split-step landing -> first step, post-contact pending strokes
+  private readyTime = 0;
+  private readyHighTime = 0;
+  private readyByState = new Map<string, { t: number; high: number }>();
+  private splitToStep: number[] = [];
+  private splitBothToStep: number[] = [];
+  private splitNoUnlock = 0;
+  private postPending: Array<{ res: StrokeResult; playerId: string }> = [];
 
   /**
    * Record one simulated frame. Call after every player's update() for the frame.
@@ -332,6 +449,21 @@ export class MotionRecorder {
     this.ikErrSum = 0;
     this.ikErrN = 0;
     this.dragSlide = 0;
+    this.velOver.clear();
+    this.velOverFrames = 0;
+    this.velMax.clear();
+    this.accOver.clear();
+    this.accOverFrames = 0;
+    this.accFrames = 0;
+    this.accHist = { leg: new Float64Array(ACCEL_HIST_BINS), offArm: new Float64Array(ACCEL_HIST_BINS) };
+    this.accMax = { leg: 0, offArm: 0 };
+    this.readyTime = 0;
+    this.readyHighTime = 0;
+    this.readyByState.clear();
+    this.splitToStep = [];
+    this.splitBothToStep = [];
+    this.splitNoUnlock = 0;
+    this.postPending = [];
     this.frames = 0;
     this.dtHist = [];
     for (const tr of this.tracks.values()) {
@@ -339,6 +471,8 @@ export class MotionRecorder {
       tr.speedHist = [];
       tr.start = null;
       tr.lunge = null;
+      tr.prevOmega = null;
+      tr.split = null;
     }
   }
 
@@ -371,6 +505,9 @@ export class MotionRecorder {
         start: null,
         feet: { l: this.newFoot(), r: this.newFoot() },
         lunge: null,
+        prevOmega: null,
+        split: null,
+        locoPrevState: '',
       };
       this.tracks.set(p.id, tr);
     }
@@ -386,6 +523,8 @@ export class MotionRecorder {
     tr.lastTouchdownT = -1;
     tr.feet.l = this.newFoot();
     tr.feet.r = this.newFoot();
+    tr.prevOmega = null;
+    tr.split = null;
   }
 
   private recordPlayer(
@@ -449,6 +588,11 @@ export class MotionRecorder {
       lLocked: Boolean(probe.feet.l.locked),
       rLocked: Boolean(probe.feet.r.locked),
       live: rallyLive,
+      px: pelvis.x,
+      py: pelvis.y,
+      pz: pelvis.z,
+      headY: Number((probe as { racketCenter?: XYZ }).racketCenter?.y ?? NaN),
+      shY: Number((probe as { rShoulder?: XYZ }).rShoulder?.y ?? NaN),
       cont:
         rallyLive &&
         tr.prevPose != null &&
@@ -456,6 +600,16 @@ export class MotionRecorder {
         !NON_MOTION_STATES.has(tr.prevState),
     };
     if (sample.cont) this.recordContinuity(sample, tr);
+    tr.prevOmega = sample.cont ? omega : null;
+    if (rallyLive && READY_STATES.has(sample.state) && Number.isFinite(sample.headY) && Number.isFinite(sample.shY)) {
+      const high = sample.headY >= sample.shY - 0.25;
+      this.readyTime += dt;
+      if (high) this.readyHighTime += dt;
+      const rs = this.readyByState.get(sample.state) ?? { t: 0, high: 0 };
+      rs.t += dt;
+      if (high) rs.high += dt;
+      this.readyByState.set(sample.state, rs);
+    }
     tr.prevState = String(probe.state);
     tr.samples.push(sample);
     for (const pc of this.pending) {
@@ -473,6 +627,7 @@ export class MotionRecorder {
     if (rallyLive && Number.isFinite(speed)) {
       this.recordLocomotion(tr, probe, sample, dt, accelLimit);
     } else if (!rallyLive) {
+      tr.split = null;
       tr.start = null;
       tr.lastTouchdownT = -1;
       tr.feet.l.prevLocked = false;
@@ -491,6 +646,9 @@ export class MotionRecorder {
     this.contFrames += 1;
     const lim = this.jumpLimitFor(s.dt);
     let over = false;
+    let velOver = false;
+    let accOver = false;
+    let accChecked = false;
     for (let i = 0; i < this.channels.length; i++) {
       const name = this.channels[i];
       if (LINEAR_CHANNELS.has(name) || name === 'facingYaw' || name === 'pelvisYawW') continue;
@@ -501,6 +659,34 @@ export class MotionRecorder {
         this.contMax = d;
         this.contMaxCh = name;
         this.contMaxState = s.state;
+      }
+      // N0 per-joint angular-velocity limit (rad/s -> this frame's dt)
+      const vlim = JOINT_VEL_LIMITS[name] ?? DEFAULT_JOINT_VEL_LIMIT;
+      const aw = Math.abs(w);
+      const vm = this.velMax.get(name);
+      if (!vm || aw > vm.w) this.velMax.set(name, { w: aw, state: s.state });
+      // 0.1 % tolerance: several channels are clamped by the rig at exactly their limit (head 25, legs 45 rad/s)
+      if (aw > vlim * 1.001) {
+        velOver = true;
+        const k = `${name}@${s.state}`;
+        this.velOver.set(k, (this.velOver.get(k) ?? 0) + 1);
+      }
+      // N0 angular acceleration for legs and the non-racket arm (kinks at state switches)
+      const grp = LEG_CHANNELS.has(name) ? 'leg' : OFF_ARM_CHANNELS.has(name) ? 'offArm' : null;
+      if (grp && tr?.prevOmega) {
+        const w0 = tr.prevOmega[i];
+        if (Number.isFinite(w0)) {
+          const a = Math.abs(w - w0) / s.dt;
+          accChecked = true;
+          const b = Math.min(ACCEL_HIST_BINS - 1, Math.floor(a / ACCEL_HIST_BIN));
+          this.accHist[grp][b] += 1;
+          if (a > this.accMax[grp]) this.accMax[grp] = a;
+          if (a > KINK_ACCEL_LIMIT) {
+            accOver = true;
+            const k = `${name}@${s.state}`;
+            this.accOver.set(k, (this.accOver.get(k) ?? 0) + 1);
+          }
+        }
       }
       if (d > lim) {
         over = true;
@@ -520,6 +706,9 @@ export class MotionRecorder {
       }
     }
     if (over) this.contOverFrames += 1;
+    if (velOver) this.velOverFrames += 1;
+    if (accChecked) this.accFrames += 1;
+    if (accOver) this.accOverFrames += 1;
   }
 
   private speedAt(tr: PlayerTrack, t: number): number | null {
@@ -538,6 +727,29 @@ export class MotionRecorder {
   ): void {
     const t = s.t;
     const v = s.pelvisSpeed;
+    // N0 split step: landing = first foot planted again after the hop lifted the feet (the split step lands
+    // asymmetrically, loaded foot first; or the split_step state ended, if the probe never showed a foot off the
+    // ground); first step = the next foot lift-off. bothT = both feet down (reported as info).
+    if (s.state === 'split_step' && (tr.locoPrevState !== 'split_step' || !tr.split)) {
+      tr.split = { phase: 'air', sawUnlock: false, landT: NaN, bothT: NaN };
+    }
+    if (tr.split) {
+      const sp = tr.split;
+      if (sp.phase === 'air') {
+        if (!s.lLocked && !s.rLocked) sp.sawUnlock = true;
+        else if (sp.sawUnlock) {
+          sp.phase = 'landed';
+          sp.landT = t;
+        } else if (s.state !== 'split_step') {
+          this.splitNoUnlock += 1;
+          sp.phase = 'landed';
+          sp.landT = t;
+        }
+      }
+      if (sp.phase === 'landed' && !Number.isFinite(sp.bothT) && s.lLocked && s.rLocked) sp.bothT = t;
+    }
+    if (tr.split && tr.split.phase === 'landed' && t - tr.split.landT > 1.0) tr.split = null;
+    tr.locoPrevState = s.state;
     tr.speedHist.push({ t, v });
     while (tr.speedHist.length > 2 && tr.speedHist[0].t < t - TRACK_KEEP) tr.speedHist.shift();
 
@@ -624,6 +836,12 @@ export class MotionRecorder {
         }
       }
       if (!locked && ft.prevLocked) {
+        if (tr.split && tr.split.phase === 'landed' && t > tr.split.landT) {
+          this.splitToStep.push(t - tr.split.landT);
+          if (this.splitToStep.length > MAX_RESULTS) this.splitToStep.shift();
+          if (Number.isFinite(tr.split.bothT)) this.splitBothToStep.push(t - tr.split.bothT);
+          tr.split = null;
+        }
         this.maxSlidePerLock = Math.max(this.maxSlidePerLock, ft.lockSlide);
         if (side === 'r' && tr.lunge) {
           if (tr.lunge.lockStart != null && t > tr.lunge.contactT) {
@@ -695,6 +913,17 @@ export class MotionRecorder {
   // ---------------------------------------------------------------- stroke windows
 
   private flushPending(): void {
+    if (this.postPending.length) {
+      const keepPost: typeof this.postPending = [];
+      for (const pp of this.postPending) {
+        const tr = this.tracks.get(pp.playerId);
+        const last = tr?.samples[tr.samples.length - 1];
+        if (!tr || this.clock - pp.res.contactT > POST_WINDOW + 1.0) continue;
+        if (last && last.t - pp.res.contactT >= POST_WINDOW - 1e-6) this.analyzePost(pp.res, tr);
+        else keepPost.push(pp);
+      }
+      this.postPending = keepPost;
+    }
     if (this.pending.length === 0) return;
     const keep: PendingContact[] = [];
     for (const pc of this.pending) {
@@ -852,11 +1081,121 @@ export class MotionRecorder {
       followViolations,
       followEnd,
       postLower,
+      arr: this.arriveMetrics(pc, tr),
     };
+    if (pc.kind !== 'dive') this.postPending.push({ res, playerId: pc.playerId });
     this.results.push(res);
     if (this.results.length > MAX_RESULTS) this.results.shift();
     this.windows.push({ res, samples: win });
     if (this.windows.length > MAX_WINDOWS) this.windows.shift();
+  }
+
+  /** N0: pelvis speed at contact, standing-still time before contact, lunge front-foot touchdown -> contact */
+  private arriveMetrics(pc: PendingContact, tr: PlayerTrack): StrokeArrive {
+    const arr: StrokeArrive = {
+      vContact: null,
+      stillBefore: null,
+      heelToContact: null,
+      freeze: null,
+      freezeLower: null,
+      reaccel: null,
+      racketDrop: null,
+      racketDropCensored: false,
+      post: false,
+    };
+    const ss = tr.samples;
+    let iC = -1;
+    for (let i = 0; i < ss.length; i++) {
+      if (iC < 0 || Math.abs(ss[i].t - pc.contactT) < Math.abs(ss[iC].t - pc.contactT)) iC = i;
+    }
+    if (iC < 0 || Math.abs(ss[iC].t - pc.contactT) > 0.05) return arr;
+    if (Number.isFinite(ss[iC].pelvisSpeed)) arr.vContact = ss[iC].pelvisSpeed;
+    // still: walk back from contact while the pelvis is (almost) not moving (same rule as motion-plan-r2 arrive.py)
+    let still = 0;
+    for (let i = ss.length - 1; i >= 0; i--) {
+      const sm = ss[i];
+      if (sm.t > pc.contactT + 1e-9) continue;
+      if (!Number.isFinite(sm.pelvisSpeed) || pc.contactT - sm.t > STILL_LOOKBACK) break;
+      if (sm.pelvisSpeed < STILL_SPEED) still = pc.contactT - sm.t;
+      else break;
+    }
+    arr.stillBefore = Math.min(still, STILL_LOOKBACK);
+    if (LUNGE_KINDS.has(pc.kind)) {
+      // last racket-side (front) foot touchdown in [-0.6, +0.15] s around contact
+      let tTd = NaN;
+      for (let i = 1; i < ss.length; i++) {
+        const tm = ss[i].t - pc.contactT;
+        if (tm < -0.6 || tm > 0.15) continue;
+        if (ss[i].rLocked && !ss[i - 1].rLocked) tTd = ss[i].t;
+      }
+      if (Number.isFinite(tTd)) arr.heelToContact = pc.contactT - tTd;
+    }
+    return arr;
+  }
+
+  /** N0: post-contact freeze, pelvis re-acceleration onset and overhead racket drop (needs +0.6 s of samples) */
+  private analyzePost(res: StrokeResult, tr: PlayerTrack): void {
+    const arr = res.arr;
+    const ss = tr.samples.filter((sm) => sm.t > res.contactT - 1e-9 && sm.t - res.contactT <= POST_WINDOW + 1e-6);
+    if (ss.length < 4) return;
+    arr.post = true;
+    const nCh = this.channels.length;
+    // freeze: consecutive frames after contact with no body-joint change and no pelvis movement
+    const freezeRun = (use: (ch: string) => boolean) => {
+      let run = 0;
+      let best = 0;
+      for (let i = 1; i < ss.length; i++) {
+        const a = ss[i - 1];
+        const b = ss[i];
+        let still = Math.hypot(b.px - a.px, b.py - a.py, b.pz - a.pz) < FREEZE_POS;
+        for (let c = 0; still && c < nCh; c++) {
+          if (!use(this.channels[c])) continue;
+          const d = b.pose[c] - a.pose[c];
+          if (Number.isFinite(d) && Math.abs(d) >= FREEZE_EPS) still = false;
+        }
+        if (still) {
+          run += b.dt;
+          best = Math.max(best, run);
+        } else run = 0;
+      }
+      return best;
+    };
+    arr.freeze = freezeRun((ch) => !FREEZE_SKIP.has(ch));
+    arr.freezeLower = freezeRun((ch) => LOWER_FREEZE.has(ch));
+    // re-acceleration: speed rises REACCEL_RISE above its minimum since contact; onset = last frame near that minimum
+    let vMin = Infinity;
+    let iMin = -1;
+    for (let i = 0; i < ss.length; i++) {
+      const v = ss[i].pelvisSpeed;
+      if (!Number.isFinite(v)) continue;
+      if (v < vMin) {
+        vMin = v;
+        iMin = i;
+      }
+      if (iMin >= 0 && v >= vMin + REACCEL_RISE) {
+        let iOn = i;
+        for (let k = i; k >= iMin; k--) {
+          if (ss[k].pelvisSpeed <= vMin + REACCEL_ONSET) {
+            iOn = k;
+            break;
+          }
+        }
+        arr.reaccel = Math.max(0, ss[iOn].t - res.contactT);
+        break;
+      }
+    }
+    if (OVERHEAD_KINDS.has(res.kind)) {
+      arr.racketDrop = POST_WINDOW;
+      arr.racketDropCensored = true;
+      for (const sm of ss) {
+        if (sm.t - res.contactT <= 0 || !Number.isFinite(sm.headY) || !Number.isFinite(sm.shY)) continue;
+        if (sm.headY < sm.shY) {
+          arr.racketDrop = sm.t - res.contactT;
+          arr.racketDropCensored = false;
+          break;
+        }
+      }
+    }
   }
 
   // ---------------------------------------------------------------- reporting
@@ -877,11 +1216,75 @@ export class MotionRecorder {
     return true;
   }
 
+  /** N0: chain order plus "rWristX not earlier than wristAfter" (wrist inactive = not checked) */
+  private isChainOk(r: StrokeResult, chain: string[], wristAfter: string | null, tol: number): boolean {
+    if (!this.isOrdered(this.chainTimes(r, chain), tol)) return false;
+    if (!wristAfter || chain.includes('rWristX')) return true;
+    const [tw, ta] = this.chainTimes(r, ['rWristX', wristAfter]);
+    if (tw == null) return true;
+    return ta != null && tw >= ta - tol;
+  }
+
   /** Trunk leads the arm: pelvis <= torso <= every arm channel (arm channels in any order) */
   private isTrunkToArm(times: Array<number | null>, tol: number): boolean {
     if (times.length < 3 || times.some((t) => t == null)) return false;
     const [p, t, ...arm] = times as number[];
     return t >= p - tol && arm.every((a) => a >= t - tol);
+  }
+
+  /** Coefficient of variation (std / mean) of the finite values; null with < 3 values */
+  private cv(vals: number[]): number | null {
+    const a = vals.filter((v) => Number.isFinite(v));
+    if (a.length < 3) return null;
+    const m = a.reduce((x, v) => x + v, 0) / a.length;
+    if (!(m > 0)) return null;
+    const sd = Math.sqrt(a.reduce((x, v) => x + (v - m) * (v - m), 0) / (a.length - 1));
+    return sd / m;
+  }
+
+  private robustCv(vals: number[]): number | null {
+    const a = vals.filter((v) => Number.isFinite(v));
+    const med = quantile(a, 0.5);
+    if (a.length < 3 || med == null || !(med > 0)) return null;
+    const mad = quantile(a.map((v) => Math.abs(v - med)), 0.5) ?? 0;
+    return (1.4826 * mad) / med;
+  }
+
+  /** N0 arrive / post-contact metrics of a set of strokes (times in ms) */
+  private arriveSummary(rs: StrokeResult[]) {
+    const ms = (v: number | null) => (v == null ? null : r3(v * 1000, 1));
+    const vals = (f: (a: StrokeArrive) => number | null, post = false) =>
+      rs.filter((r) => !post || r.arr.post).map((r) => f(r.arr)).filter((v): v is number => v != null && Number.isFinite(v));
+    const v0 = vals((a) => a.vContact);
+    const still = vals((a) => a.stillBefore);
+    const heel = vals((a) => a.heelToContact);
+    const frz = vals((a) => a.freeze, true);
+    const frzLow = vals((a) => a.freezeLower, true);
+    const post = rs.filter((r) => r.arr.post);
+    const re = vals((a) => a.reaccel, true);
+    const drop = vals((a) => a.racketDrop, true);
+    const frac = (n: number, d: number) => (d > 0 ? r3(n / d) : null);
+    return {
+      n: rs.length,
+      pelvisSpeedAtContactMedian: r3(quantile(v0, 0.5)),
+      movingAtContactFraction: frac(v0.filter((v) => v > 0.3).length, v0.length),
+      stillBeforeMedianMs: ms(quantile(still, 0.5)),
+      still290Fraction: frac(still.filter((v) => v >= 0.29 - 1e-6).length, still.length),
+      heelToContactN: heel.length,
+      heelToContactMedianMs: ms(quantile(heel, 0.5)),
+      postN: post.length,
+      freezeMedianMs: ms(quantile(frz, 0.5)),
+      freezeMaxMs: ms(frz.length ? Math.max(...frz) : null),
+      freeze100Count: frz.filter((v) => v >= 0.1 - 1e-6).length,
+      lowerFreezeMedianMs: ms(quantile(frzLow, 0.5)),
+      lowerFreeze100Count: frzLow.filter((v) => v >= 0.1 - 1e-6).length,
+      reaccelN: re.length,
+      reaccelNoneWithin600ms: post.length - re.length,
+      reaccelMedianMs: ms(quantile(re, 0.5)),
+      racketDropN: drop.length,
+      racketDropCensored: post.filter((r) => r.arr.racketDropCensored).length,
+      racketDropMedianMs: ms(quantile(drop, 0.5)),
+    };
   }
 
   /** Median sample rate (Hz) of the recording */
@@ -892,6 +1295,7 @@ export class MotionRecorder {
 
   public summary(opts: MotionSummaryOptions = {}) {
     const chain = opts.chain && opts.chain.length ? opts.chain : DEFAULT_CHAIN;
+    const wristAfter = opts.wristAfter === undefined ? DEFAULT_WRIST_AFTER : opts.wristAfter;
     const irRange = opts.irRange ?? [25, 35];
     const irWin = (opts.irWindowMs ?? 10) / 1000;
     const tol = (opts.orderTolMs ?? 2) / 1000;
@@ -924,7 +1328,8 @@ export class MotionRecorder {
         };
       }
       const times = rs.map((r) => this.chainTimes(r, chain));
-      const ordered = times.filter((t) => this.isOrdered(t, tol)).length;
+      const ordered = rs.filter((r) => this.isChainOk(r, chain, wristAfter, tol)).length;
+      const orderedLegacy = rs.filter((r) => this.isOrdered(this.chainTimes(r, LEGACY_CHAIN), tol)).length;
       const trunk = times.filter((t) => this.isTrunkToArm(t, tol)).length;
       const ir = rs.map((r) => r.ch.rShY).filter(Boolean);
       const irIn = ir.filter((s) => s.swingPeak >= irRange[0] && s.swingPeak <= irRange[1] && Math.abs(s.tSwingPeak) <= irWin);
@@ -942,15 +1347,20 @@ export class MotionRecorder {
         chain: {
           order: chain,
           medianPeakMs: Object.fromEntries(chain.map((c, i) => [c, ms(quantile(times.map((t) => t[i] ?? NaN), 0.5))])),
+          wristNotBefore: wristAfter,
           orderedFraction: r3(ordered / rs.length),
           trunkToArmFraction: r3(trunk / rs.length),
+          legacyOrderFraction: r3(orderedLegacy / rs.length),
+          medianWristPeakMs: ms(quantile(rs.map((r) => this.chainTimes(r, ['rWristX'])[0] ?? NaN), 0.5)),
         },
+        arrive: this.arriveSummary(rs),
         shoulderIR: {
           n: ir.length,
           peakMedian: r3(quantile(ir.map((s) => s.swingPeak), 0.5), 2),
           peakMax: r3(Math.max(0, ...ir.map((s) => s.swingPeak)), 2),
           tPeakMedianMs: ms(quantile(ir.filter((s) => s.swingPeak >= ACTIVE_OMEGA).map((s) => s.tSwingPeak), 0.5)),
           inSpecFraction: r3(ir.length ? irIn.length / ir.length : 0),
+          cv: r3(this.cv(ir.map((s) => s.swingPeak))),
         },
         maxFrameJump: {
           max: r3(Math.max(0, ...jumps)),
@@ -978,7 +1388,6 @@ export class MotionRecorder {
     const strokes = this.results.filter((r) => r.kind !== 'dive');
     const overhead = this.results.filter((r) => OVERHEAD_KINDS.has(r.kind));
     const ohTimes = overhead.map((r) => this.chainTimes(r, chain));
-    const ohOrdered = overhead.length ? ohTimes.filter((t) => this.isOrdered(t, tol)).length / overhead.length : null;
     const ohTrunk = overhead.length ? ohTimes.filter((t) => this.isTrunkToArm(t, tol)).length / overhead.length : null;
     const ohIr = overhead.map((r) => r.ch.rShY).filter(Boolean);
     const irPeakMed = quantile(ohIr.map((s) => s.swingPeak), 0.5);
@@ -996,7 +1405,127 @@ export class MotionRecorder {
     const ratioP95 = quantile(ratios, 0.95);
     const slidePerM = this.pelvisTravel > 0.5 ? this.ankleSlide / this.pelvisTravel : null;
 
-    const check = (value: number | null, pass: boolean | null, limit: string) => ({ value: value == null ? null : r3(value), limit, pass: value == null ? null : pass });
+    const check = (value: number | null, pass: boolean | null, limit: string, item?: string) => ({
+      value: value == null ? null : r3(value),
+      limit,
+      pass: value == null ? null : pass,
+      ...(item ? { item } : {}),
+    });
+
+    // ---- N0 metrics
+    const ohChainLegacy = overhead.length
+      ? overhead.filter((r) => this.isOrdered(this.chainTimes(r, LEGACY_CHAIN), tol)).length / overhead.length
+      : null;
+    const ohChainOk = overhead.length ? overhead.filter((r) => this.isChainOk(r, chain, wristAfter, tol)).length / overhead.length : null;
+    const velOverList = [...this.velOver.entries()].sort((a, b) => b[1] - a[1]);
+    const sumOver = (set: Set<string>, state?: (st: string) => boolean) =>
+      velOverList.filter(([k]) => set.has(k.split('@')[0]) && (!state || state(k.split('@')[1]))).reduce((a, [, n]) => a + n, 0);
+    const racketArmOver = sumOver(RACKET_ARM_CHANNELS);
+    const racketElbowOver = sumOver(new Set(['rElX']));
+    const trunkOver = sumOver(TRUNK_CHANNELS);
+    const legOverRun = sumOver(LEG_CHANNELS, (st) => st === 'run');
+    const legOverAll = sumOver(LEG_CHANNELS);
+    const offArmOver = sumOver(OFF_ARM_CHANNELS);
+    const accOverList = [...this.accOver.entries()].sort((a, b) => b[1] - a[1]);
+    const accOverRun = accOverList.filter(([k]) => LEG_CHANNELS.has(k.split('@')[0]) && k.endsWith('@run')).reduce((a, [, n]) => a + n, 0);
+    const histQ = (h: Float64Array, q: number) => {
+      const tot = h.reduce((a, v) => a + v, 0);
+      if (!tot) return null;
+      let acc = 0;
+      for (let i = 0; i < h.length; i++) {
+        acc += h[i];
+        if (acc >= q * tot) return (i + 1) * ACCEL_HIST_BIN;
+      }
+      return h.length * ACCEL_HIST_BIN;
+    };
+    const accStats = (g: 'leg' | 'offArm') => ({
+      samples: this.accHist[g].reduce((a, v) => a + v, 0),
+      p50: histQ(this.accHist[g], 0.5),
+      p99: histQ(this.accHist[g], 0.99),
+      p999: histQ(this.accHist[g], 0.999),
+      p9999: histQ(this.accHist[g], 0.9999),
+      max: r3(this.accMax[g], 0),
+      // share of checked samples above a few candidate limits (rad/s^2), to document the KINK_ACCEL_LIMIT choice
+      fractionAbove: Object.fromEntries(
+        [1000, 1500, 2000, 2500, 3000, 4000, 5000, 7500, 10000].map((lim) => {
+          const h = this.accHist[g];
+          const tot = h.reduce((a, v) => a + v, 0);
+          let n = 0;
+          for (let i = Math.floor(lim / ACCEL_HIST_BIN); i < h.length; i++) n += h[i];
+          return [String(lim), tot ? r3(n / tot, 5) : null];
+        })
+      ),
+    });
+    const ohArr = this.arriveSummary(overhead);
+    const lungeArr = this.arriveSummary(this.results.filter((r) => LUNGE_KINDS.has(r.kind)));
+    const allArr = this.arriveSummary(strokes);
+    const dives = this.results.filter((r) => r.kind === 'dive').length;
+    const diveShare = this.results.length ? dives / this.results.length : null;
+    const ohKind = this.results.filter((r) => r.kind === 'swing_overhead').map((r) => r.ch.rShY?.swingPeak ?? NaN);
+    const ohCv = this.cv(ohKind);
+    const readyFrac = this.readyTime > 0.5 ? this.readyHighTime / this.readyTime : null;
+    const splitMed = quantile(this.splitToStep, 0.5);
+    const stanceMed = quantile(this.lungeStance, 0.5);
+    const inR = (v: number | null, lo: number, hi: number) => v != null && v >= lo && v <= hi;
+    const n0 = {
+      chain: {
+        order: chain,
+        wristNotBefore: wristAfter,
+        overheadOrderedFraction: r3(ohChainOk),
+        legacyOrder: LEGACY_CHAIN,
+        legacyOrderFraction: r3(ohChainLegacy),
+      },
+      jointVelocity: {
+        limitsRadPerS: { ...JOINT_VEL_LIMITS, default: DEFAULT_JOINT_VEL_LIMIT },
+        limitsRadPerFrame: Object.fromEntries(
+          [...Object.entries(JOINT_VEL_LIMITS), ['default', DEFAULT_JOINT_VEL_LIMIT] as [string, number]].map(([k, v]) => [k, r3(v / (hz || 240), 4)])
+        ),
+        overLimitFrames: this.velOverFrames,
+        overLimitFraction: r3(this.contFrames ? this.velOverFrames / this.contFrames : null, 5),
+        overLimitByChannelState: Object.fromEntries(velOverList.slice(0, 24)),
+        racketArmOverFrames: racketArmOver,
+        racketElbowOverFrames: racketElbowOver,
+        trunkOverFrames: trunkOver,
+        legOverFramesRun: legOverRun,
+        legOverFramesAll: legOverAll,
+        offArmOverFrames: offArmOver,
+        maxByChannel: Object.fromEntries(
+          [...this.velMax.entries()]
+            .sort((a, b) => b[1].w / (JOINT_VEL_LIMITS[b[0]] ?? DEFAULT_JOINT_VEL_LIMIT) - a[1].w / (JOINT_VEL_LIMITS[a[0]] ?? DEFAULT_JOINT_VEL_LIMIT))
+            .map(([k, v]) => [k, { w: r3(v.w, 2), limit: JOINT_VEL_LIMITS[k] ?? DEFAULT_JOINT_VEL_LIMIT, state: v.state }])
+        ),
+      },
+      kinkAccel: {
+        limitRadPerS2: KINK_ACCEL_LIMIT,
+        framesChecked: this.accFrames,
+        overLimitFrames: this.accOverFrames,
+        legOverFramesRun: accOverRun,
+        overLimitByChannelState: Object.fromEntries(accOverList.slice(0, 24)),
+        distribution: { leg: accStats('leg'), offArm: accStats('offArm') },
+      },
+      arrive: { overhead: ohArr, lunge: lungeArr, all: allArr },
+      diveShare: { dives, strokes: this.results.length, share: r3(diveShare) },
+      overheadIrCv: {
+        n: ohKind.filter(Number.isFinite).length,
+        cv: r3(ohCv),
+        // 1.4826 * MAD / median: insensitive to the odd off-sync stroke
+        robustCv: r3(this.robustCv(ohKind)),
+      },
+      readyRacketHead: {
+        seconds: r3(this.readyTime, 2),
+        highFraction: r3(readyFrac),
+        byState: Object.fromEntries([...this.readyByState.entries()].map(([k, v]) => [k, { seconds: r3(v.t, 2), highFraction: r3(v.t ? v.high / v.t : null) }])),
+      },
+      splitToFirstStep: {
+        n: this.splitToStep.length,
+        medianMs: ms(splitMed),
+        p25Ms: ms(quantile(this.splitToStep, 0.25)),
+        p75Ms: ms(quantile(this.splitToStep, 0.75)),
+        landedByStateEnd: this.splitNoUnlock,
+        fromBothFeetDownMedianMs: ms(quantile(this.splitBothToStep, 0.5)),
+      },
+      lungeStanceMedianMs: ms(stanceMed),
+    };
 
     const flags = { ...getMotionFlags() };
     return {
@@ -1061,8 +1590,14 @@ export class MotionRecorder {
         strokeWindowLower: r3(followFrac),
         legacyPlus300msLower: r3(postFrac),
       },
+      n0,
       checks: {
-        chainOrder: check(ohOrdered, ohOrdered != null && ohOrdered >= 0.8, `overhead strokes ordered ${chain.join('>')} >= 80%`),
+        chainOrder: check(
+          ohChainOk,
+          ohChainOk != null && ohChainOk >= 0.95,
+          `overhead strokes ordered ${chain.join('>')}${wristAfter && !chain.includes('rWristX') ? ` (rWristX not before ${wristAfter})` : ''} >= 95%`
+        ),
+        chainOrderLegacy: check(ohChainLegacy, null, `round-1 tool order ${LEGACY_CHAIN.join('>')} (info)`),
         chainTrunkToArm: check(ohTrunk, ohTrunk != null && ohTrunk >= 0.8, 'overhead pelvis<=torso<=arm >= 80% (info)'),
         shoulderIRPeak: check(irPeakMed, irPeakMed != null && irPeakMed >= irRange[0] && irPeakMed <= irRange[1], `overhead rShY median peak ${irRange[0]}-${irRange[1]} rad/s`),
         shoulderIRTimeMs: check(irTMed == null ? null : irTMed * 1000, irTMed != null && Math.abs(irTMed) <= irWin, `|t| <= ${irWin * 1000} ms`),
@@ -1077,6 +1612,29 @@ export class MotionRecorder {
         pelvisStepFluctuation: check(fluctMed, fluctMed != null && fluctMed >= 0.05, 'median detrended per-step speed range >= 5% of mean'),
         startAccel: check(ratioP95, ratioP95 != null && ratioP95 <= 1.05, 'p95 start peak accel / MoveLimits.accel <= 1.05'),
         footSlide: check(slidePerM, slidePerM != null && slidePerM <= 0.02 && this.maxSlidePerLock <= 0.03, 'planted-foot slide <= 2 cm per m travelled and <= 3 cm per plant'),
+        // ---- N0 per-joint limits (base checks)
+        racketArmVel: check(racketArmOver, racketArmOver === 0, 'racket arm within per-joint limits (elbow ext 70, shoulder 45, pronation 30, wrist 35 rad/s): over-limit frames = 0'),
+        racketElbowVel: check(racketElbowOver, racketElbowOver === 0, 'racket elbow rElX <= 70 rad/s: over-limit frames = 0'),
+        trunkVel: check(trunkOver, trunkOver === 0, 'torso / pelvis <= 15 rad/s: over-limit frames = 0'),
+        // ---- later items (targets from motion-plan-r2 section 4; `item` says which flag owns them)
+        legVelRun: check(legOverRun, legOverRun === 0, 'legs @run <= 25 rad/s: over-limit frames = 0', 'n4'),
+        legKinkRun: check(accOverRun, accOverRun === 0, `legs @run angular accel <= ${KINK_ACCEL_LIMIT} rad/s^2: frames = 0`, 'n4'),
+        footSlideN4: check(slidePerM, slidePerM != null && slidePerM <= 0.02 && this.maxSlidePerLock <= 0.05, 'foot slide <= 2 cm/m and <= 5 cm per plant', 'n4'),
+        legVelAll: check(legOverAll, legOverAll === 0, 'legs (all states) <= 25 rad/s: over-limit frames = 0 (info)', 'n4'),
+        offArmVel: check(offArmOver, offArmOver === 0, 'non-racket arm <= 25 rad/s: over-limit frames = 0', 'n6'),
+        diveShare: check(diveShare, diveShare != null && diveShare <= 0.03, 'dives <= 3% of strokes (singles)', 'n1'),
+        ohMovingAtContact: check(ohArr.movingAtContactFraction, ohArr.movingAtContactFraction != null && ohArr.movingAtContactFraction >= 0.4, 'overhead: pelvis > 0.3 m/s at contact in >= 40%', 'n2'),
+        ohStill290: check(ohArr.still290Fraction, ohArr.still290Fraction != null && ohArr.still290Fraction <= 0.1, 'overhead: still >= 290 ms before contact in <= 10%', 'n2'),
+        lungeHeelToContactMs: check(lungeArr.heelToContactMedianMs, inR(lungeArr.heelToContactMedianMs, 70, 130), 'lunge: front-foot touchdown -> contact median 70-130 ms', 'n2'),
+        lungePelvisSpeed: check(lungeArr.pelvisSpeedAtContactMedian, inR(lungeArr.pelvisSpeedAtContactMedian, 0.3, 1.0), 'lunge: pelvis speed at contact median 0.3-1.0 m/s', 'n2'),
+        freeze100: check(allArr.freeze100Count, allArr.freeze100Count === 0, 'strokes frozen >= 100 ms after contact = 0', 'n2'),
+        lowerFreeze100: check(allArr.lowerFreeze100Count, allArr.lowerFreeze100Count === 0, 'strokes with legs + pelvis frozen >= 100 ms after contact (info)', 'n2'),
+        ohReaccelMs: check(ohArr.reaccelMedianMs, inR(ohArr.reaccelMedianMs, 120, 200), 'overhead: pelvis re-acceleration after contact median 120-200 ms', 'n2'),
+        lungeStanceMs: check(stanceMed == null ? null : stanceMed * 1000, inR(stanceMed == null ? null : stanceMed * 1000, 354, 480), 'lunge support median 354-480 ms (video 417 +-15%)', 'n3'),
+        ohRacketDropMs: check(ohArr.racketDropMedianMs, inR(ohArr.racketDropMedianMs, 110, 160), 'overhead: racket head below shoulder 110-160 ms after contact', 'n3'),
+        splitToStepMs: check(splitMed == null ? null : splitMed * 1000, inR(splitMed == null ? null : splitMed * 1000, 110, 160), 'split-step landing -> first step median 110-160 ms', 'n3'),
+        readyRacketHead: check(readyFrac, readyFrac != null && readyFrac >= 0.8, 'ready / split step: racket head >= shoulder - 0.25 m for >= 80% of the time', 'n5'),
+        ohIrCv: check(ohCv, inR(ohCv, 0.05, 0.1), 'swing_overhead shoulder-IR peak CV 5-10%', 'n7'),
       },
     };
   }
