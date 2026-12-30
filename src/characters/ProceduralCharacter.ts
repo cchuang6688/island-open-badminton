@@ -6,6 +6,8 @@ import { createCelMat } from './CelMaterial';
 import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
 import { AvatarClipKey } from './AvatarClips';
 import { getCharacterStyle, onCharacterStyleChange } from './CharacterStyle';
+import { motionOn } from './MotionConfig';
+import { type StrokeKind, sampleStroke, strokeTimeScaleFor } from './StrokeCurves';
 
 export type AnimState =
   | 'idle'
@@ -256,6 +258,8 @@ export class ProceduralCharacter {
   private recentDiveTimer = 0;
 
   private currentPose: JointPose;
+  /** M1: time stretch of the stroke curves (women's forward swing ~15% slower) */
+  private strokeCurveScale = 1;
 
   // Rig joints (+Z = forward, +X = character LEFT, -X = character RIGHT racket arm)
   private bodyPivot = new THREE.Group();
@@ -1162,6 +1166,7 @@ export class ProceduralCharacter {
     this.animDuration = tm.duration;
     this.strokeContactTime = tm.contact;
     this.strokeFwd = tm.fwd * femaleSlow;
+    this.strokeCurveScale = strokeTimeScaleFor(this.palette.gender);
     this.lungeSide = isBackhand ? -1 : 1;
     this.lungeRecoilFired = false;
     this.scissorSwapFired = false;
@@ -2288,6 +2293,7 @@ export class ProceduralCharacter {
           pose.rAnkleX = -0.32;
           pose.lAnkleX = -0.34;
         }
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2341,6 +2347,7 @@ export class ProceduralCharacter {
         pose.rKneeX = THREE.MathUtils.lerp(1.66, 0.82, strike);
         pose.lAnkleX = THREE.MathUtils.lerp(0.64, -0.32, recov);
         pose.rAnkleX = THREE.MathUtils.lerp(0.64, -0.34, recov);
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2373,6 +2380,7 @@ export class ProceduralCharacter {
         pose.lHipZ = (0.24 + 0.36 * st) * (1 - recov) + 0.16 * recov;
         pose.lKneeX = (0.72 * (1 - st * 0.7)) * (1 - recov) + 0.78 * recov;
         pose.lAnkleX = (0.48 + 0.28 * st) * (1 - recov) - 0.34 * recov;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2405,6 +2413,7 @@ export class ProceduralCharacter {
         pose.lHipX = (0.46 + 0.42 * st) * (1 - recov) - 0.44 * recov;
         pose.lKneeX = (0.68 * (1 - st * 0.68)) * (1 - recov) + 0.78 * recov;
         pose.lAnkleX = (0.55 + 0.24 * st) * (1 - recov) - 0.34 * recov;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2456,6 +2465,7 @@ export class ProceduralCharacter {
           THREE.MathUtils.lerp(1.04, isNet ? openPitch : openPitch - 0.52, flick) * lungePeak +
           0.14 * (1 - lungePeak);
         pose.rWristY = faceYaw * lungePeak;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2479,6 +2489,7 @@ export class ProceduralCharacter {
         pose.lHipX = 0.26;
         pose.lKneeX = 0.46;
         pose.lAnkleX = 0.24;
+        if (motionOn('m1')) this.overlayStrokeCurves(pose);
         break;
       }
 
@@ -2618,6 +2629,22 @@ export class ProceduralCharacter {
     return pose;
   }
 
+  /**
+   * M1: replace the stroke's arm / torso channels by the per-joint kinetic-chain curves
+   * (StrokeCurves.ts). Legs, bodyY / bodyPitch / bodyRoll and the head stay on the legacy pose.
+   */
+  private overlayStrokeCurves(pose: JointPose): void {
+    const vals = sampleStroke(this.animState as StrokeKind, this.animTimer - this.strokeContactTime, {
+      timeScale: this.strokeCurveScale,
+      aimYaw: this.strokeAimYawRad,
+      facePitch: this.strokeFacePitchRad,
+      stretch: this.lateralStretch,
+      side: this.lungeSide,
+    });
+    const target = pose as unknown as Record<string, number>;
+    for (const k in vals) target[k] = vals[k as keyof typeof vals]!;
+  }
+
   private blendIntoCurrentPose(target: JointPose, alpha: number): void {
     const c = this.currentPose;
     (Object.keys(c) as Array<keyof JointPose>).forEach((k) => {
@@ -2634,6 +2661,10 @@ export class ProceduralCharacter {
     this.leftShoulder.rotation.set(p.lShX, p.lShY, p.lShZ);
     this.leftElbow.rotation.set(p.lElX, 0, 0);
 
+    // M1: 'XZY' applies rShY innermost = pure twist about the upper arm (positive = internal
+    // rotation). Identical to the legacy 'XYZ' whenever rShY = 0.
+    const shOrder = motionOn('m1') ? 'XZY' : 'XYZ';
+    if (this.rightShoulder.rotation.order !== shOrder) this.rightShoulder.rotation.order = shOrder;
     this.rightShoulder.rotation.set(p.rShX, p.rShY, p.rShZ);
     this.rightElbow.rotation.set(p.rElX, p.rElY, 0);
     this.rightWrist.rotation.set(p.rWristX, p.rWristY, p.rWristZ);
