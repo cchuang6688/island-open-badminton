@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { VenueId } from '../types';
 import { COURT, getNetHeightAtX } from '../engine/CourtConstants';
+import { AdBoardRing, BoardPlacement, boardRow } from './AdBoards';
 
 export interface VenueMetadata {
   id: VenueId;
@@ -107,6 +108,9 @@ export class VenueManager {
   // Sakura drifting petals for Venue 4
   private petals: SakuraPetal[] = [];
 
+  // Courtside LED advertising board ring (fictional sponsors, animated)
+  private adBoards: AdBoardRing | null = null;
+
   constructor(scene: THREE.Scene) {
     this.scene = scene;
     this.root.add(this.lightGroup);
@@ -116,6 +120,10 @@ export class VenueManager {
 
   public loadVenue(id: VenueId): void {
     this.currentVenue = id;
+    if (this.adBoards) {
+      this.adBoards.dispose();
+      this.adBoards = null;
+    }
     this.clearGroup(this.venueGroup);
     this.clearGroup(this.lightGroup);
 
@@ -169,8 +177,14 @@ export class VenueManager {
         }
         const mat = (obj as THREE.Mesh).material;
         if (mat) {
-          if (Array.isArray(mat)) mat.forEach((m) => m.dispose());
-          else mat.dispose();
+          const disposeMat = (m: THREE.Material) => {
+            // Canvas textures are created per venue build, so free them with their material
+            const tm = m as THREE.Material & { map?: THREE.Texture | null };
+            tm.map?.dispose();
+            m.dispose();
+          };
+          if (Array.isArray(mat)) mat.forEach(disposeMat);
+          else disposeMat(mat);
         }
       });
     }
@@ -455,7 +469,7 @@ export class VenueManager {
       apronNote: 'FINALS NIGHT',
     });
 
-    this.buildPerimeterBoards(isFinalsNight);
+    this.buildAdBoardRing(isFinalsNight ? 'finals-night' : 'japan-open');
     this.buildUmpireAndServiceJudge();
     this.buildLineJudges();
     this.buildCoachStation();
@@ -546,6 +560,7 @@ export class VenueManager {
     this.venueGroup.add(backboard, hoop);
 
     this.buildLedScoreboard(0, -8.3, false);
+    this.buildAdBoardRing('school-gym');
     this.buildUmpireAndServiceJudge();
     this.buildCoachStation();
     this.buildShuttleRack();
@@ -643,6 +658,7 @@ export class VenueManager {
     }
 
     this.buildLedScoreboard(0, -8.8, false);
+    this.buildAdBoardRing('sakura-seaside');
     this.buildUmpireAndServiceJudge();
     this.buildCoachStation();
     this.buildShuttleRack();
@@ -676,48 +692,55 @@ export class VenueManager {
     });
   }
 
-  /** Intimate tournament perimeter boards closely framing the court like the Threads showcase! */
-  private buildPerimeterBoards(isFinalsNight: boolean): void {
-    const labels = [
-      { text: 'CENTRE COURT', bg: '#384152', fg: '#f8fafc' },
-      { text: 'ISLAND OPEN', bg: '#2d3646', fg: '#e2e8f0' },
-      { text: 'FEATHER & CORK', bg: '#b92b3a', fg: '#ffffff' },
-      { text: 'COURT ONE', bg: '#384152', fg: '#f8fafc' },
-      { text: 'ISLAND OPEN', bg: '#2d3646', fg: '#f8fafc' },
-    ];
+  /**
+   * Ring of animated LED perimeter advertising boards (fictional sponsors only).
+   * Ring order (for the continuous ticker): left side near->far, far end left->right,
+   * right side far->near, near end right->left. Openings are left at the near corners
+   * (player walk-on) and, per venue, around benches / scoreboards.
+   */
+  private buildAdBoardRing(venue: VenueId): void {
+    const P = 2.7; // pitch: 2.66 m boards with 4 cm seams
+    const SIDE_X = 5.6;
+    const sideZ = [6.55, 6.55 - P, 6.55 - 2 * P, 6.55 - 3 * P, 6.55 - 4 * P, 6.55 - 5 * P];
+    const left = (zs: number[]) => boardRow(zs, -SIDE_X, 'z', Math.PI / 2);
+    const right = (zs: number[]) => boardRow([...zs].reverse(), SIDE_X, 'z', -Math.PI / 2);
+    const far = (xs: number[], z: number) => boardRow(xs, z, 'x', 0);
+    const near = boardRow([P, 0, -P], 8.9, 'x', Math.PI);
 
-    const addBoard = (
-      x: number,
-      z: number,
-      w: number,
-      rotY: number,
-      spec: { text: string; bg: string; fg: string }
-    ) => {
-      const tex = this.createBannerTexture(spec.text, spec.bg, spec.fg);
-      const mat = new THREE.MeshStandardMaterial({
-        map: tex,
-        emissive: isFinalsNight ? new THREE.Color(spec.bg) : new THREE.Color(0x000000),
-        emissiveIntensity: isFinalsNight ? 0.36 : 0,
-        roughness: 0.55,
-      });
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, 0.84, 0.14), mat);
-      mesh.position.set(x, 0.42, z);
-      mesh.rotation.y = rotY;
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
-      this.venueGroup.add(mesh);
-    };
+    let placements: BoardPlacement[];
+    switch (venue) {
+      case 'school-gym':
+        // Keep the team benches (x = -5.8, |z| 2.1..4.9) open and visible
+        placements = [
+          ...left([6.55, -0.25, -6.95]),
+          ...far([-2 * P, -P, 0, P, 2 * P], -8.9),
+          ...right(sideZ),
+          ...near,
+        ];
+        break;
+      case 'sakura-seaside':
+        // Far row sits in front of the sea wall with a gap behind the scoreboard
+        placements = [
+          ...left(sideZ),
+          ...far([-4.9, -2.2, 2.2, 4.9], -9.45),
+          ...right(sideZ),
+          ...near,
+        ];
+        break;
+      default: {
+        // Far row nudged +0.6 m so its left end clears the left-hand spectator stand (x < -6.17)
+        const o = 0.6;
+        placements = [
+          ...left(sideZ),
+          ...far([-2 * P + o, -P + o, o, P + o, 2 * P + o], -8.9),
+          ...right(sideZ),
+          ...near,
+        ];
+      }
+    }
 
-    // Tighter, realistic stadium perimeter framing (eliminates empty maroon expanse on right!)
-    for (let i = 0; i < 5; i++) {
-      addBoard(-5.5 + i * 2.75, -8.85, 2.68, 0, labels[i % labels.length]);
-    }
-    for (let i = 0; i < 6; i++) {
-      addBoard(-5.55, -7.2 + i * 2.85, 2.78, Math.PI / 2, labels[(i + 0) % labels.length]);
-    }
-    for (let i = 0; i < 6; i++) {
-      addBoard(5.55, -7.2 + i * 2.85, 2.78, -Math.PI / 2, labels[(i + 2) % labels.length]);
-    }
+    this.adBoards = new AdBoardRing(venue, placements);
+    this.venueGroup.add(this.adBoards.group);
   }
 
   /** Helper to build a well-proportioned seated official NPC with legs, shoes, hair, & chair! */
@@ -1247,6 +1270,8 @@ export class VenueManager {
     if (this.crowdBodies) {
       this.updateCrowdTransforms(elapsed);
     }
+
+    this.adBoards?.update(dt);
 
     for (const p of this.petals) {
       p.mesh.position.x += (p.vx + Math.sin(elapsed * 1.4 + p.rotSpeed) * 0.25) * dt;
