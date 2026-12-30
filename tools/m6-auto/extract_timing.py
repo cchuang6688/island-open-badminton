@@ -38,6 +38,14 @@ if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 import qc_filter  # noqa: E402
 
+# Footwork stage (numpy only). The timing extractor keeps working without numpy.
+try:
+    import court_homography  # noqa: E402
+    import footwork_kinematics  # noqa: E402
+except ImportError:  # pragma: no cover
+    court_homography = None  # type: ignore
+    footwork_kinematics = None  # type: ignore
+
 # Optional CV / DSP libraries (required for full video extraction; kinematic segmenter runs on pure stdlib)
 try:
     import numpy as np
@@ -84,6 +92,36 @@ class PoseFrame:
     racket_elbow_y: float
     racket_arm_angle_deg: float  # shoulder-elbow-wrist extension or swing angle
     occluded: bool = False
+    # ---- Footwork (court-plane, metres; optional, None = not measured) -------------------------
+    # Projected through the ground-plane homography from FULL-FRAME pixels (see court_feet_from_landmarks).
+    # *_ankle_*: floor point under the ankle; *_heel_* / *_toe_*: valid only while that point is on the
+    # floor; *_contact_*: lowest image point of heel/ankle/toe (the one most likely on the floor).
+    l_ankle_x: Optional[float] = None
+    l_ankle_z: Optional[float] = None
+    r_ankle_x: Optional[float] = None
+    r_ankle_z: Optional[float] = None
+    l_heel_x: Optional[float] = None
+    l_heel_z: Optional[float] = None
+    r_heel_x: Optional[float] = None
+    r_heel_z: Optional[float] = None
+    l_toe_x: Optional[float] = None
+    l_toe_z: Optional[float] = None
+    r_toe_x: Optional[float] = None
+    r_toe_z: Optional[float] = None
+    l_contact_x: Optional[float] = None
+    l_contact_z: Optional[float] = None
+    r_contact_x: Optional[float] = None
+    r_contact_z: Optional[float] = None
+    l_foot_vis: Optional[float] = None  # mean MediaPipe visibility of 27/29/31
+    r_foot_vis: Optional[float] = None  # mean MediaPipe visibility of 28/30/32
+    l_foot_h: Optional[float] = None    # foot lift above the floor (m) when a source supplies it
+    r_foot_h: Optional[float] = None
+    pelvis_cx: Optional[float] = None   # pelvis floor point through the homography (pelvis_x/z keep the old approximation)
+    pelvis_cz: Optional[float] = None
+    pelvis_h_px: Optional[float] = None  # pelvis above the lowest foot point, full-frame pixels
+    stature_px: Optional[float] = None   # (lowest foot point - nose) / 0.92, full-frame pixels
+    hom_quality: Optional[float] = None  # homography quality 0..1 (0.5 = approximated court mapping)
+    view_quality: str = "none"           # "homography" | "approx" | "none"
 
 
 @dataclass
@@ -105,6 +143,8 @@ class VideoMeta:
     far_player: str = "Far Player"
     gender: str = "M"
     view: str = "broadcast_rear"
+    near_hand: str = "R"  # "R" / "L": racket hand of the near player (footwork FH/BH and lead foot)
+    far_hand: str = "R"
 
 
 def format_timestamp(time_s: float, fps: float) -> str:
@@ -615,7 +655,86 @@ class _PoseWrapper:
             self._model.close()
 
 
-def _pose_from_roi(pose_model: _PoseWrapper, frame_rgb: Any, x0: int, y0: int, x1: int, y1: int, frame_idx: int, fps: float, side: str) -> Optional[PoseFrame]:
+# MediaPipe foot landmarks: 27/28 ankles, 29/30 heels, 31/32 foot index (toe)
+FOOT_LANDMARKS = {"l": (27, 29, 31), "r": (28, 30, 32)}
+ANKLE_HEIGHT_RATIO = 0.039  # lateral malleolus height / stature (anthropometric mean)
+NOSE_HEIGHT_RATIO = 0.92    # nose height / stature
+
+
+def court_feet_from_landmarks(
+    px: Dict[int, Tuple[float, float, float]],
+    hom: Any = None,
+    approx_map: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Per-foot court-plane fields for a PoseFrame from FULL-FRAME pixel landmarks
+    px = {mediapipe_index: (u, v, visibility)}.
+
+    Only points on the floor are valid through a ground-plane homography, so:
+      - *_contact_*: the lowest image point (largest v) of ankle / heel / toe, projected as is
+      - *_heel_* / *_toe_*: projected as is (valid while that point is on the floor)
+      - *_ankle_*: the ankle pixel dropped vertically by ANKLE_HEIGHT_RATIO x stature_px, then projected
+        (floor point under the ankle; image verticals and the stature are foreshortened alike)
+      - pelvis_cx/cz: the pelvis pixel column at the mean image row of the two ankle floor points
+        (the pelvis is assumed to be over the feet in depth: exact standing, ~midpoint in a lunge)
+    With hom=None, `approx_map(u, v) -> (x, z)` (the old linear ROI approximation) is used instead and
+    the frame is marked view_quality="approx", hom_quality=0.5.
+    """
+    out: Dict[str, Any] = {}
+    need = [0, 23, 24] + [i for t in FOOT_LANDMARKS.values() for i in t]
+    if any(i not in px for i in need):
+        return out
+    if hom is not None:
+        mapper = hom.image_to_court
+        out["hom_quality"] = round(float(hom.quality), 4)
+        out["view_quality"] = "homography"
+    elif approx_map is not None:
+        mapper = approx_map
+        out["hom_quality"] = 0.5
+        out["view_quality"] = "approx"
+    else:
+        return out
+    lows: Dict[str, Tuple[float, float]] = {}
+    for side, (ia, ih, it) in FOOT_LANDMARKS.items():
+        pts = [px[ia], px[ih], px[it]]
+        low = max(pts, key=lambda p: p[1])
+        lows[side] = (low[0], low[1])
+        out[f"{side}_foot_vis"] = round(sum(p[2] for p in pts) / 3.0, 4)
+    v_low = max(lows["l"][1], lows["r"][1])
+    stature_px = max(1.0, (v_low - px[0][1]) / NOSE_HEIGHT_RATIO)
+    out["stature_px"] = round(stature_px, 2)
+    pu = 0.5 * (px[23][0] + px[24][0])
+    pv = 0.5 * (px[23][1] + px[24][1])
+    out["pelvis_h_px"] = round(v_low - pv, 2)
+    try:
+        for side, (ia, ih, it) in FOOT_LANDMARKS.items():
+            ua, va, _ = px[ia]
+            out[f"{side}_ankle_x"], out[f"{side}_ankle_z"] = mapper(ua, va + ANKLE_HEIGHT_RATIO * stature_px)
+            out[f"{side}_heel_x"], out[f"{side}_heel_z"] = mapper(px[ih][0], px[ih][1])
+            out[f"{side}_toe_x"], out[f"{side}_toe_z"] = mapper(px[it][0], px[it][1])
+            out[f"{side}_contact_x"], out[f"{side}_contact_z"] = mapper(*lows[side])
+        ankle_floor_v = [px[FOOT_LANDMARKS[sd][0]][1] + ANKLE_HEIGHT_RATIO * stature_px for sd in ("l", "r")]
+        out["pelvis_cx"], out["pelvis_cz"] = mapper(pu, 0.5 * (ankle_floor_v[0] + ankle_floor_v[1]))
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return {}
+    for k, v in list(out.items()):
+        if isinstance(v, float) and not math.isfinite(v):
+            return {}
+    return out
+
+
+def _pose_from_roi(
+    pose_model: _PoseWrapper,
+    frame_rgb: Any,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    frame_idx: int,
+    fps: float,
+    side: str,
+    hom: Any = None,
+) -> Optional[PoseFrame]:
     crop = frame_rgb[y0:y1, x0:x1]
     if crop.size == 0:
         return None
@@ -650,6 +769,20 @@ def _pose_from_roi(pose_model: _PoseWrapper, frame_rgb: Any, x0: int, y0: int, x
     knee_deg = _angle_deg((lm[24].x, lm[24].y), (lm[26].x, lm[26].y), (lm[28].x, lm[28].y))
     arm_deg = _angle_deg((lm[12].x, lm[12].y), (lm[14].x, lm[14].y), (lm[16].x, lm[16].y))
 
+    # Footwork fields: landmarks in FULL-FRAME pixels (ROI offset + normalised x crop size)
+    cw, ch = float(x1 - x0), float(y1 - y0)
+    full_px = {
+        i: (x0 + lm[i].x * cw, y0 + lm[i].y * ch, float(getattr(lm[i], "visibility", 0.85)))
+        for i in [0, 23, 24, 27, 28, 29, 30, 31, 32]
+        if i < len(lm)
+    }
+
+    def approx_map(u: float, v: float) -> Tuple[float, float]:
+        nx, ny = (u - x0) / cw, (v - y0) / ch
+        return (nx - 0.5) * 6.1, court_z + (ny - pelvis_ny) * scale_m
+
+    feet = court_feet_from_landmarks(full_px, hom, approx_map) if len(lm) >= 33 else {}
+
     return PoseFrame(
         frame_idx=frame_idx,
         time_s=frame_idx / fps,
@@ -665,6 +798,7 @@ def _pose_from_roi(pose_model: _PoseWrapper, frame_rgb: Any, x0: int, y0: int, x
         racket_wrist_y=r_wrist_h,
         racket_elbow_y=r_elbow_h,
         racket_arm_angle_deg=arm_deg,
+        **feet,
     )
 
 
