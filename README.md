@@ -26,3 +26,23 @@ npm run dev
 ```bash
 npm run build
 ```
+
+## Player Models
+
+Players are rendered as a rigged, skinned humanoid (`src/characters/SkinnedAvatar.ts`) that is
+**generated in code** (THREE.Bone skeleton + SkinnedMesh) and driven by the procedural motion rig,
+with an `AnimationMixer` stroke-clip layer (`src/characters/AvatarClips.ts`) on top.
+
+- `?char=procedural` switches back to the original primitive-geometry character (`?char=skinned` = default).
+- `setCharacterStyle('procedural' | 'skinned')` / `toggleCharacterStyle()` from
+  `src/characters/CharacterStyle.ts` switch live and persist the choice in `localStorage`
+  (also available in the console as `window.__islandCharacterStyle`).
+- If the skinned model cannot be built, the game falls back to the procedural body with a `console.warn`.
+
+## Credits
+
+- Player model, skeleton and stroke animation clips: original work generated procedurally in this
+  repository's code — no third-party model, texture or animation files are included.
+- Rendering: [three.js](https://github.com/mrdoob/three.js) (MIT licence).
+
+See [ASSET_CREDITS.md](ASSET_CREDITS.md) for details.

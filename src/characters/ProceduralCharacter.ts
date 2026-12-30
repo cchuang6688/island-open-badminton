@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
 import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
 import { FootworkPattern, samplePatternBody } from './FootworkPlanner';
+import { createCelMat } from './CelMaterial';
+import { SkinnedAvatar, AvatarDrive } from './SkinnedAvatar';
+import { AvatarClipKey } from './AvatarClips';
+import { getCharacterStyle, onCharacterStyleChange } from './CharacterStyle';
 
 export type AnimState =
   | 'idle'
@@ -155,27 +159,6 @@ function createNeutralPose(scale: number): JointPose {
   };
 }
 
-let sharedToonGradient: THREE.DataTexture | null = null;
-function getToonGradientMap(): THREE.DataTexture {
-  if (sharedToonGradient) return sharedToonGradient;
-  const colors = new Uint8Array([92, 158, 222, 255]);
-  const tex = new THREE.DataTexture(colors, colors.length, 1, THREE.RedFormat);
-  tex.minFilter = THREE.NearestFilter;
-  tex.magFilter = THREE.NearestFilter;
-  tex.generateMipmaps = false;
-  tex.needsUpdate = true;
-  sharedToonGradient = tex;
-  return tex;
-}
-
-function createCelMat(color: number, emissive = 0x000000): THREE.MeshToonMaterial {
-  return new THREE.MeshToonMaterial({
-    color,
-    emissive,
-    gradientMap: getToonGradientMap(),
-  });
-}
-
 /**
  * High-Detail Cel-Shaded 3D Badminton Athlete:
  * - Articulated ankles (heel-strike -> flat-plant -> toe-off, deep lunge heel-plant + inner-toe rear drag!)
@@ -309,6 +292,29 @@ export class ProceduralCharacter {
 
   private readonly heightScale: number;
 
+  /** Live characters, so setCharacterStyle() applies immediately even while the game is paused */
+  private static readonly liveInstances = new Set<WeakRef<ProceduralCharacter>>();
+  static {
+    onCharacterStyleChange(() => {
+      for (const ref of ProceduralCharacter.liveInstances) {
+        const c = ref.deref();
+        if (!c) {
+          ProceduralCharacter.liveInstances.delete(ref);
+          continue;
+        }
+        c.applyCharacterStyle();
+        c.syncAvatar(0);
+      }
+    });
+  }
+
+  /** Rigged skinned body driven by this procedural rig (null = original primitive look) */
+  private avatar: SkinnedAvatar | null = null;
+  private avatarFailed = false;
+  private avatarActive = false;
+  /** Shot type of the current stroke (picks the clear / drop / ... clip variant) */
+  private strokeShot: ShotType | null = null;
+
   constructor(id: string, team: TeamSide, slotIndex: 0 | 1, palette: CharacterPalette) {
     this.id = id;
     this.team = team;
@@ -364,6 +370,133 @@ export class ProceduralCharacter {
     this.root.add(this.bodyPivot);
     this.applyPoseToJoints(this.currentPose);
     this.snapFeetToIdeal();
+    this.applyCharacterStyle();
+    this.syncAvatar(0, true);
+    ProceduralCharacter.liveInstances.add(new WeakRef(this));
+  }
+
+  /**
+   * Switch between the skinned model and the original primitive body according to the global
+   * character style (`?char=`, localStorage, setCharacterStyle). Falls back to procedural on failure.
+   */
+  private applyCharacterStyle(): void {
+    const wantSkinned = getCharacterStyle() === 'skinned';
+    if (wantSkinned && !this.avatar && !this.avatarFailed) {
+      try {
+        this.avatar = new SkinnedAvatar(
+          {
+            root: this.root,
+            bodyPivot: this.bodyPivot,
+            torso: this.torso,
+            headGroup: this.headGroup,
+            leftShoulder: this.leftShoulder,
+            leftElbow: this.leftElbow,
+            rightShoulder: this.rightShoulder,
+            rightElbow: this.rightElbow,
+            rightWrist: this.rightWrist,
+            leftHip: this.leftHip,
+            leftKnee: this.leftKnee,
+            leftAnkle: this.leftAnkle,
+            rightHip: this.rightHip,
+            rightKnee: this.rightKnee,
+            rightAnkle: this.rightAnkle,
+            ponytailPivot: this.ponytailPivot,
+            skirtGroup: this.skirtGroup,
+            racketGroup: this.racketGroup,
+          },
+          this.palette
+        );
+        this.root.add(this.avatar.group);
+      } catch (err) {
+        console.warn('[ProceduralCharacter] skinned model failed to build, using procedural body:', err);
+        this.avatarFailed = true;
+        if (this.avatar) {
+          this.root.remove(this.avatar.group);
+          this.avatar.dispose();
+        }
+        this.avatar = null;
+      }
+    }
+    const active = wantSkinned && this.avatar !== null;
+    if (active !== this.avatarActive || !this.avatar) {
+      this.avatarActive = active;
+      this.avatar?.setActive(active);
+    }
+  }
+
+  /** Map the procedural animation state onto an avatar clip + phase (0.5 = contact) */
+  private computeAvatarDrive(): AvatarDrive {
+    const st = this.animState;
+    const timing = STROKE_TIMING[st];
+    if (timing) {
+      const c = Math.max(0.01, this.strokeContactTime);
+      const phase =
+        this.animTimer < c
+          ? 0.5 * (this.animTimer / c)
+          : 0.5 + 0.5 * Math.min(1, (this.animTimer - c) / Math.max(0.01, this.animDuration - c));
+      let clip: AvatarClipKey;
+      switch (st) {
+        case 'swing_overhead':
+          clip = this.strokeShot === 'drop' ? 'drop' : 'clear';
+          break;
+        case 'swing_smash':
+          clip = 'smash';
+          break;
+        case 'jump_smash':
+          clip = 'jumpSmash';
+          break;
+        case 'swing_backhand':
+          clip = 'backhand';
+          break;
+        case 'swing_net_touch':
+          clip = 'net';
+          break;
+        case 'swing_underhand_lunge':
+          clip = 'lift';
+          break;
+        case 'swing_serve':
+          clip = 'serve';
+          break;
+        default:
+          clip = 'drive';
+      }
+      return { clip, phase, fast: true };
+    }
+    const p = Math.min(1, this.animTimer / Math.max(0.01, this.animDuration));
+    const loop = (x: number) => ((x % 1) + 1) % 1;
+    switch (st) {
+      case 'dive':
+        return { clip: 'dive', phase: p, fast: true };
+      case 'celebrate':
+        return { clip: 'celebrate', phase: p, fast: false };
+      case 'dejected':
+        return { clip: this.collapsedFromDive ? null : 'dejected', phase: p, fast: false };
+      case 'split_step':
+        return { clip: 'split', phase: p, fast: true };
+      case 'prep_overhead':
+        return { clip: 'prepOverhead', phase: loop(this.animTimer * 0.7), fast: false };
+      case 'prep_backhand':
+        return { clip: 'prepBackhand', phase: loop(this.animTimer * 0.7), fast: false };
+      case 'prep_lunge':
+        return { clip: 'prepLunge', phase: loop(this.animTimer * 0.7), fast: false };
+      case 'run':
+        if (this.upperPrepBlend > 0.5) {
+          const clip: AvatarClipKey =
+            this.upperPrep === 'overhead' ? 'prepOverhead' : this.upperPrep === 'backhand' ? 'prepBackhand' : 'prepLunge';
+          return { clip, phase: loop(this.animTimer * 0.7), fast: false };
+        }
+        return { clip: 'run', phase: loop(this.runCycle / (Math.PI * 2)), fast: false };
+      default:
+        return { clip: 'idle', phase: loop(this.breathCycle / (Math.PI * 2)), fast: false };
+    }
+  }
+
+  /** Drive the skinned model from the (already solved) procedural rig */
+  private syncAvatar(dt: number, reset = false): void {
+    if (!this.avatar || !this.avatarActive) return;
+    if (reset) this.avatar.resetLayer();
+    else this.avatar.updateLayer(this.computeAvatarDrive(), dt);
+    this.avatar.syncFromRig();
   }
 
   private buildRig(): void {
@@ -507,6 +640,7 @@ export class ProceduralCharacter {
 
     if (p.hairStyle === 'ponytail') {
       this.ponytailPivot = new THREE.Group();
+      this.ponytailPivot.name = 'ponytail-pivot';
       this.ponytailPivot.position.set(0, 0.035, -0.128);
       const tie = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 8), trimMat);
       const tailUpper = new THREE.Mesh(new THREE.CapsuleGeometry(0.040, 0.12, 8, 12), hairMat);
@@ -1045,6 +1179,7 @@ export class ProceduralCharacter {
   }): void {
     const res = this.resolveStrokeState(opts.shotType, opts.isBackhand, opts.isJumpSmash, opts.isUnderhand);
     this.startStrokeAnim(res.state, opts.isBackhand);
+    this.strokeShot = opts.shotType;
     this.animTimer = Math.max(0, this.strokeContactTime - Math.max(0, opts.timeToContact));
     this.strokeScheduled = true;
     this.applyStrokeFace(opts.faceContact);
@@ -1087,6 +1222,7 @@ export class ProceduralCharacter {
     isBlackFlash = false
   ): void {
     this.hitCooldown = 0.25;
+    this.strokeShot = shotType;
     const isUnderhand = faceContact ? faceContact.isUnderhand : contactY < 1.28;
     const res = this.resolveStrokeState(shotType, isBackhand, isJumpSmash, isUnderhand);
 
@@ -1203,6 +1339,8 @@ export class ProceduralCharacter {
     this.syncTransform();
     this.snapFeetToIdeal();
     this.legIkBlend = 1.0;
+    this.strokeShot = null;
+    this.syncAvatar(0, true);
   }
 
   public getRacketHitOrigin(shotHeight: number): THREE.Vector3 {
@@ -1507,6 +1645,9 @@ export class ProceduralCharacter {
     }
 
     this.updateSwingTrail(dt);
+
+    this.applyCharacterStyle();
+    this.syncAvatar(dt);
 
     const dustType = this.pendingDust;
     this.pendingDust = 'none';
@@ -2612,6 +2753,7 @@ export class ProceduralCharacter {
       ponytailX: this.ponytailPivot ? this.ponytailPivot.rotation.x : 0,
       ponytailZ: this.ponytailPivot ? this.ponytailPivot.rotation.z : 0,
       isHighlightPose: this.animState === 'dive' || this.animState === 'jump_smash',
+      avatarLayer: this.avatar && this.avatarActive ? this.avatar.getLayerState() : undefined,
     };
   }
 
@@ -2667,6 +2809,12 @@ export class ProceduralCharacter {
       this.ponytailPivot.rotation.z = lerp(a.ponytailZ, b.ponytailZ, t);
     }
     this.swingTrailMesh.visible = false;
+
+    this.applyCharacterStyle();
+    if (this.avatar && this.avatarActive) {
+      this.avatar.setReplayLayer(a.avatarLayer, b.avatarLayer, t);
+      this.avatar.syncFromRig();
+    }
   }
 
   private syncTransform(): void {
@@ -2716,4 +2864,6 @@ export interface PlayerReplaySnapshot {
   ponytailX: number;
   ponytailZ: number;
   isHighlightPose: boolean;
+  /** Skinned-model clip-layer deltas (flattened quaternions) so replays show the same body motion */
+  avatarLayer?: number[];
 }
