@@ -170,6 +170,15 @@ const N4_LOOKAHEAD = 0.06;
 /** N4: leg joint angular velocity (rad/s) and acceleration (rad/s^2) limits (N0 limits: 25 rad/s, 2500 rad/s^2) */
 const N4_LEG_VEL = 24;
 const N4_LEG_ACC = 2400;
+/**
+ * N2 + N4: after the heel-first lunge strike the lead leg brakes from swing to stance in a few frames
+ * (an impact): under the N4 acceleration limit the ankle overshot its anchor by 3-6 cm and the slip
+ * re-plant lifted the lead foot again right before contact. For this long (s) after the strike the
+ * lead leg keeps only the M3 joint-speed limit.
+ */
+const N4_LUNGE_STRIKE_S = 0.08;
+/** N3: the pelvis starts back this long before the lunge stance target (FootworkPlanner.planRecovery, n3) */
+const N3_PUSH_LEAD = 0.14;
 /** N4: let the lunge recovery push lift the lead foot early when the pelvis would leave its reach (shortens the lunge stance) */
 const N4_LUNGE_EARLY_PUSH = false as boolean;
 const n4TmpA = new THREE.Vector3();
@@ -382,6 +391,8 @@ export class ProceduralCharacter {
   private legIkClamp = new Map<THREE.Object3D, number>();
   private legIkFrame = 0;
   private legIkDt = 1 / 60;
+  /** N2 + N4: lead leg in the heel-strike window of a net lunge (see N4_LUNGE_STRIKE_S) */
+  private n4LungeStrike = false;
   /** M3: the overhead scissor-kick swap is in the air (independent of the stroke state, which may end mid-swap) */
   private scissorInFlight = false;
   /** M3: eased pelvis drop that keeps every planted ankle within leg reach */
@@ -1183,7 +1194,13 @@ export class ProceduralCharacter {
    */
   private n2LungeRecoilReady(): boolean {
     if (this.animTimer - this.strokeContactTime < N2_LUNGE_STOP) return false;
-    return this.lungeStanceTimer < 0 || this.lungeStanceTimer >= getLungeStanceTarget() * N2_RECOIL_STANCE_FRAC;
+    if (this.lungeStanceTimer < 0) return true;
+    // N2 + N3: with the shorter match stance target (0.44 s) 36.5 % pushed back ~0.16 s after the heel strike
+    // and the lead foot lifted at ~0.29 s; like the N3 recovery pattern, the pelvis starts back
+    // N3_PUSH_LEAD before the stance target, so the lead foot lifts near the target
+    const target = getLungeStanceTarget();
+    const wait = motionOn('n3') ? Math.max(target * N2_RECOIL_STANCE_FRAC, target - N3_PUSH_LEAD) : target * N2_RECOIL_STANCE_FRAC;
+    return this.lungeStanceTimer >= wait;
   }
 
   /**
@@ -2348,6 +2365,7 @@ export class ProceduralCharacter {
     const m3 = m3On();
     const n4 = m3 && motionOn('n4');
     this.legIkDt = dt;
+    this.n4LungeStrike = false;
     this.legIkFrame += 1;
     this.strikeDipT += dt;
     if (this.heelRollTimer > 0) this.heelRollTimer = Math.max(0, this.heelRollTimer - dt);
@@ -2785,6 +2803,8 @@ export class ProceduralCharacter {
         rightAnkleBias = -0.42 * (this.heelRollTimer / 0.14);
       }
     }
+    this.n4LungeStrike =
+      isLungeState && motionOn('n2') && this.lungeStanceTimer >= 0 && this.lungeStanceTimer < N4_LUNGE_STRIKE_S;
     this.solveTwoBoneLegIK(
       this.rightHip,
       this.rightKnee,
@@ -2973,8 +2993,12 @@ export class ProceduralCharacter {
           const pw = prev.w ?? [0, 0, 0, 0, 0];
           w = cur.map((c, i) => {
             const want = (c - prev.v[i]) / dtl;
-            let v = THREE.MathUtils.clamp(want, pw[i] - N4_LEG_ACC * dtl, pw[i] + N4_LEG_ACC * dtl);
-            v = THREE.MathUtils.clamp(v, -N4_LEG_VEL, N4_LEG_VEL);
+            // (N2 + N4: the lunge lead leg at the heel strike keeps only the M3 45 rad/s limit)
+            const strike = this.n4LungeStrike && ankle === this.rightAnkle;
+            const acc = strike ? Infinity : N4_LEG_ACC * dtl;
+            const vel = strike ? 45 : N4_LEG_VEL;
+            let v = THREE.MathUtils.clamp(want, pw[i] - acc, pw[i] + acc);
+            v = THREE.MathUtils.clamp(v, -vel, vel);
             if (Math.abs(v - want) > 1e-6 && i < 3) clampBits |= 16;
             return v;
           });
