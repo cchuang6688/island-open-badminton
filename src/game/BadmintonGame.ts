@@ -520,6 +520,8 @@ export class BadmintonGame {
 
   // --- Player & Serve Setup ---
   private rebuildPlayers(): void {
+    for (const p of this.nearPlayers) p.dispose();
+    for (const p of this.farPlayers) p.dispose();
     while (this.playersGroup.children.length > 0) {
       this.playersGroup.remove(this.playersGroup.children[0]);
     }

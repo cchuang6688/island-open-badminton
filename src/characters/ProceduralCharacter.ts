@@ -499,6 +499,14 @@ export class ProceduralCharacter {
     this.avatar.syncFromRig();
   }
 
+  public dispose(): void {
+    if (this.avatar) {
+      this.avatar.dispose();
+      this.avatar = null;
+      this.avatarActive = false;
+    }
+  }
+
   private buildRig(): void {
     const p = this.palette;
     const skinMat = createCelMat(p.skin);
