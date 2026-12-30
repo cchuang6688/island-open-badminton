@@ -162,6 +162,13 @@ function strokeSweep(tRel: number, fwd: number): number {
 const M5_YAW_LIMIT = (80 * Math.PI) / 180;
 const M5_PITCH_LIMIT = (60 * Math.PI) / 180;
 const _m5v = new THREE.Vector3();
+/** N4: the footwork keeps every planted hip-to-ankle distance below this share of the full leg length */
+const N4_REACH_FRAC = 0.96;
+/** N4: how far ahead (s) a planted foot checks whether the pelvis will leave its reach */
+const N4_LOOKAHEAD = 0.06;
+const n4TmpA = new THREE.Vector3();
+const n4TmpB = new THREE.Vector3();
+const n4TmpC = new THREE.Vector3();
 
 /** M10: backhand-side contacts at least this x stature high are played round-the-head */
 const ROUND_HEAD_MIN_HEIGHT = 1.08;
@@ -357,6 +364,8 @@ export class ProceduralCharacter {
   private ankleSmooth = new Map<THREE.Object3D, { drag: number; step: number; yaw: number; init: boolean }>();
   /** M3: last leg-IK output per leg (joint-speed limit against one-frame leg snaps) */
   private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[] }>();
+  /** debug: which leg IK clamps bound on the last solve (bit mask per ankle) */
+  private legIkClamp = new Map<THREE.Object3D, number>();
   private legIkFrame = 0;
   private legIkDt = 1 / 60;
   /** M3: the overhead scissor-kick swap is in the air (independent of the stroke state, which may end mid-swap) */
@@ -364,6 +373,15 @@ export class ProceduralCharacter {
   /** M3: eased pelvis drop that keeps every planted ankle within leg reach */
   private reachDrop = 0;
   private leftFoot = {
+    /** N4: ankle world position solved by the leg IK on the last frame */
+    n4Ankle: new THREE.Vector3(),
+    n4AnkleOk: false,
+    /** N4: ankle travel (m) since this foot was planted */
+    n4Travel: 0,
+    /** N4: frames this foot has been planted */
+    n4Down: 0,
+    /** N4: this step's landing may be pulled inside the leg reach of the pelvis at landing */
+    n4Clamp: false,
     worldPos: new THREE.Vector3(),
     startPos: new THREE.Vector3(),
     targetPos: new THREE.Vector3(),
@@ -379,6 +397,15 @@ export class ProceduralCharacter {
     dragging: false,
   };
   private rightFoot = {
+    /** N4: ankle world position solved by the leg IK on the last frame */
+    n4Ankle: new THREE.Vector3(),
+    n4AnkleOk: false,
+    /** N4: ankle travel (m) since this foot was planted */
+    n4Travel: 0,
+    /** N4: frames this foot has been planted */
+    n4Down: 0,
+    /** N4: this step's landing may be pulled inside the leg reach of the pelvis at landing */
+    n4Clamp: false,
     worldPos: new THREE.Vector3(),
     startPos: new THREE.Vector3(),
     targetPos: new THREE.Vector3(),
@@ -1183,7 +1210,12 @@ export class ProceduralCharacter {
       const foot = st.foot === 'L' ? this.leftFoot : this.rightFoot;
       // M3 (re-planned while moving): let a foot that is still in the air land before relaunching it
       if (m3 && foot.stepping && foot.progress < 0.9 && this.patternClock - st.start < 0.12) break;
-      this.startFootStep(foot, st.target, Math.max(0.09, st.duration - (this.patternClock - st.start)), st.lift);
+      if (motionOn('n4') && (st as { n4Done?: boolean }).n4Done) {
+        // N4: this step was already taken early (predictive re-plant)
+        this.patternNextStep++;
+        continue;
+      }
+      this.startFootStep(foot, st.target, Math.max(0.09, st.duration - (this.patternClock - st.start)), st.lift, st.kind !== 'lunge');
       if (st.kind === 'lunge') {
         this.pendingDust = 'lunge';
         if (m3 && st.foot === 'R') this.lungeStepInFlight = true;
@@ -1305,6 +1337,7 @@ export class ProceduralCharacter {
       dragging: f.dragging,
       locked: planted && !f.stepping && !f.dragging,
       resid: f.resid,
+      ikClamp: this.legIkClamp.get(ankle) ?? 0,
     });
     return {
       state: this.animState as AnimState,
@@ -1828,7 +1861,8 @@ export class ProceduralCharacter {
     foot: typeof this.leftFoot,
     target: THREE.Vector3,
     duration: number,
-    liftHeight: number
+    liftHeight: number,
+    n4Clamp = true
   ): void {
     // any new step ends the scissor-kick flight (the swap itself sets it again after both launches)
     this.scissorInFlight = false;
@@ -1836,11 +1870,29 @@ export class ProceduralCharacter {
     foot.startY = m3On() ? Math.max(0, foot.worldPos.y) : 0;
     foot.startPos.y = 0;
     foot.targetPos.copy(target);
+    // N4: running steps land inside the leg reach of the pelvis at landing (not lunge / stroke stances)
+    foot.n4Clamp = motionOn('n4') && n4Clamp && this.n4StepClampState();
+    if (foot.n4Clamp) this.n4ClampLanding(this.n4Hip(foot), target, Math.max(0.09, duration), foot.targetPos);
     foot.targetPos.y = 0;
     foot.stepping = true;
     foot.progress = 0;
     foot.duration = Math.max(0.09, duration);
     foot.liftHeight = liftHeight;
+  }
+
+  /** N4: steps whose landing may be pulled into reach (the lunge and overhead / scissor stances keep their targets) */
+  private n4StepClampState(): boolean {
+    const st = this.animState;
+    return !(
+      st === 'prep_lunge' ||
+      st === 'swing_net_touch' ||
+      st === 'swing_underhand_lunge' ||
+      st === 'prep_overhead' ||
+      st === 'swing_overhead' ||
+      st === 'swing_smash' ||
+      st === 'jump_smash' ||
+      st === 'dive'
+    );
   }
 
   private snapFeetToIdeal(): void {
@@ -2157,6 +2209,63 @@ export class ProceduralCharacter {
   }
 
   /**
+   * N4: pelvis ground position `tau` seconds ahead: sampled from the running footwork pattern (its
+   * root motion is planned), otherwise extrapolated from the current velocity.
+   */
+  private n4PelvisAhead(tau: number, out: THREE.Vector3): THREE.Vector3 {
+    const pat = this.footPattern;
+    if (pat) {
+      samplePatternBody(pat, this.patternClock + tau, out);
+      out.y = 0;
+      return out;
+    }
+    return out.set(this.pos.x + this.vel.x * tau, 0, this.pos.z + this.vel.z * tau);
+  }
+
+  /** N4: leg reach (hip to ankle, world) the footwork stays inside (knee not locked straight) */
+  private n4Reach(): number {
+    return (2 * 0.41 - 0.012) * this.heightScale * N4_REACH_FRAC;
+  }
+
+  /** N4: hip-to-ankle distance of a foot anchored at `anchor` once the pelvis is at `pelvisAt` (hip height kept) */
+  private n4HipDist(hip: THREE.Object3D, anchor: THREE.Vector3, pelvisAt: THREE.Vector3): number {
+    hip.getWorldPosition(n4TmpA);
+    const hx = n4TmpA.x + (pelvisAt.x - this.pos.x);
+    const hz = n4TmpA.z + (pelvisAt.z - this.pos.z);
+    const vy = n4TmpA.y - (anchor.y + 0.056 * this.heightScale);
+    return Math.hypot(hx - anchor.x, hz - anchor.z, vy);
+  }
+
+  /**
+   * N4: pull a step landing point inside the leg reach of the pelvis at landing time (pattern strides
+   * planned for a slower pelvis landed up to 1.1 m ahead of it and then skated with the body).
+   */
+  private n4ClampLanding(hip: THREE.Object3D, target: THREE.Vector3, tau: number, out: THREE.Vector3): THREE.Vector3 {
+    const pel = this.n4PelvisAhead(tau, n4TmpB);
+    hip.getWorldPosition(n4TmpA);
+    const hx = n4TmpA.x + (pel.x - this.pos.x);
+    const hz = n4TmpA.z + (pel.z - this.pos.z);
+    const vy = Math.max(0, n4TmpA.y - 0.056 * this.heightScale);
+    const reach = this.n4Reach();
+    const rMax = Math.max(0.34 * this.heightScale, Math.sqrt(Math.max(0, reach * reach - vy * vy)));
+    const dx = target.x - hx;
+    const dz = target.z - hz;
+    const d = Math.hypot(dx, dz);
+    out.copy(target);
+    if (d > rMax) {
+      out.x = hx + (dx / d) * rMax;
+      out.z = hz + (dz / d) * rMax;
+    }
+    out.y = 0;
+    return out;
+  }
+
+  /** N4: the hip joint of a foot */
+  private n4Hip(foot: typeof this.leftFoot): THREE.Object3D {
+    return foot === this.leftFoot ? this.leftHip : this.rightHip;
+  }
+
+  /**
    * World-Space Foot-Lock & Bipedal 2-3 Step Badminton Footwork Controller:
    * - Planted shoes stay anchored to exact court world coordinates (ZERO ice-skating drift!)
    * - Steps only trigger on big badminton stride thresholds (0.58-0.66m) -> crisp 2-3 steps per corner!
@@ -2173,6 +2282,7 @@ export class ProceduralCharacter {
     const targetBlend = isAirborneOrSpecial ? 0.0 : 1.0;
     this.legIkBlend += (targetBlend - this.legIkBlend) * Math.min(1, dt * 22);
     const m3 = m3On();
+    const n4 = m3 && motionOn('n4');
     this.legIkDt = dt;
     this.legIkFrame += 1;
     this.strikeDipT += dt;
@@ -2182,6 +2292,7 @@ export class ProceduralCharacter {
 
     this.footIkSolved = !isAirborneOrSpecial;
     if (isAirborneOrSpecial) {
+      this.leftFoot.n4AnkleOk = this.rightFoot.n4AnkleOk = false;
       if (m3 && this.legIkBlend > 0.03) {
         // M3 take-off: keep the planted anchors and fade the leg IK out with legIkBlend instead of
         // dropping it in one frame (the legs used to snap to the FK pose: ~1-1.5 rad hip/knee pops on
@@ -2224,12 +2335,35 @@ export class ProceduralCharacter {
     const stepFoot = (foot: typeof this.leftFoot) => {
       if (!foot.stepping) return;
       foot.progress = Math.min(1, foot.progress + dt / foot.duration);
+      if (n4 && foot.n4Clamp && foot.progress < 0.9) {
+        // N4: keep the landing inside the reach of the pelvis at landing (the pelvis may speed up
+        // after launch); the target moves <= 2.5 m/s so the swing foot never jumps
+        const want = this.n4ClampLanding(this.n4Hip(foot), foot.targetPos, (1 - foot.progress) * foot.duration, n4TmpC);
+        const ddx = want.x - foot.targetPos.x;
+        const ddz = want.z - foot.targetPos.z;
+        const dd = Math.hypot(ddx, ddz);
+        const mx = 2.5 * dt;
+        if (dd > 1e-6) {
+          const k = Math.min(1, mx / dd);
+          foot.targetPos.x += ddx * k;
+          foot.targetPos.z += ddz * k;
+        }
+      }
       const smoothT = foot.progress * foot.progress * (3 - 2 * foot.progress);
       foot.worldPos.lerpVectors(foot.startPos, foot.targetPos, smoothT);
       foot.worldPos.y = Math.sin(foot.progress * Math.PI) * foot.liftHeight + foot.startY * (1 - smoothT);
       if (foot.progress >= 1) {
         foot.worldPos.copy(foot.targetPos);
         foot.worldPos.y = 0;
+        if (n4 && this.legIkBlend > 0.5) {
+          // N4: the swing ankle lagged its target (out of reach): the foot touches down where the leg
+          // put it instead of planting at the unreachable target and skating toward it
+          // (last frame's solved ankle: this frame's pose is still the FK pose here)
+          const ank = foot.n4Ankle;
+          if (foot.n4AnkleOk && Math.hypot(ank.x - foot.worldPos.x, ank.z - foot.worldPos.z) > 0.01) {
+            foot.worldPos.set(ank.x, 0, ank.z);
+          }
+        }
         foot.stepping = false;
         landedStep = true;
         if (m3) {
@@ -2257,6 +2391,7 @@ export class ProceduralCharacter {
     };
     stepFoot(this.leftFoot);
     stepFoot(this.rightFoot);
+    for (const f of [this.leftFoot, this.rightFoot]) f.n4Down = f.stepping ? 0 : f.n4Down + 1;
 
     // Safety tether: allow wide 1.38m stretch on extreme lateral sideline saves & 1.18m on deep lunges!
     const maxTether =
@@ -2369,6 +2504,67 @@ export class ProceduralCharacter {
       }
     }
 
+    // N4 predictive re-plant: a planted foot the pelvis will carry out of leg reach within the next
+    // ~60 ms (pattern root motion sampled, free running extrapolated) steps now, before it would hang
+    // short of its anchor and skate (the M3 catch-up below only fired once it was already out of reach).
+    // A planted ankle the leg no longer holds (off its anchor, or creeping) lifts at once.
+    if (n4 && !this.scissorInFlight && this.legIkBlend > 0.5) {
+      const pel = this.n4PelvisAhead(N4_LOOKAHEAD, new THREE.Vector3());
+      const reach = this.n4Reach();
+      const pat = this.footPattern;
+      // the pattern's own next step for a foot within 0.3 s (taken early instead of a second step)
+      const plannedFor = (side: 'L' | 'R'): FootworkPattern['steps'][number] | null => {
+        if (!pat) return null;
+        for (let i = this.patternNextStep; i < pat.steps.length; i++) {
+          const st = pat.steps[i];
+          if (st.start - this.patternClock > 0.3) break;
+          if (st.foot === side && !(st as { n4Done?: boolean }).n4Done) return st;
+        }
+        return null;
+      };
+      const takePlanned = (f: typeof this.leftFoot, st: FootworkPattern['steps'][number]) => {
+        this.startFootStep(f, st.target, Math.max(0.09, st.duration), st.lift, st.kind !== 'lunge');
+        (st as { n4Done?: boolean }).n4Done = true;
+        if (pat?.recovery && st.kind === 'push') this.lungeStanceTimer = -1;
+      };
+      if (isLungeState) {
+        // the lunge lead foot stays planted unless the leg cannot hold it, or the recovery push carries
+        // the pelvis out of its reach: then it lifts (the recovery's own push step, taken early)
+        const f = this.rightFoot;
+        if (!f.stepping && f.n4Down >= 2) {
+          const slipping = f.resid > 0.015 || f.n4Travel > 0.03;
+          const leaving = Boolean(pat?.recovery) && this.n4HipDist(this.rightHip, f.worldPos, pel) > reach;
+          if (slipping || leaving) {
+            const planned = plannedFor('R');
+            if (planned) takePlanned(f, planned);
+            else if (slipping) this.startFootStep(f, rIdeal, 0.11, 0.06);
+          }
+        }
+      } else {
+        for (const [f, other, isLeft, side] of [
+          [this.leftFoot, this.rightFoot, true, 'L'],
+          [this.rightFoot, this.leftFoot, false, 'R'],
+        ] as const) {
+          if (f.stepping) continue;
+          const slipping = f.n4Down >= 2 && (f.resid > 0.015 || f.n4Travel > 0.03);
+          if (!slipping) {
+            if (this.n4HipDist(this.n4Hip(f), f.worldPos, pel) <= reach) continue;
+            if (other.stepping && other.progress < 0.3 && horizSpeed < 2.5) continue;
+          }
+          let planned = plannedFor(side);
+          if (planned && !slipping && planned.start - this.patternClock <= N4_LOOKAHEAD * 0.5) continue; // due now
+          if (planned && planned.kind === 'lunge') planned = null;
+          if (planned) {
+            takePlanned(f, planned);
+          } else {
+            const dur = THREE.MathUtils.clamp(0.205 - horizSpeed * 0.013, 0.12, 0.19);
+            this.startFootStep(f, this.computeIdealFootWorld(isLeft, dur + 0.08), dur, horizSpeed > 2.2 ? 0.12 : 0.08);
+          }
+          break;
+        }
+      }
+    }
+
     // M3 catch-up step: a planted foot the leg can no longer reach (body ran / turned past it) skated
     // along with the hip wherever the reactive stepping above is off (footwork patterns, overhead lock,
     // split step) -- ~80% of the planted-foot slide. Step it under the body instead. Not the lunge feet
@@ -2444,19 +2640,25 @@ export class ProceduralCharacter {
       const hs = this.heightScale;
       const reach = (2 * 0.41 - 0.012) * hs;
       let need = 0;
+      let needHeld = 0;
       const hipW = new THREE.Vector3();
       for (const [f, hip] of [
         [this.leftFoot, this.leftHip],
         [this.rightFoot, this.rightHip],
       ] as const) {
         if (f.stepping) continue;
+        if (n4 && f === this.leftFoot && isLungeState) continue; // N4: the lunge rear foot drags instead
         hip.getWorldPosition(hipW);
         const d = Math.hypot(hipW.x - f.worldPos.x, hipW.z - f.worldPos.z);
         const maxHipY = f.worldPos.y + 0.056 * hs + Math.sqrt(Math.max(0, reach * reach - d * d));
         need = Math.max(need, hipW.y - maxHipY);
+        if (f.n4Down >= 3) needHeld = Math.max(needHeld, hipW.y - maxHipY);
       }
       const k = 1 - Math.exp(-dt * 40);
       this.reachDrop += (need - this.reachDrop) * (need > this.reachDrop ? k : k * 0.5);
+      // N4: a foot that has been down a few frames has no landing pop to soften: follow its reach at
+      // once, so a rising / turning pelvis never pulls that planted ankle off its anchor
+      if (n4) this.reachDrop = Math.max(this.reachDrop, needHeld);
       if (this.reachDrop > 1e-4) {
         this.bodyPivot.position.y = Math.max(0.42 * hs, this.bodyPivot.position.y - this.reachDrop);
         this.root.updateMatrixWorld(true);
@@ -2515,6 +2717,20 @@ export class ProceduralCharacter {
     );
     this.root.updateMatrixWorld(true);
     if (m3) this.updateFootResidual(isLungeState);
+    if (n4) {
+      for (const [f, ankle] of [
+        [this.leftFoot, this.leftAnkle],
+        [this.rightFoot, this.rightAnkle],
+      ] as const) {
+        ankle.getWorldPosition(n4TmpA);
+        f.n4Travel =
+          f.stepping || f.dragging || f.n4Down <= 1 || !f.n4AnkleOk
+            ? 0
+            : f.n4Travel + Math.hypot(n4TmpA.x - f.n4Ankle.x, n4TmpA.z - f.n4Ankle.z);
+        f.n4Ankle.copy(n4TmpA);
+        f.n4AnkleOk = this.legIkBlend > 0.5;
+      }
+    }
 
     if (landedStep && horizSpeed > 3.6 && this.pendingDust === 'none') {
       this.pendingDust = 'step';
@@ -2540,6 +2756,12 @@ export class ProceduralCharacter {
       }
       ankle.getWorldPosition(a);
       f.resid = Math.hypot(a.x - f.worldPos.x, a.z - f.worldPos.z);
+      if (motionOn('n4') && f.n4Down <= 1 && f.resid > 0.005 && !(isLungeState && f === this.leftFoot)) {
+        // N4 touchdown frame: the leg could not put the ankle on the landing point (reach / joint
+        // limits): the foot touches down where the leg put it
+        f.worldPos.set(a.x, 0, a.z);
+        f.resid = 0;
+      }
       if (isLungeState && f === this.leftFoot && f.resid > 0.01) {
         // rear-foot drag: the anchor slides toward the reached point at <= 1.2 m/s
         f.dragging = true;
@@ -2578,11 +2800,13 @@ export class ProceduralCharacter {
     const rel = targetInBody.sub(hip.position);
 
     const dist = THREE.MathUtils.clamp(rel.length(), 0.24, 2 * L - 0.008);
+    let clampBits = rel.length() > 2 * L - 0.008 ? 1 : rel.length() < 0.24 ? 2 : 0;
     const u = rel.clone().normalize();
 
     const cosHalf = THREE.MathUtils.clamp(dist / (2 * L), -0.999, 0.999);
     const halfAngle = Math.acos(cosHalf);
     const ikKneeX = THREE.MathUtils.clamp(2 * halfAngle, 0.10, 2.25);
+    if (2 * halfAngle > 2.25) clampBits |= 64;
 
     let ikHipZ: number;
     let ikHipX: number;
@@ -2592,10 +2816,20 @@ export class ProceduralCharacter {
       // left the planted ankle up to several cm off its anchor whenever the hip rolled (foot slide).
       const ch = Math.cos(halfAngle);
       const sh = Math.sin(halfAngle);
-      ikHipZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(u.x / Math.max(0.2, ch), -0.84, 0.84)), -0.95, 0.95);
+      // N4: wider hip roll (the pelvis yaws / rolls under a planted foot in strokes; the old 0.95 rad stop
+      // pulled such ankles off their anchors)
+      const zArg = motionOn('n4') ? 0.93 : 0.84;
+      const zLim = motionOn('n4') ? 1.2 : 0.95;
+      const zFree = Math.asin(THREE.MathUtils.clamp(u.x / Math.max(0.2, ch), -1, 1));
+      ikHipZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(u.x / Math.max(0.2, ch), -zArg, zArg)), -zLim, zLim);
+      if (Math.abs(zFree - ikHipZ) > 1e-6) clampBits |= 4;
       // after Rz(z): w = (ch·sin z, -ch·cos z, -sh); Rx(a) turns (w.y, w.z) onto (u.y, u.z)
       const a = Math.atan2(u.z, u.y) - Math.atan2(-sh, -ch * Math.cos(ikHipZ));
-      ikHipX = THREE.MathUtils.clamp(Math.atan2(Math.sin(a), Math.cos(a)), -1.85, 1.35);
+      // N4: hip flexion up to 2.4 rad relative to the pitched body pivot (the pivot carries the trunk lean,
+      // so ~125 deg true hip flexion in a deep lunge): the lunge lead leg hit
+      // the old 1.85 rad stop, so its ankle hung up to 18 cm short of the planted foot
+      ikHipX = THREE.MathUtils.clamp(Math.atan2(Math.sin(a), Math.cos(a)), motionOn('n4') ? -2.4 : -1.85, 1.35);
+      if (Math.abs(Math.atan2(Math.sin(a), Math.cos(a)) - ikHipX) > 1e-6) clampBits |= ikHipX < 0 ? 8 : 128;
     } else {
       ikHipZ = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(u.x, -0.84, 0.84)), -0.95, 0.95);
       const pitchToTarget = Math.atan2(-u.z, -u.y);
@@ -2647,7 +2881,10 @@ export class ProceduralCharacter {
       const prev = this.legIkPrev.get(ankle);
       if (prev && prev.frame === this.legIkFrame - 1) {
         const lim = 45 * this.legIkDt;
-        for (let i = 0; i < cur.length; i++) cur[i] = prev.v[i] + THREE.MathUtils.clamp(cur[i] - prev.v[i], -lim, lim);
+        for (let i = 0; i < cur.length; i++) {
+          if (Math.abs(cur[i] - prev.v[i]) > lim && i < 3) clampBits |= 16;
+          cur[i] = prev.v[i] + THREE.MathUtils.clamp(cur[i] - prev.v[i], -lim, lim);
+        }
         hip.rotation.x = cur[0];
         hip.rotation.z = cur[1];
         knee.rotation.x = cur[2];
@@ -2656,6 +2893,8 @@ export class ProceduralCharacter {
       }
       this.legIkPrev.set(ankle, { frame: this.legIkFrame, v: cur });
     }
+    if (weight < 0.98) clampBits |= 32;
+    this.legIkClamp.set(ankle, clampBits);
   }
 
   private applyRacketContactIK(weight: number): void {
