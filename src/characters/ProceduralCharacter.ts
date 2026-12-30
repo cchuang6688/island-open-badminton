@@ -4123,7 +4123,8 @@ export class ProceduralCharacter {
       stretch: this.lateralStretch,
       side: this.lungeSide,
       // N3: match-video overhead follow-through (racket below the shoulder ~140 ms after contact)
-      followThrough: motionOn('n3') ? ('n3' as const) : ('r1' as const),
+      // (with N2 the overhead stroke runs on past +120 ms: the 'n3n2' keys take the racket down themselves)
+      followThrough: motionOn('n3') ? (motionOn('n2') ? ('n3n2' as const) : ('n3' as const)) : ('r1' as const),
       lungeRelease: motionOn('n2'),
     };
   }

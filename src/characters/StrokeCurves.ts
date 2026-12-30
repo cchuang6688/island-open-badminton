@@ -102,8 +102,11 @@ export interface StrokeCurveOpts {
    * N3: overhead follow-through keys. 'n3' (match video d3): the arm keeps flexing down and adducting across
    * the body after contact so the racket head is below the shoulder ~130-150 ms after contact; 'r1' (default):
    * round-1 keys (racket still above the shoulder at +200 ms). Only swing_overhead / swing_smash differ.
+   * 'n3n2' (n3 + n2 both on): with the N2 moving contact the overhead stroke no longer hands over to running
+   * at ~+120 ms (the recovery starts after the weight transfer), so the curves themselves must take the racket
+   * below the shoulder: a slightly earlier arm drop, and the same follow-through for the round-the-head strokes.
    */
-  followThrough?: 'r1' | 'n3';
+  followThrough?: 'r1' | 'n3' | 'n3n2';
   /** N2 (motionOn('n2')): net lunges release the racket arm at the knee-flexion peak (no post-contact hold) */
   lungeRelease?: boolean;
 }
@@ -256,6 +259,45 @@ function n3OverheadShoulderKeys(smash: boolean, start: number): { rShX: CurveKey
     // rotated arm points the racket UP; the racket crosses to the non-racket side with the trunk rotation
     rShZ: seq(K(start, -0.6), R(-0.24, -0.95), pulse(-0.95, 0.3, -0.01, 11, 0.16), R(0.14, -0.2), R(0.34, -0.2)),
   };
+}
+
+/**
+ * N3 + N2: overhead follow-through when the stroke runs on past +120 ms (N2 moving contact). Same swing and
+ * contact pose as n3OverheadShoulderKeys (the pulse up to its peak at -12 ms), then the arm drops a little
+ * earlier so the racket head passes the shoulder at ~+120-140 ms on the curves alone.
+ */
+function n3n2ShoulderKeys(smash: boolean, start: number, swing: CurveKey[]): { rShX: CurveKey[]; rShZ: CurveKey[] } {
+  return {
+    rShX: seq(
+      K(start, -1.9),
+      K(-0.24, -2.42),
+      swing,
+      smash ? K(0.04, -1.95, 12.5) : K(0.04, -2.0, 12.5),
+      smash ? K(0.1, -1.2, 11) : K(0.1, -1.25, 11),
+      smash ? K(0.13, -0.82, 9) : K(0.13, -0.88, 9),
+      smash ? R(0.21, -0.55) : R(0.21, -0.6)
+    ),
+    rShZ: seq(K(start, -0.6), R(-0.24, -0.95), pulse(-0.95, 0.3, -0.01, 11, 0.16), R(0.14, -0.2), R(0.34, -0.2)),
+  };
+}
+
+function overheadTableN3N2(smash: boolean): StrokeTable {
+  const t = overheadTable(smash);
+  const swing = smash
+    ? pulse(-2.92, -1.3, -0.012, 11, 0.105, 0.33333, 1 / 3).slice(0, 2)
+    : pulse(-2.92, -1.6, -0.012, 10, 0.11, 0.33637, 1 / 3).slice(0, 2);
+  const k = n3n2ShoulderKeys(smash, t.start, swing);
+  return { ...t, tracks: { ...t.tracks, rShX: k.rShX, rShZ: k.rShZ } };
+}
+
+function roundHeadTableN3N2(smash: boolean): StrokeTable {
+  const t = roundHeadTable(smash);
+  // the round-the-head swing up to its peak (same as roundHeadTable), then the N3 + N2 follow-through
+  const swing = smash
+    ? pulse(-2.92, -0.62, -0.012, 11, 0.105, 0.33333, 1 / 3).slice(0, 2)
+    : pulse(-2.92, -1.0, -0.012, 10, 0.11, 0.33637, 1 / 3).slice(0, 2);
+  const k = n3n2ShoulderKeys(smash, t.start, swing);
+  return { ...t, tracks: { ...t.tracks, rShX: k.rShX, rShZ: k.rShZ } };
 }
 
 function overheadTable(smash: boolean): StrokeTable {
@@ -717,6 +759,16 @@ function compileStroke(src: StrokeTable): CompiledStroke {
 const COMPILED_N3: Partial<Record<StrokeKind, CompiledStroke>> = {};
 for (const kind of Object.keys(TABLES_N3) as StrokeKind[]) COMPILED_N3[kind] = compileStroke(TABLES_N3[kind]!);
 
+/** N3 + N2: tables that differ when StrokeCurveOpts.followThrough === 'n3n2' (others fall back to TABLES_N3) */
+const TABLES_N3N2: Partial<Record<StrokeKind, StrokeTable>> = {
+  swing_overhead: overheadTableN3N2(false),
+  swing_smash: overheadTableN3N2(true),
+  swing_round_head: roundHeadTableN3N2(false),
+  swing_round_head_smash: roundHeadTableN3N2(true),
+};
+const COMPILED_N3N2: Partial<Record<StrokeKind, CompiledStroke>> = {};
+for (const kind of Object.keys(TABLES_N3N2) as StrokeKind[]) COMPILED_N3N2[kind] = compileStroke(TABLES_N3N2[kind]!);
+
 const COMPILED = {} as Record<StrokeKind, CompiledStroke>;
 for (const kind of STROKE_KINDS) {
   const src = TABLES[kind];
@@ -791,7 +843,10 @@ function sampleInto(
   opts: StrokeCurveOpts | undefined,
   out: Partial<Record<CurveChannel, number>>
 ): Partial<Record<CurveChannel, number>> {
-  const cs = (opts?.followThrough === 'n3' ? COMPILED_N3[kind] : undefined) ?? COMPILED[kind];
+  const ft = opts?.followThrough;
+  const cs =
+    (ft === 'n3n2' ? COMPILED_N3N2[kind] ?? COMPILED_N3[kind] : ft === 'n3' ? COMPILED_N3[kind] : undefined) ??
+    COMPILED[kind];
   const scale = opts?.timeScale && opts.timeScale > 0 ? opts.timeScale : 1;
   const x = tRel / scale;
   for (const [ch, tr] of cs.tracks) {
