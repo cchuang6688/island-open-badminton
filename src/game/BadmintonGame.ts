@@ -42,6 +42,7 @@ import {
 } from '../engine/MovementModel';
 import { ReplayManager } from './ReplayManager';
 import { toggleCharacterStyle } from '../characters/CharacterStyle';
+import { toggleLegacyMotion } from '../characters/MotionConfig';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -226,6 +227,12 @@ export class BadmintonGame {
     // M: switch between the skinned player model and the original procedural character
     if (e.code === 'KeyM' && !e.repeat && !(e.target instanceof HTMLInputElement)) {
       toggleCharacterStyle();
+      return;
+    }
+    // N: switch between the new motion model (M1-M10) and the legacy motion
+    if (e.code === 'KeyN' && !e.repeat && !(e.target instanceof HTMLInputElement)) {
+      const on = toggleLegacyMotion();
+      console.info(`[motion] ${on ? 'new motion model' : 'legacy motion'}`);
       return;
     }
     if (this.phase === 'menu' || this.isPaused) return;
