@@ -475,6 +475,8 @@ export class ProceduralCharacter {
     resid: 0,
     /** M3: the foot is deliberately dragged this frame (lunge rear-foot drag), so it is not planted */
     dragging: false,
+    /** debug (gait probe): what launched the current / last step (see STEP_SRC) */
+    src: 0,
   };
   private rightFoot = {
     /** N4: ankle world position solved by the leg IK on the last frame */
@@ -499,6 +501,8 @@ export class ProceduralCharacter {
     resid: 0,
     /** M3: the foot is deliberately dragged this frame (lunge rear-foot drag), so it is not planted */
     dragging: false,
+    /** debug (gait probe): what launched the current / last step (see STEP_SRC) */
+    src: 0,
   };
 
   // Contact-frame IK target
@@ -1284,6 +1288,7 @@ export class ProceduralCharacter {
     const ideal = this.computeIdealFootWorld(false, 0);
     ideal.x += stopX - this.pos.x;
     ideal.z += stopZ - this.pos.z;
+    this.stepSrc = 9;
     this.startFootStep(this.rightFoot, ideal, N2_LUNGE_STEP_TIME, 0.12);
     this.lungeStepInFlight = true;
     this.pendingDust = 'lunge';
@@ -1347,6 +1352,7 @@ export class ProceduralCharacter {
         this.patternNextStep++;
         continue;
       }
+      this.stepSrc = 1;
       this.startFootStep(foot, st.target, Math.max(0.09, st.duration - (this.patternClock - st.start)), st.lift, st.kind !== 'lunge');
       if (st.kind === 'lunge') {
         this.pendingDust = 'lunge';
@@ -2000,6 +2006,8 @@ export class ProceduralCharacter {
     );
   }
 
+  /** debug (gait probe): source tag of the next startFootStep call (STEP_SRC) */
+  private stepSrc = 0;
   private startFootStep(
     foot: typeof this.leftFoot,
     target: THREE.Vector3,
@@ -2042,6 +2050,8 @@ export class ProceduralCharacter {
     foot.progress = 0;
     foot.duration = Math.max(0.09, duration);
     foot.liftHeight = liftHeight;
+    foot.src = this.stepSrc;
+    this.stepSrc = 0;
   }
 
   /** N4: steps whose landing may be pulled into reach (the lunge and overhead / scissor stances keep their targets) */
@@ -2667,11 +2677,13 @@ export class ProceduralCharacter {
     } else if (isLungeState && this.lungeRecoilTimer <= 0) {
       // Shoot lead (right) foot aggressively into the front lunge once, then LOCK HARD on the mat!
       if (!this.rightFoot.stepping && rErr > 0.42 && !this.leftFoot.stepping && !(motionOn('n2') && this.n2LungeStepPending)) {
+        this.stepSrc = 6;
         this.startFootStep(this.rightFoot, rIdeal, 0.13, 0.12);
         if (m3) this.lungeStepInFlight = true;
       }
       // Trailing (left) foot stays anchored on the mat unless stretched past 0.92m!
       if (!this.leftFoot.stepping && lErr > 0.92 && !this.rightFoot.stepping) {
+        this.stepSrc = 6;
         this.startFootStep(this.leftFoot, lIdeal, 0.16, 0.04);
       }
     } else if (isOverheadLock) {
@@ -2732,8 +2744,10 @@ export class ProceduralCharacter {
       const rightReady =
         !this.rightFoot.stepping && (!this.leftFoot.stepping || this.leftFoot.progress > (rOut ? 0.45 : 0.72));
       if (leftReady && (lErr > triggerDist || lOut) && (!rightReady || lErr >= rErr || (lOut && !rOut))) {
+        this.stepSrc = 2;
         this.startFootStep(this.leftFoot, lIdeal, stepDur, liftH);
       } else if (rightReady && (rErr > triggerDist || rOut)) {
+        this.stepSrc = 2;
         this.startFootStep(this.rightFoot, rIdeal, stepDur, liftH);
       }
     }
@@ -2758,6 +2772,7 @@ export class ProceduralCharacter {
         return null;
       };
       const takePlanned = (f: typeof this.leftFoot, st: FootworkPattern['steps'][number]) => {
+        this.stepSrc = 4;
         this.startFootStep(f, st.target, Math.max(0.09, st.duration), st.lift, st.kind !== 'lunge');
         (st as { n4Done?: boolean }).n4Done = true;
         if (pat?.recovery && st.kind === 'push') this.lungeStanceTimer = -1;
@@ -2773,7 +2788,10 @@ export class ProceduralCharacter {
           if (slipping || leaving) {
             const planned = plannedFor('R');
             if (planned) takePlanned(f, planned);
-            else if (slipping) this.startFootStep(f, rIdeal, 0.11, 0.06);
+            else if (slipping) {
+              this.stepSrc = 10;
+              this.startFootStep(f, rIdeal, 0.11, 0.06);
+            }
           }
         }
       } else {
@@ -2797,6 +2815,7 @@ export class ProceduralCharacter {
             takePlanned(f, planned);
           } else {
             const dur = THREE.MathUtils.clamp(0.205 - horizSpeed * 0.013, 0.12, 0.19);
+            this.stepSrc = slipping ? 10 : 3;
             this.startFootStep(f, this.computeIdealFootWorld(isLeft, dur + 0.08 + R3B_EXTRA_LEAD * this.r3b.w), dur, horizSpeed > 2.2 ? 0.12 : 0.08);
           }
           break;
@@ -2828,6 +2847,7 @@ export class ProceduralCharacter {
           if (f.stepping || f.resid <= 0.008) continue;
           if (other.stepping && other.progress < 0.4) continue;
           if (plannedSoon(side)) continue;
+          this.stepSrc = 5;
           this.startFootStep(f, ideal, 0.13, 0.06);
           break;
         }

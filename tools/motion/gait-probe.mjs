@@ -79,7 +79,7 @@ try {
       'swing_forehand', 'swing_backhand', 'swing_underhand_lunge', 'swing_net_touch', 'swing_serve', 'jump_smash', 'dive', 'celebrate', 'dejected'];
     const cols = ['t', 'pid', 'state', 'branch', 'speed', 'lvx', 'lvz', 'lax', 'laz', 'runCycle', 'pattern', 'recovery', 'upperPrepW',
       'lStep', 'lProg', 'rStep', 'rProg', 'lLocked', 'rLocked', 'legIkBlend', 'facingYaw', 'px', 'py', 'pz', 'lAncX', 'lAncZ', 'rAncX', 'rAncZ',
-      'brake', 'gender'];
+      'brake', 'gender', 'lSrc', 'rSrc'];
     for (const c of CH) cols.push('f_' + c);
     for (const c of CH) cols.push('t_' + c);
     for (const j of J) cols.push(j + '_x', j + '_y', j + '_z');
@@ -120,7 +120,7 @@ try {
           p.leftFoot.stepping ? 1 : 0, p.leftFoot.progress, p.rightFoot.stepping ? 1 : 0, p.rightFoot.progress,
           pr.feet.l.locked ? 1 : 0, pr.feet.r.locked ? 1 : 0, pr.legIkBlend, p.facingYaw, pr.pelvis.x, pr.pelvis.y, pr.pelvis.z,
           p.leftFoot.worldPos.x, p.leftFoot.worldPos.z, p.rightFoot.worldPos.x, p.rightFoot.worldPos.z,
-          p.brakeHoldTimer, p.palette && p.palette.gender === 'W' ? 1 : 0];
+          p.brakeHoldTimer, p.palette && p.palette.gender === 'W' ? 1 : 0, p.leftFoot.src ?? -1, p.rightFoot.src ?? -1];
         for (const c of CH) row.push(pr.pose[c] ?? NaN);
         const tg = p.__gpTarget || {};
         for (const c of CH) row.push(tg[c] ?? NaN);
