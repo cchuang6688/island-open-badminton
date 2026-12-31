@@ -342,9 +342,9 @@ FOOTWORK_BOUNDS: Dict[str, Tuple[float, float]] = {
     "time_avail_s": (0.1, 3.0),
     "step_count": (0, 10),
     "stride_mean_m": (0.05, 2.2),
-    "lunge_lead_m": (-0.2, 1.2),
+    "lunge_lead_m": (-0.2, 0.95),      # pelvis to ankle: a leg is 0.49 of stature, so more is a pelvis error
     "side_step_m": (0.0, 1.4),
-    "plant_reach_max_m": (0.0, 1.6),
+    "plant_reach_max_m": (0.0, 1.05),  # the same, and the ankle rolls ~0.1 m off the landing point over the toe
     "split_width_m": (0.1, 1.2),
     "pelvis_drop_ratio": (0.0, 0.3),
     "overlap_ratio": (0.0, 0.8),

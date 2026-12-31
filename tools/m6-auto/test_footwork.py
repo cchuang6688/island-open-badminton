@@ -571,6 +571,9 @@ class TestFootworkQc(unittest.TestCase):
         self.assertIn("source", err or "")
         _, err = qc_filter.validate_footwork_row({**row, "dist_m": 12.0})
         self.assertIn("dist_m", err or "")
+        for col in ("lunge_lead_m", "plant_reach_max_m"):   # longer than a leg
+            _, err = qc_filter.validate_footwork_row({**row, col: 1.1})
+            self.assertIn(col, err or "")
         _, err = qc_filter.validate_footwork_row({**row, "vmax_mps": 11.0})
         self.assertIn("vmax_mps", err or "")
         _, err = qc_filter.validate_footwork_row({**row, "conf": 0.4})

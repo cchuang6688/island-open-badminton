@@ -47,6 +47,8 @@
  *   move.vmax / move.accel / move.decel
  *     These are CEILINGS in the game (MovementModel), so the 90th percentile of the per-segment peaks
  *     (vmax_mps, accel_mps2, decel_mps2; split rows excluded) is used, not the median.
+ *     vmax: only moves long enough to reach the baseline top speed at the baseline accel / decel count
+ *     (dist_m >= vmax^2 / 2 * (1/accel + 1/decel) = 1.2 m); a short move is slow for lack of room.
  *     Clamps vmax [3.0, 4.6], accel [6, 14], decel [9, 20].
  *
  * Angle columns (hip_yaw_deg, foot_yaw_deg, knee_deg) are reserved in the CSV but deliberately not calibrated:
@@ -114,6 +116,8 @@ export const FIELDS = {
   'move.decel': { minSamples: 10, lo: 9, hi: 20, stat: 'p90 decel_mps2', game: 'MovementModel MOVE_PROFILE.sim.decel 15' },
 };
 const FIELD_KEYS = Object.keys(FIELDS);
+/** Shortest move that can reach the baseline top speed (m) */
+const VMAX_MIN_DIST = (DEFAULTS.move.vmax ** 2 / 2) * (1 / DEFAULTS.move.accel + 1 / DEFAULTS.move.decel);
 const STEP_WINDOW_M = 0.8;
 const REAR_FOOT_WINDOW_S = 0.3;
 const MODE_RANK = { hop: 0, drag: 1, stepin: 2 };
@@ -352,7 +356,7 @@ export function measure(rows, gender) {
   simple('splitHalfWidth', col(() => true, (r) => (r.splitWidth === null ? null : r.splitWidth / (2 * S))), median, `stature ${S} m`);
   simple('splitPelvisDrop', col(() => true, (r) => (r.pelvisDrop === null ? null : r.pelvisDrop * S)), median, `stature ${S} m`);
   const moving = (r) => r.phase !== 'split';
-  simple('move.vmax', col(moving, (r) => r.vmax), (v) => quantile(v, 0.9), 'p90 of segment peaks');
+  simple('move.vmax', col((r) => moving(r) && r.dist !== null && r.dist >= VMAX_MIN_DIST, (r) => r.vmax), (v) => quantile(v, 0.9), `p90 of segment peaks, moves >= ${VMAX_MIN_DIST.toFixed(1)} m`);
   simple('move.accel', col(moving, (r) => r.accel), (v) => quantile(v, 0.9), 'p90 of segment peaks');
   simple('move.decel', col(moving, (r) => r.decel), (v) => quantile(v, 0.9), 'p90 of segment peaks');
   return m;
@@ -652,6 +656,10 @@ function selfTest() {
   ok('M plantedReach inside [0.74, 0.92]', P.plantedReach >= 0.74 && P.plantedReach <= 0.92, String(P.plantedReach));
   ok('M rear-foot ordering hop < drag', P.rearFootHopBelow < P.rearFootDragBelow);
   ok('M net ordering two < three', P.netTwoStepDist < P.netThreeStepDist);
+
+  const short = consistent('M').filter((r) => r.vmax_mps).map((r) => ({ ...r, dist_m: '0.7', vmax_mps: '2.5' }));
+  const shortRes = run({ csv: write('short.csv', short), minConf: 0.6, allowSynthetic: false });
+  ok('short moves do not lower vmax', shortRes.M.params.move.vmax === DEFAULTS.move.vmax, String(shortRes.M.params.move.vmax));
 
   // 3. clamps: extreme data stays inside the bounds
   const wild = consistent('M').map((r) => ({ ...r, vmax_mps: r.vmax_mps ? '9' : '', plant_reach_max_m: r.plant_reach_max_m ? '1.4' : '', overlap_ratio: r.overlap_ratio ? '0.9' : '' }));
