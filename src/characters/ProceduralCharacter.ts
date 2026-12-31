@@ -392,6 +392,9 @@ export class ProceduralCharacter {
   private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[]; w?: number[] }>();
   /** R3 running gait state: low-passed run-mode weights (chasse, retreat, brake), swing signal, post-strike roll timers */
   private r3 = { wC: 0, wR: 0, wB: 0, swing: 0, init: false, landL: 0, landR: 0, runW: 0 };
+  /** R3: pelvis-yaw rate limiter state */
+  private r3YawPrev: { frame: number; v: number; w: number } | null = null;
+  private r3YawFrame = 0;
   /** R3: non-racket arm rate limiter state */
   private r3ArmPrev: { frame: number; v: number[]; w: number[] } | null = null;
   private r3ArmFrame = 0;
@@ -1930,6 +1933,7 @@ export class ProceduralCharacter {
     this.swingTrailMesh.visible = false;
     this.currentPose = createNeutralPose(this.heightScale);
     this.r3ArmPrev = null;
+    this.r3YawPrev = null;
     this.r3Up.overhead = this.r3Up.backhand = this.r3Up.lunge = 0;
     this.r3Up.overheadV = this.r3Up.backhandV = this.r3Up.lungeV = this.r3Up.sideV = 0;
     this.r3.init = false;
@@ -2236,6 +2240,8 @@ export class ProceduralCharacter {
       this.blendIntoCurrentPose(targetPose, alpha);
     }
     this.applyPoseToJoints(this.currentPose);
+    if (motionOn('r3')) this.r3LimitPelvisYaw(dt);
+    else this.r3YawPrev = null;
 
     // Keep eyes & head tracking the net/shuttle cleanly while hips turn 45°-90°!
     const rootTurn = Math.atan2(
@@ -3393,6 +3399,36 @@ export class ProceduralCharacter {
     const target = (active === lf ? 0 : Math.PI) + Math.PI * active.progress;
     const d = target - this.runCycle;
     return Math.atan2(Math.sin(d), Math.cos(d));
+  }
+
+  /**
+   * R3: pelvis yaw (bodyYaw) limited to the N0 trunk limit (14 rad/s, 1400 rad/s^2) outside strokes: the
+   * idle / run <-> prep_backhand hand-overs swing it by 1.66 rad in ~0.1 s (15-25 rad/s for a few frames).
+   * Strokes keep their kinetic chain (the pelvis leads it): there only a loose 45 rad/s cap applies.
+   */
+  private r3LimitPelvisYaw(dt: number): void {
+    const bp = this.bodyPivot.rotation;
+    const st = this.animState;
+    this.r3YawFrame += 1;
+    const prev = this.r3YawPrev;
+    const free = !STROKE_TIMING[st] && st !== 'dive' && st !== 'celebrate' && st !== 'dejected';
+    if (prev && prev.frame === this.r3YawFrame - 1 && dt > 0) {
+      let v = (bp.y - prev.v) / dt;
+      if (free) {
+        v = THREE.MathUtils.clamp(v, prev.w - 1400 * dt, prev.w + 1400 * dt);
+        v = THREE.MathUtils.clamp(v, -14, 14);
+      } else {
+        // strokes: only a loose 45 rad/s cap, so a prep -> stroke hand-over that starts while the limited
+        // yaw still lags catches up over a few frames instead of in one (stroke pelvis peaks stay < 30 rad/s)
+        v = THREE.MathUtils.clamp(v, -45, 45);
+      }
+      bp.y = prev.v + v * dt;
+      prev.w = v;
+      prev.v = bp.y;
+      prev.frame = this.r3YawFrame;
+    } else {
+      this.r3YawPrev = { frame: this.r3YawFrame, v: bp.y, w: 0 };
+    }
   }
 
   /**
