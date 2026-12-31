@@ -185,6 +185,8 @@ const N4_LUNGE_EARLY_PUSH = false as boolean;
 const n4TmpA = new THREE.Vector3();
 const n4TmpB = new THREE.Vector3();
 const n4TmpC = new THREE.Vector3();
+const r3TmpA = new THREE.Vector3();
+const r3TmpB = new THREE.Vector3();
 
 /** M10: backhand-side contacts at least this x stature high are played round-the-head */
 const ROUND_HEAD_MIN_HEIGHT = 1.08;
@@ -388,6 +390,10 @@ export class ProceduralCharacter {
   private ankleSmooth = new Map<THREE.Object3D, { drag: number; step: number; yaw: number; init: boolean }>();
   /** M3: last leg-IK output per leg (joint-speed limit against one-frame leg snaps) */
   private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[]; w?: number[] }>();
+  /** R3 running gait state: low-passed run-mode weights (chasse, retreat, brake), swing signal, post-strike roll timers */
+  private r3 = { wC: 0, wR: 0, wB: 0, swing: 0, init: false, landL: 0, landR: 0, runW: 0 };
+  /** R3: eased weight of each upper-body approach prep kind while running */
+  private r3Up = { overhead: 0, backhand: 0, lunge: 0, side: 1, overheadV: 0, backhandV: 0, lungeV: 0, sideV: 0 };
   /** debug: which leg IK clamps bound on the last solve (bit mask per ankle) */
   private legIkClamp = new Map<THREE.Object3D, number>();
   private legIkFrame = 0;
@@ -734,6 +740,8 @@ export class ProceduralCharacter {
             this.upperPrep === 'overhead' ? 'prepOverhead' : this.upperPrep === 'backhand' ? 'prepBackhand' : 'prepLunge';
           return { clip, phase: loop(this.animTimer * 0.7), fast: false };
         }
+        // R3: the clip's chest yaw (+ at u = 0) peaks when the left foot is ahead (runCycle = pi): contralateral
+        if (motionOn('r3')) return { clip: 'run', phase: loop((this.runCycle - Math.PI) / (Math.PI * 2)), fast: false };
         return { clip: 'run', phase: loop(this.runCycle / (Math.PI * 2)), fast: false };
       default:
         return { clip: 'idle', phase: loop(this.breathCycle / (Math.PI * 2)), fast: false };
@@ -2369,6 +2377,13 @@ export class ProceduralCharacter {
     this.n4LungeStrike = false;
     this.legIkFrame += 1;
     this.strikeDipT += dt;
+    // R3: weight of the running-gait foot details (ankle roll, swing-foot lift shape), eased in / out of 'run'
+    const r3Target = motionOn('r3') && this.animState === 'run' ? 1 : 0;
+    this.r3.runW += (r3Target - this.r3.runW) * Math.min(1, dt * 12);
+    if (!motionOn('r3')) this.r3.runW = 0;
+    const r3W = this.r3.runW;
+    this.r3.landL = Math.max(0, this.r3.landL - dt);
+    this.r3.landR = Math.max(0, this.r3.landR - dt);
     if (this.heelRollTimer > 0) this.heelRollTimer = Math.max(0, this.heelRollTimer - dt);
 
     this.root.updateMatrixWorld(true);
@@ -2434,7 +2449,10 @@ export class ProceduralCharacter {
       }
       const smoothT = foot.progress * foot.progress * (3 - 2 * foot.progress);
       foot.worldPos.lerpVectors(foot.startPos, foot.targetPos, smoothT);
-      foot.worldPos.y = Math.sin(foot.progress * Math.PI) * foot.liftHeight + foot.startY * (1 - smoothT);
+      // R3 (running): the foot clears the ground early in the swing (heel recovery), then comes down
+      // flatter for the strike: lift peak at ~40 % of the swing instead of 50 %
+      const liftShape = Math.sin(foot.progress * Math.PI) + 0.25 * r3W * Math.sin(foot.progress * 2 * Math.PI);
+      foot.worldPos.y = liftShape * foot.liftHeight + foot.startY * (1 - smoothT);
       if (foot.progress >= 1) {
         foot.worldPos.copy(foot.targetPos);
         foot.worldPos.y = 0;
@@ -2449,6 +2467,8 @@ export class ProceduralCharacter {
         }
         foot.stepping = false;
         landedStep = true;
+        if (foot === this.leftFoot) this.r3.landL = 0.08;
+        else this.r3.landR = 0.08;
         if (m3) {
           // Foot strike event: pelvis loads (dips) on the landing leg; a lunge lands heel first.
           // A dip still running from the other foot continues from its current depth (restarting it
@@ -2792,7 +2812,8 @@ export class ProceduralCharacter {
       this.legIkBlend,
       this.leftFoot.stepping,
       isTrailingLungeFoot,
-      leftToeYaw
+      leftToeYaw,
+      r3W > 0 ? r3W * this.r3AnkleRoll(this.leftFoot) : 0
     );
     // M3 lunge: lead foot reaches heel first (toes up) and rolls flat over ~0.14 s after the strike
     let rightAnkleBias = 0;
@@ -2815,7 +2836,7 @@ export class ProceduralCharacter {
       this.rightFoot.stepping,
       false,
       rightToeYaw,
-      rightAnkleBias
+      rightAnkleBias + (r3W > 0 ? r3W * this.r3AnkleRoll(this.rightFoot) : 0)
     );
     this.root.updateMatrixWorld(true);
     if (m3) this.updateFootResidual(isLungeState);
@@ -2963,7 +2984,8 @@ export class ProceduralCharacter {
       sm.step += ((isStepping ? 1 : 0) - sm.step) * k;
       sm.yaw += (targetToeYaw - sm.yaw) * k;
       const lim = THREE.MathUtils.lerp(0.78, 0.65, sm.step);
-      const free = THREE.MathUtils.clamp(-totalPitch + 0.16 * sm.step + ankleBias, -lim, lim);
+      // (R3 running: the swing-foot roll comes from ankleBias instead of the fixed 0.16 toe-down)
+      const free = THREE.MathUtils.clamp(-totalPitch + 0.16 * sm.step * (1 - this.r3.runW) + ankleBias, -lim, lim);
       ikAnkleX = THREE.MathUtils.lerp(free, 0.72, sm.drag);
       ikAnkleZ = THREE.MathUtils.lerp(THREE.MathUtils.clamp(-totalRoll, -0.52, 0.52), -0.42, sm.drag);
       targetToeYaw = sm.yaw;
@@ -3361,6 +3383,145 @@ export class ProceduralCharacter {
     return Math.atan2(Math.sin(d), Math.cos(d));
   }
 
+  /**
+   * R3: foot position extrapolated `tau` s ahead with its current velocity (planted feet stay put). The
+   * swing path is a smoothstep, so position and velocity are continuous at lift-off and touchdown (a
+   * look-ahead along the step itself jumped by ~0.2 m the frame a step started).
+   */
+  private r3FootAhead(f: typeof this.leftFoot, tau: number, out: THREE.Vector3): THREE.Vector3 {
+    out.copy(f.worldPos);
+    if (!f.stepping) return out;
+    const p = f.progress;
+    const dsm = (6 * p * (1 - p)) / Math.max(0.02, f.duration);
+    out.x += (f.targetPos.x - f.startPos.x) * dsm * tau;
+    out.z += (f.targetPos.z - f.startPos.z) * dsm * tau;
+    return out;
+  }
+
+  /**
+   * R3 running gait (replaces the hand-tuned 'run' branches when r3 is on). Diagnosis (gait probe, MS/WS/MD):
+   * the foot-lock IK owns the legs completely while running, so what shows is pelvis height / pitch, the
+   * feet's paths and the upper body. The old pose (1) kept the pelvis so low that the knees stayed at
+   * 70-110 deg through the whole stride, (2) showed the static braking plant on ~46 % of run frames at full
+   * speed (the 0.14 s brake timer re-fires on every per-step speed dip), (3) swung the non-racket arm with
+   * the SAME-side leg (the M3 cycle puts the left swing at 0..pi where the arm term -sin was forward) or,
+   * without a pattern, at a phase unrelated to the feet, and (4) switched between whole poses
+   * (chasse / retreat / forward / brake) in one frame (target jumps up to 2.3 rad, lShX over 25 rad/s).
+   *
+   * Here every channel is a continuous function of: the feet's fore-aft separation in the facing frame
+   * (where the IK really has / will have the feet, 50 ms ahead to cancel the pose low-pass lag) -> arm swing
+   * contralateral to the legs, pelvis / thorax counter-rotation; low-passed run-mode weights (chasse,
+   * retreat, forward) from the local velocity; trunk lean and a continuous brake weight from the smoothed
+   * acceleration along the travel direction; pelvis height that gives ~50 deg stance knees with the
+   * feet under the hip (the M3 reach drop lowers it in double support -> natural pelvis bob).
+   * The leg FK targets are last frame's IK solution, so a leg-IK blend never pops to an unrelated pose.
+   */
+  private computeRunPoseR3(pose: JointPose, dt: number, horizSpeed: number): void {
+    const r = this.r3;
+    const hs = this.heightScale;
+    const cosY = Math.cos(this.facingYaw);
+    const sinY = Math.sin(this.facingYaw);
+    const lvx = this.vel.x * cosY - this.vel.z * sinY;
+    const lvz = this.vel.x * sinY + this.vel.z * cosY;
+    const lax = this.smoothedAccel.x * cosY - this.smoothedAccel.y * sinY;
+    const laz = this.smoothedAccel.x * sinY + this.smoothedAccel.y * cosY;
+    const ss = THREE.MathUtils.smoothstep;
+
+    // gait clock for the avatar run clip / ponytail: follows the swing foot (left swing 0..pi, right
+    // swing pi..2pi) at a bounded rate instead of snapping, distance-driven while both feet are down
+    const fd = this.footPhaseDelta();
+    if (this.leftFoot.stepping || this.rightFoot.stepping) this.runCycle += THREE.MathUtils.clamp(fd, -30 * dt, 30 * dt);
+    else this.runCycle += horizSpeed * dt * (Math.PI / 0.8) * 0.25;
+
+    // run-mode weights (continuous, low-passed ~100 ms): lateral shuffle, backward retreat, forward run
+    const ratio = Math.abs(lvx) / Math.max(0.25, Math.abs(lvz));
+    const moving = ss(horizSpeed, 0.35, 1.2);
+    const wC = ss(ratio, 0.75, 1.5) * moving;
+    const wR = (1 - wC) * ss(-lvz, 0.25, 0.9);
+    // brake: sustained deceleration along the travel direction (the BWF rows peak at ~15 m/s^2)
+    const vx = this.vel.x / Math.max(1e-3, horizSpeed);
+    const vz = this.vel.z / Math.max(1e-3, horizSpeed);
+    const decel = -(this.smoothedAccel.x * vx + this.smoothedAccel.y * vz);
+    const wB = ss(decel, 6, 13) * ss(horizSpeed, 0.8, 2.0);
+    const k = r.init ? 1 - Math.exp(-dt * 10) : 1;
+    r.wC += (wC - r.wC) * k;
+    r.wR += (wR - r.wR) * k;
+    r.wB += (wB - r.wB) * (r.init ? 1 - Math.exp(-dt * (wB > r.wB ? 14 : 6)) : 1);
+    r.init = true;
+    const c = r.wC;
+    const b = r.wR;
+    const f = Math.max(0, 1 - c - b);
+    const mix = (vf: number, vc: number, vr: number) => vf * f + vc * c + vr * b;
+
+    // contralateral swing signal from the feet: g > 0 = left foot ahead of the right one
+    const lA = this.r3FootAhead(this.leftFoot, 0.05, r3TmpA);
+    const rA = this.r3FootAhead(this.rightFoot, 0.05, r3TmpB);
+    const fwdX = Math.sin(this.facingYaw);
+    const fwdZ = Math.cos(this.facingYaw);
+    const sep = (lA.x - rA.x) * fwdX + (lA.z - rA.z) * fwdZ;
+    const g = Math.tanh(sep / (0.42 * hs));
+    const amp = ss(horizSpeed, 0.4, 3.6);
+    const fwdness = Math.abs(lvz) / Math.max(0.5, horizSpeed);
+    const swing = g * amp * (0.35 + 0.65 * fwdness);
+
+    // pelvis: ~50 deg stance knee with the foot under the hip (the reach drop handles longer strides)
+    const speedN = THREE.MathUtils.clamp(horizSpeed / 4.6, 0, 1);
+    pose.bodyY = hs * (mix(0.81 - 0.025 * speedN, 0.775, 0.79) - 0.06 * r.wB);
+
+    // trunk: athletic base lean + lean into acceleration (0.5 x atan(a/g)), upright while braking
+    const accLean = THREE.MathUtils.clamp(0.5 * Math.atan2(laz, 9.81), -0.12, 0.2);
+    pose.bodyPitch = mix(0.16, 0.2, 0.08) + accLean * (1 - r.wB) - 0.12 * r.wB;
+    pose.torsoPitch = 0.1;
+    // bank into lateral acceleration (shuffle: lean into the travel side as before)
+    pose.bodyRoll = THREE.MathUtils.clamp(mix(-0.4 * Math.atan2(lax, 9.81), -lvx * 0.055 + lax * 0.012, 0), -0.26, 0.26);
+    // pelvis turns with the swing leg (left foot ahead -> left hip ahead -> yaw right), thorax counter-rotates
+    const dirC = Math.tanh(lvx / 0.6);
+    pose.bodyYaw = mix(-0.12 * swing, -0.04 * swing, -0.24 - 0.04 * swing);
+    pose.torsoYaw = mix(-0.12 + 0.24 * swing, -0.18 + dirC * 0.16, -0.22 + 0.12 * swing);
+    pose.headYaw = mix(-0.06 * swing, 0.12, 0.44);
+
+    // non-racket arm: elbow ~75 deg, swings opposite the left leg; racket arm keeps the racket up front
+    pose.lShX = mix(-0.32 + 0.48 * swing, -0.46 + 0.12 * swing, -1.86 + 0.1 * swing) - 0.12 * r.wB;
+    pose.lShZ = mix(0.36, 0.58, 0.24) + 0.24 * r.wB;
+    pose.lElX = mix(-1.25 + 0.22 * swing, -1.05, -0.5);
+    pose.rShX = mix(-0.74 - 0.16 * swing, -0.72, -1.92 - 0.08 * swing) - 0.06 * r.wB;
+    pose.rShZ = mix(-0.28, -0.34, -0.76);
+    pose.rElX = mix(-0.92, -0.96, -1.58);
+    pose.rWristX = mix(0.24, 0.18, 0.18);
+
+    // legs: the IK owns them; FK targets = last frame's IK solution (no pop when the IK blend changes)
+    for (const [ankle, hx, hz, kx, ax, az] of [
+      [this.leftAnkle, 'lHipX', 'lHipZ', 'lKneeX', 'lAnkleX', 'lAnkleZ'],
+      [this.rightAnkle, 'rHipX', 'rHipZ', 'rKneeX', 'rAnkleX', 'rAnkleZ'],
+    ] as const) {
+      const prev = this.legIkPrev.get(ankle);
+      if (!prev) continue;
+      pose[hx] = prev.v[0];
+      pose[hz] = prev.v[1];
+      pose[kx] = prev.v[2];
+      pose[ax] = prev.v[3];
+      pose[az] = prev.v[4];
+    }
+    r.swing = swing;
+  }
+
+  /**
+   * R3: swing-foot ankle roll relative to the flat foot (rad, + = toe down): toe-off plantarflexion early in
+   * the swing, then the foot comes up for the strike (heel-first in a forward run, flatter forefoot strike
+   * in a shuffle / retreat); after touchdown the strike angle rolls out over 80 ms. Smooth (C1) in progress.
+   */
+  private r3AnkleRoll(f: typeof this.leftFoot): number {
+    const r = this.r3;
+    const strike = THREE.MathUtils.lerp(-0.22, -0.04, THREE.MathUtils.clamp(r.wC + r.wR, 0, 1));
+    if (f.stepping) {
+      const u = f.progress;
+      const toe = u < 0.5 ? Math.sin(2 * Math.PI * u) ** 2 : 0;
+      return 0.42 * toe * THREE.MathUtils.smoothstep(this.vel.length(), 0.5, 2.5) + strike * THREE.MathUtils.smoothstep(u, 0.55, 0.95);
+    }
+    const land = f === this.leftFoot ? r.landL : r.landR;
+    return land > 0 ? strike * THREE.MathUtils.smoothstep(land, 0, 0.08) : 0;
+  }
+
   private computeTargetPose(dt: number, horizSpeed: number): JointPose {
     const pose = createNeutralPose(this.heightScale);
     const tiredRatio = Math.max(0, 1 - this.stamina / 45);
@@ -3373,6 +3534,7 @@ export class ProceduralCharacter {
     const coilW = easeOutCubic(this.animTimer / Math.max(0.06, this.strokeContactTime - fwd));
     const recovW = easeOutCubic((tRel - fwd) / Math.max(0.06, this.animDuration - this.strokeContactTime - fwd));
 
+    if (this.animState !== 'run') this.r3.init = false;
     switch (this.animState) {
       case 'idle': {
         const bob = Math.sin(this.breathCycle) * (0.018 + tiredRatio * 0.02);
@@ -3416,6 +3578,10 @@ export class ProceduralCharacter {
       }
 
       case 'run': {
+        if (motionOn('r3')) {
+          this.computeRunPoseR3(pose, dt, horizSpeed);
+          break;
+        }
         // Decompose velocity & acceleration into character-local frame (+Z = toward net, +X = left, -X = right)
         const cosY = Math.cos(this.facingYaw);
         const sinY = Math.sin(this.facingYaw);
@@ -4024,9 +4190,37 @@ export class ProceduralCharacter {
     const wantsUpperLayer = this.animState === 'run' && this.upperPrep !== 'none';
     const targetUpperW = wantsUpperLayer ? 1 : 0;
     this.upperPrepBlend += (targetUpperW - this.upperPrepBlend) * Math.min(1, dt * 11);
-    if (this.upperPrepBlend > 0.02 && this.animState === 'run') {
-      const w = this.upperPrepBlend;
-      if (this.upperPrep === 'overhead') {
+    // R3: each prep kind has its own eased weight, so a change of kind mid-blend (overhead <-> backhand,
+    // seen while running) cross-fades instead of swapping the arm target by up to 0.8-1 rad in one frame
+    const r3Upper = motionOn('r3');
+    if (r3Upper) {
+      // critically damped (omega 14/s: 95 % in ~0.34 s like the 11/s first-order blend, but starting with
+      // zero velocity, so the arm's peak speed is ~2.3x lower: the first-order start was ~23 rad/s on lShX)
+      const u = this.r3Up;
+      const om = 14;
+      const spring = (key: 'overhead' | 'backhand' | 'lunge' | 'side', target: number) => {
+        const vk = (key + 'V') as 'overheadV' | 'backhandV' | 'lungeV' | 'sideV';
+        const a = om * om * (target - u[key]) - 2 * om * u[vk];
+        u[vk] += a * dt;
+        u[key] += u[vk] * dt;
+      };
+      spring('overhead', wantsUpperLayer && this.upperPrep === 'overhead' ? 1 : 0);
+      spring('backhand', wantsUpperLayer && this.upperPrep === 'backhand' ? 1 : 0);
+      spring('lunge', wantsUpperLayer && this.upperPrep === 'lunge' ? 1 : 0);
+      spring('side', this.lungeSide > 0 ? 1 : 0);
+      if (this.animState !== 'run') {
+        u.overhead = u.backhand = u.lunge = 0;
+        u.overheadV = u.backhandV = u.lungeV = u.sideV = 0;
+        u.side = this.lungeSide > 0 ? 1 : 0;
+      }
+    }
+    // lunge-prep side: 1 = forehand (lungeSide > 0); eased under R3 (a side flip swapped torso yaw by 0.74 rad)
+    const sideF = r3Upper ? this.r3Up.side : this.lungeSide > 0 ? 1 : 0;
+    const bySide = (fh: number, bh: number) => (r3Upper ? bh + (fh - bh) * sideF : sideF ? fh : bh);
+    for (const kind of r3Upper ? (['overhead', 'backhand', 'lunge'] as const) : ([this.upperPrep] as const)) {
+      const w = r3Upper ? this.r3Up[kind as 'overhead' | 'backhand' | 'lunge'] : this.upperPrepBlend;
+      if (!(w > 0.02 && this.animState === 'run')) continue;
+      if (kind === 'overhead') {
         pose.torsoYaw = THREE.MathUtils.lerp(pose.torsoYaw, -0.42, w);
         pose.torsoPitch = THREE.MathUtils.lerp(pose.torsoPitch, -0.18, w);
         pose.headPitch = THREE.MathUtils.lerp(pose.headPitch, -0.38, w);
@@ -4037,7 +4231,7 @@ export class ProceduralCharacter {
         pose.rShZ = THREE.MathUtils.lerp(pose.rShZ, -0.92, w);
         pose.rElX = THREE.MathUtils.lerp(pose.rElX, -1.82, w);
         pose.rWristX = THREE.MathUtils.lerp(pose.rWristX, 0.60, w);
-      } else if (this.upperPrep === 'backhand') {
+      } else if (kind === 'backhand') {
         pose.torsoYaw = THREE.MathUtils.lerp(pose.torsoYaw, 0.56, w);
         pose.lShX = THREE.MathUtils.lerp(pose.lShX, -0.38, w);
         pose.lShZ = THREE.MathUtils.lerp(pose.lShZ, 0.72, w);
@@ -4045,13 +4239,13 @@ export class ProceduralCharacter {
         pose.rShZ = THREE.MathUtils.lerp(pose.rShZ, 0.80, w);
         pose.rElX = THREE.MathUtils.lerp(pose.rElX, -1.76, w);
         pose.rWristX = THREE.MathUtils.lerp(pose.rWristX, 0.62, w);
-      } else if (this.upperPrep === 'lunge') {
-        pose.torsoYaw = THREE.MathUtils.lerp(pose.torsoYaw, this.lungeSide > 0 ? -0.32 : 0.42, w);
+      } else if (kind === 'lunge') {
+        pose.torsoYaw = THREE.MathUtils.lerp(pose.torsoYaw, bySide(-0.32, 0.42), w);
         pose.lShX = THREE.MathUtils.lerp(pose.lShX, 0.92, w);
         pose.lShZ = THREE.MathUtils.lerp(pose.lShZ, 0.62, w);
         pose.lElX = THREE.MathUtils.lerp(pose.lElX, -0.26, w);
         pose.rShX = THREE.MathUtils.lerp(pose.rShX, -0.84, w);
-        pose.rShZ = THREE.MathUtils.lerp(pose.rShZ, this.lungeSide > 0 ? -0.22 : 0.36, w);
+        pose.rShZ = THREE.MathUtils.lerp(pose.rShZ, bySide(-0.22, 0.36), w);
         pose.rElX = THREE.MathUtils.lerp(pose.rElX, -0.26, w);
         pose.rWristX = THREE.MathUtils.lerp(pose.rWristX, 0.82, w);
       }

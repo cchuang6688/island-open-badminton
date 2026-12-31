@@ -11,6 +11,7 @@
  *   ?mm=1 / ?mm=0           -> motion matching (M8) on / off (off by default: demo database only)
  *   ?motion=r1              -> round-1 behaviour: M defaults on, all round-2 (N1-N4) features off
  *   ?motion=-n2             -> defaults without one round-2 feature (n1 dive, n2 moving contact, n3 match timing, n4 feet)
+ *   ?motion=-r3             -> without the r3 running gait (exact pre-r3 run pose)
  *
  * Priority: URL > localStorage (`island.motion`) > defaults. In the console:
  *   window.__islandMotion.set('legacy') / .set('new') / .toggle('m3') / .flags
@@ -41,23 +42,29 @@ export interface MotionFlags {
   n3: boolean;
   /** N4 (round 2): predictive foot re-planting, speed-linked stride, smoothed leg IK targets */
   n4: boolean;
+  /**
+   * R3 (running gait): continuous gait pose for the 'run' state -- arm swing contralateral to the legs and
+   * phased from where the feet really are, trunk lean / brake from acceleration, blended run modes (no
+   * branch switches), pelvis height for ~50 deg stance knees, swing-foot toe-off / strike roll
+   */
+  r3: boolean;
 }
 
 export type MotionFlagKey = keyof MotionFlags;
 
-const KEYS: MotionFlagKey[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm8', 'm10', 'n1', 'n2', 'n3', 'n4'];
+const KEYS: MotionFlagKey[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm8', 'm10', 'n1', 'n2', 'n3', 'n4', 'r3'];
 const STORAGE_KEY = 'island.motion';
 
 const DEFAULTS: MotionFlags = {
   m1: true, m2: true, m3: true, m4: true, m5: true, m6: true, m8: false, m10: true,
-  n1: true, n2: true, n3: true, n4: true,
+  n1: true, n2: true, n3: true, n4: true, r3: true,
 };
 const LEGACY: MotionFlags = {
   m1: false, m2: false, m3: false, m4: false, m5: false, m6: false, m8: false, m10: false,
-  n1: false, n2: false, n3: false, n4: false,
+  n1: false, n2: false, n3: false, n4: false, r3: false,
 };
 /** Round-1 (motion-m1-m10 + M6 timing) behaviour: every M default, no N feature. */
-const ROUND1: MotionFlags = { ...DEFAULTS, n1: false, n2: false, n3: false, n4: false };
+const ROUND1: MotionFlags = { ...DEFAULTS, n1: false, n2: false, n3: false, n4: false, r3: false };
 
 const listeners = new Set<(f: MotionFlags) => void>();
 

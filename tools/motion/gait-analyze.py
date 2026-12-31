@@ -79,11 +79,11 @@ def kinematics(D, idx):
         out[s + 'Hip'] = np.where(side >= 0, hf, -hf)
         # thigh angle from vertical in the sagittal plane (forward +)
         out[s + 'Thigh'] = np.degrees(np.arctan2(np.sum(thigh * fwd, 1), -thigh[:, 1]))
-        # foot pitch vs ground (toe down +) relative to a flat foot (sole marker 5.5 cm ahead, 2.5 cm below)
+        # foot pitch vs ground (toe down +) relative to a flat foot (sole marker 5.5 cm ahead, 5.6 cm below the ankle)
         fh = np.hypot(foot[:, 0], foot[:, 2])
-        out[s + 'FootPitch'] = np.degrees(np.arctan2(-foot[:, 1], fh)) - np.degrees(np.arctan2(0.025, 0.048))
-        # ankle: shank vs foot angle minus that of the neutral rig (ankleX = 0: foot 90+27.5 deg from shank)
-        out[s + 'Ankle'] = angle_between(-shank, foot) - (90 + np.degrees(np.arctan2(0.025, 0.048)))
+        out[s + 'FootPitch'] = np.degrees(np.arctan2(-foot[:, 1], fh)) - np.degrees(np.arctan2(0.056, 0.055))
+        # ankle dorsiflexion (+) from the neutral rig (ankleX = 0: shank-to-sole-marker angle 90 + 45.5 deg)
+        out[s + 'Ankle'] = (90 + np.degrees(np.arctan2(0.056, 0.055))) - angle_between(-shank, foot)
         out[s + 'AnkleY'] = ank[:, 1]
     lhand, lsh = vec(D, 'lHand', idx), vec(D, 'lShoulder', idx)
     arm = lhand - lsh
