@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { CharacterPalette, RacketFaceContact, ShotType, TeamSide } from '../types';
-import { LUNGE_RECOIL_TIME } from '../engine/MovementModel';
+import { LUNGE_RECOIL_TIME, approachSpeed, stepVelocity } from '../engine/MovementModel';
 import { N2_LUNGE_STEP_TIME, N2_LUNGE_STOP, N2_OH_LAND, N2_RECOIL_STANCE_FRAC } from './ContactMotion';
 import { FootworkPattern, getLungeStanceTarget, lungeLeadFore, samplePatternBody, m3On } from './FootworkPlanner';
 import { footworkParams } from './M6FootworkParams';
@@ -188,6 +188,7 @@ const n4TmpC = new THREE.Vector3();
 const r3TmpA = new THREE.Vector3();
 const r3TmpB = new THREE.Vector3();
 const r3bTmp = new THREE.Vector3();
+const r3cPel = new THREE.Vector3();
 /** R3b: rear-foot heel rise (world m per heightScale) at full push-off; ball of the foot this far ahead of the ankle */
 const R3B_HEEL_MAX = 0.075;
 const R3B_BALL = 0.13;
@@ -211,6 +212,46 @@ if (typeof window !== 'undefined') (window as unknown as { __r3bRacket?: typeof 
 function r3bOn(): boolean {
   return motionOn('r3') && motionOn('r3b');
 }
+
+/** R3c switch: round-3 running gait (cadence-driven free running, higher pelvis; only inside r3 + r3b) */
+function r3cOn(): boolean {
+  return motionOn('r3') && motionOn('r3b') && motionOn('r3c');
+}
+/** R3c: free running uses the cadence gait at or above this speed (m/s) and leaves it below R3C_EXIT_SPEED */
+const R3C_MIN_SPEED = 1.6;
+const R3C_EXIT_SPEED = 1.25;
+/**
+ * R3c: running cadence (steps/s) from speed: ~2.7 at 2 m/s, ~2.9 at 3 m/s, ~3.1 at 4 m/s, ~3.3 at 5 m/s
+ * (human running 2.6-3.2 steps/s at 3-5 m/s; the BWF rows: 1.2-1.3 m strides at 2.5-3.2 m/s)
+ */
+function r3cCadence(v: number): number {
+  return THREE.MathUtils.clamp(2.35 + 0.19 * v, 2.6, 3.4);
+}
+/** R3c: stance time (s) from speed (Novacheck 1998: ~0.20-0.25 s at 3-4 m/s; a bit longer at badminton speeds) */
+function r3cStance(v: number): number {
+  return THREE.MathUtils.clamp(0.33 - 0.035 * v, 0.17, 0.28);
+}
+/** R3c: share of the contact length the foot lands ahead of its hip (the rest it travels behind before toe-off) */
+const R3C_TD_SHARE = 0.45;
+/** R3c: half the step width while running (feet near the travel line, x heightScale) */
+const R3C_HALF_WIDTH = 0.11;
+/** R3c: running pelvis height (x heightScale) at speed: hip-to-ankle ~0.76 L2 -> stance knee ~45-50 deg at mid-stance */
+const R3C_PELVIS_Y = 0.85;
+/** R3c: a pattern step the N4 re-plant takes early swings at most this much longer to keep its planned landing (s) */
+const R3C_EARLY_EXTRA = 0.15;
+/** R3c: a planted foot may lift while the other foot is still in the air if that one lands within this (s): flight phase */
+const R3C_MAX_FLIGHT = 0.16;
+/** R3c: flight time (s) between one foot's push-off and the other's touch-down at full speed (none below 2 m/s) */
+const R3C_FLIGHT = 0.07;
+/** R3c: longest running swing (s), and how fast (m/s) a swing re-aims its landing */
+const R3C_MAX_SWING = 0.4;
+const R3C_AIM_RATE = 8;
+/** R3c: a running step lands at most this share of the full leg length from its hip (knee ~34 deg at touch-down) */
+const R3C_TD_REACH = 0.955;
+/** R3c: a foot that has just touched down is not lifted again by the reach checks for this long (s) */
+const R3C_SETTLE = 0.05;
+/** R3c: how far (x heightScale) the running pelvis may dip below its target to keep a planted foot in reach */
+const R3C_DIP = 0.04;
 
 /** M10: backhand-side contacts at least this x stature high are played round-the-head */
 const ROUND_HEAD_MIN_HEIGHT = 1.08;
@@ -432,6 +473,11 @@ export class ProceduralCharacter {
     expL: 1,
     expR: 1,
   };
+  /**
+   * R3c state: gait clock (s), each foot's last touch-down time on it, and whether free running is
+   * currently on the cadence gait (hysteresis between R3C_EXIT_SPEED and R3C_MIN_SPEED)
+   */
+  private r3c = { clock: 0, landL: -1, landR: -1, on: false, w: 0, endW: 0, intentT: -1 };
   /** R3: pelvis-yaw rate limiter state */
   private r3YawPrev: { frame: number; v: number; w: number } | null = null;
   private r3YawFrame = 0;
@@ -477,6 +523,8 @@ export class ProceduralCharacter {
     dragging: false,
     /** debug (gait probe): what launched the current / last step (see STEP_SRC) */
     src: 0,
+    /** R3c: a free-running cadence step that keeps re-aiming its landing at the predicted pelvis */
+    r3cAim: false,
   };
   private rightFoot = {
     /** N4: ankle world position solved by the leg IK on the last frame */
@@ -503,6 +551,8 @@ export class ProceduralCharacter {
     dragging: false,
     /** debug (gait probe): what launched the current / last step (see STEP_SRC) */
     src: 0,
+    /** R3c: a free-running cadence step that keeps re-aiming its landing at the predicted pelvis */
+    r3cAim: false,
   };
 
   // Contact-frame IK target
@@ -1353,7 +1403,7 @@ export class ProceduralCharacter {
         continue;
       }
       this.stepSrc = 1;
-      this.startFootStep(foot, st.target, Math.max(0.09, st.duration - (this.patternClock - st.start)), st.lift, st.kind !== 'lunge');
+      this.startFootStep(foot, this.r3cPatternTarget(pat, st), Math.max(0.09, st.duration - (this.patternClock - st.start)), st.lift, st.kind !== 'lunge');
       if (st.kind === 'lunge') {
         this.pendingDust = 'lunge';
         if (m3 && st.foot === 'R') this.lungeStepInFlight = true;
@@ -2052,6 +2102,7 @@ export class ProceduralCharacter {
     foot.liftHeight = liftHeight;
     foot.src = this.stepSrc;
     this.stepSrc = 0;
+    foot.r3cAim = false;
   }
 
   /** N4: steps whose landing may be pulled into reach (the lunge and overhead / scissor stances keep their targets) */
@@ -2397,7 +2448,41 @@ export class ProceduralCharacter {
       out.y = 0;
       return out;
     }
+    // R3c: free running follows the movement model toward its goal (acceleration / braking), not a straight
+    // constant-velocity line (an accelerating pelvis ran past steps aimed at the linear prediction)
+    if (r3cOn() && this.animState === 'run' && this.r3c.intentT >= 0 && this.r3c.clock - this.r3c.intentT < 0.1) {
+      return this.r3cPredictPelvis(tau, out);
+    }
     return out.set(this.pos.x + this.vel.x * tau, 0, this.pos.z + this.vel.z * tau);
+  }
+
+  /** R3c: pelvis ground position `tau` s ahead, integrating the game's movement model toward the stored intent */
+  private r3cPredictPelvis(tau: number, out: THREE.Vector3, each?: (t: number, p: THREE.Vector3) => boolean): THREE.Vector3 {
+    const it = this.mmIntent;
+    const lim = it.limits;
+    let x = this.pos.x;
+    let z = this.pos.z;
+    if (!lim || tau <= 0) return out.set(x, 0, z);
+    const vel = { x: this.vel.x, z: this.vel.z };
+    const n = Math.max(1, Math.ceil(tau * 60));
+    const h = tau / n;
+    for (let i = 0; i < n; i++) {
+      let dx = it.x;
+      let dz = it.z;
+      if (it.mode === 'goal') {
+        dx = it.x - x;
+        dz = it.z - z;
+        const d = Math.hypot(dx, dz);
+        const sp = d > 0.08 ? approachSpeed(d, lim) : 0;
+        dx = d > 0.08 ? (dx / d) * sp : 0;
+        dz = d > 0.08 ? (dz / d) * sp : 0;
+      }
+      stepVelocity(vel, dx, dz, lim, h);
+      x += vel.x * h;
+      z += vel.z * h;
+      if (each && each((i + 1) * h, out.set(x, 0, z))) return out;
+    }
+    return out.set(x, 0, z);
   }
 
   /** N4: leg reach (hip to ankle, world) the footwork stays inside (knee not locked straight) */
@@ -2416,6 +2501,8 @@ export class ProceduralCharacter {
     let vy = n4TmpA.y - (anchor.y + 0.056 * this.heightScale);
     // R3b: a rear foot may rise onto its ball before it has to leave (heel rise shortens the hip-ankle height)
     if (this.r3b.w > 0) vy = Math.max(0, vy - this.r3bHeelAllowance(anchor, pelvisAt));
+    // R3c: the running pelvis may dip a little to keep a planted foot (the M3 reach drop lowers it)
+    if (this.r3c.w > 0) vy = Math.max(0, vy - R3C_DIP * this.heightScale * this.r3c.w);
     return Math.hypot(hx - anchor.x, hz - anchor.z, vy);
   }
 
@@ -2460,13 +2547,13 @@ export class ProceduralCharacter {
    * N4: pull a step landing point inside the leg reach of the pelvis at landing time (pattern strides
    * planned for a slower pelvis landed up to 1.1 m ahead of it and then skated with the body).
    */
-  private n4ClampLanding(hip: THREE.Object3D, target: THREE.Vector3, tau: number, out: THREE.Vector3): THREE.Vector3 {
+  private n4ClampLanding(hip: THREE.Object3D, target: THREE.Vector3, tau: number, out: THREE.Vector3, reachIn?: number): THREE.Vector3 {
     const pel = this.n4PelvisAhead(tau, n4TmpB);
     hip.getWorldPosition(n4TmpA);
     const hx = n4TmpA.x + (pel.x - this.pos.x);
     const hz = n4TmpA.z + (pel.z - this.pos.z);
-    const vy = Math.max(0, n4TmpA.y - 0.056 * this.heightScale);
-    const reach = this.n4Reach();
+    const vy = Math.max(0, n4TmpA.y - 0.056 * this.heightScale - (this.r3c.w > 0 ? R3C_DIP * this.heightScale * this.r3c.w : 0));
+    const reach = reachIn ?? this.n4Reach();
     const rMax = Math.max(0.34 * this.heightScale, Math.sqrt(Math.max(0, reach * reach - vy * vy)));
     const dx = target.x - hx;
     const dz = target.z - hz;
@@ -2478,6 +2565,117 @@ export class ProceduralCharacter {
     }
     out.y = 0;
     return out;
+  }
+
+  /**
+   * R3c free running: a planted foot lifts once it has been down for the stance time of the current speed
+   * (or the leg can no longer hold it), and only while the other foot is planted or about to land (so the
+   * gait alternates with a short flight phase at speed instead of both feet churning in the air).
+   */
+  private r3cFreeRunStep(horizSpeed: number): void {
+    const ts = r3cStance(horizSpeed);
+    const now = this.r3c.clock;
+    const remain = (f: typeof this.leftFoot) => (f.stepping ? (1 - f.progress) * f.duration : 0);
+    const sp = Math.max(0.3, horizSpeed);
+    type Foot = ProceduralCharacter['leftFoot'];
+    let best: { f: Foot; isLeft: boolean; score: number } | null = null;
+    for (const [f, other, isLeft, land] of [
+      [this.leftFoot, this.rightFoot, true, this.r3c.landL],
+      [this.rightFoot, this.leftFoot, false, this.r3c.landR],
+    ] as const) {
+      if (f.stepping) continue;
+      // (a foot that just landed first gets the reach drop: it lands at the front of its reach)
+      const out = f.resid > 0.012 && this.r3cSinceLand(f) >= R3C_SETTLE;
+      const elapsed = land < 0 ? 9 : now - land;
+      if (!out && elapsed < ts) continue;
+      if (!out && remain(other) > R3C_MAX_FLIGHT) continue;
+      // the foot further behind the pelvis goes first
+      const behind = ((this.pos.x - f.worldPos.x) * this.vel.x + (this.pos.z - f.worldPos.z) * this.vel.z) / sp;
+      const score = (out ? 10 : 0) + behind;
+      if (!best || score > best.score) best = { f, isLeft, score };
+    }
+    if (!best) return;
+    this.stepSrc = 2;
+    this.r3cLaunch(best.f, best.isLeft, horizSpeed);
+  }
+
+  /**
+   * R3c: launch one running step: swing time from the cadence (two step intervals minus the stance), landing
+   * where the pelvis will be at touch-down plus the touch-down share of the contact length ahead (the N4
+   * landing clamp keeps it inside the leg reach), feet near the travel line.
+   */
+  private r3cLaunch(f: typeof this.leftFoot, isLeft: boolean, horizSpeed: number): void {
+    // (cadence from the speed the pelvis will have over the step: an accelerating pelvis outran long swings)
+    let v = Math.max(0.3, horizSpeed);
+    if (this.r3c.intentT >= 0 && this.r3c.clock - this.r3c.intentT < 0.1) {
+      const p = this.r3cPredictPelvis(0.3, r3cPel);
+      v = Math.max(v, Math.hypot(p.x - this.pos.x, p.z - this.pos.z) / 0.3);
+    }
+    const ts = r3cStance(v);
+    const iv = 1 / r3cCadence(v);
+    let swing = THREE.MathUtils.clamp(2 * iv - ts, 0.2, R3C_MAX_SWING);
+    // land a short flight after the other foot has to leave (it is pushed off at the back of its reach): a
+    // fixed swing either left both feet in the air for long or landed while the other foot was still mid-stance
+    const other = isLeft ? this.rightFoot : this.leftFoot;
+    const fl = R3C_FLIGHT * THREE.MathUtils.smoothstep(v, 2.0, 4.0);
+    if (other.stepping) {
+      swing = THREE.MathUtils.clamp((1 - other.progress) * other.duration + ts + fl, 0.2, R3C_MAX_SWING);
+    } else if (this.r3c.intentT >= 0 && this.r3c.clock - this.r3c.intentT < 0.1) {
+      const hip = this.n4Hip(other);
+      const reach = this.n4Reach();
+      let leave = 0.5;
+      this.r3cPredictPelvis(0.5, r3cPel, (t, p) => {
+        if (this.n4HipDist(hip, other.worldPos, p) <= reach) return false;
+        leave = t;
+        return true;
+      });
+      swing = THREE.MathUtils.clamp(Math.min(swing, leave + fl), 0.2, R3C_MAX_SWING);
+    }
+    const target = this.r3cAimPoint(isLeft, swing, r3bTmp);
+    this.startFootStep(f, target, swing, horizSpeed > 2.2 ? 0.13 : 0.1);
+    f.r3cAim = true;
+  }
+
+  /** R3c: time since a foot's last touch-down (s; large when unknown) */
+  private r3cSinceLand(f: { stepping: boolean }): number {
+    const land = f === this.leftFoot ? this.r3c.landL : this.r3c.landR;
+    return land < 0 ? 9 : this.r3c.clock - land;
+  }
+
+  /** R3c: landing point of a cadence step that lands in `tau` s (pelvis prediction + touch-down lead + step width) */
+  private r3cAimPoint(isLeft: boolean, tau: number, out: THREE.Vector3): THREE.Vector3 {
+    const pel = this.n4PelvisAhead(tau, out);
+    const v = Math.hypot(this.vel.x, this.vel.z);
+    if (v < 0.3) return pel;
+    const ahead = R3C_TD_SHARE * v * r3cStance(v);
+    const side = (isLeft ? 1 : -1) * R3C_HALF_WIDTH * this.heightScale;
+    pel.x += (this.vel.x / v) * ahead + Math.cos(this.facingYaw) * side;
+    pel.z += (this.vel.z / v) * ahead - Math.sin(this.facingYaw) * side;
+    return pel;
+  }
+
+  /**
+   * R3c: landing point of a pattern step. The intermediate steps of an approach (not the last step, not a
+   * lunge, not a lunge recovery) land at least the running touch-down lead ahead of where the pattern puts
+   * the pelvis at their landing, so the pelvis then travels over the planted foot (a stance) instead of the
+   * foot touching down beside / behind the hip and being lifted again at once.
+   */
+  private r3cPatternTarget(pat: FootworkPattern, st: FootworkPattern['steps'][number]): THREE.Vector3 {
+    if (!r3cOn() || st.kind === 'lunge' || pat.recovery || st === pat.steps[pat.steps.length - 1]) return st.target;
+    const land = st.start + st.duration;
+    const a = samplePatternBody(pat, land, r3cPel) ? null : r3cPel.clone();
+    if (!a) return st.target;
+    samplePatternBody(pat, land + 0.05, r3cPel);
+    const dx = r3cPel.x - a.x;
+    const dz = r3cPel.z - a.z;
+    const v = Math.hypot(dx, dz) / 0.05;
+    if (v < 1.5) return st.target;
+    const ux = dx / (v * 0.05);
+    const uz = dz / (v * 0.05);
+    const want = R3C_TD_SHARE * v * r3cStance(v);
+    const ahead = (st.target.x - a.x) * ux + (st.target.z - a.z) * uz;
+    if (ahead >= want) return st.target;
+    return new THREE.Vector3(st.target.x + ux * (want - ahead), 0, st.target.z + uz * (want - ahead));
   }
 
   /** N4: the hip joint of a foot */
@@ -2515,6 +2713,20 @@ export class ProceduralCharacter {
     // R3b stride weight: covering distance (not the quick small steps near the shuttle)
     this.r3b.w = r3bOn() ? r3W * THREE.MathUtils.smoothstep(horizSpeed, 1.2, 3.0) : 0;
     if (this.r3b.w <= 0) this.r3b.heelL = this.r3b.heelR = 0;
+    // R3c: covering-distance weight (higher pelvis, cadence gait) and the end-of-movement weight (lower again
+    // in the last steps before a stroke / lunge)
+    const r3c = r3cOn();
+    this.r3c.clock += dt;
+    if (r3c) {
+      this.r3c.w = r3W * THREE.MathUtils.smoothstep(horizSpeed, 1.0, 2.6);
+      const pat = this.footPattern;
+      const left = pat ? pat.totalTime - this.patternClock : 9;
+      this.r3c.endW = Math.max(1 - THREE.MathUtils.smoothstep(left, 0.12, 0.4), this.r3.wB);
+      if (this.r3c.on ? horizSpeed < R3C_EXIT_SPEED : horizSpeed >= R3C_MIN_SPEED) this.r3c.on = !this.r3c.on;
+    } else {
+      this.r3c.w = this.r3c.endW = 0;
+      this.r3c.on = false;
+    }
     this.r3.landL = Math.max(0, this.r3.landL - dt);
     this.r3.landR = Math.max(0, this.r3.landR - dt);
     if (this.heelRollTimer > 0) this.heelRollTimer = Math.max(0, this.heelRollTimer - dt);
@@ -2568,6 +2780,24 @@ export class ProceduralCharacter {
     const stepFoot = (foot: typeof this.leftFoot) => {
       if (!foot.stepping) return;
       foot.progress = Math.min(1, foot.progress + dt / foot.duration);
+      if (foot.r3cAim && foot.progress < 0.85 && this.animState === 'run' && r3cOn()) {
+        // R3c: the pelvis accelerates / brakes / turns during a long running swing: keep the landing aimed
+        // ahead of where the pelvis will be at touch-down (target moves <= R3C_AIM_RATE)
+        const tau = (1 - foot.progress) * foot.duration;
+        const want = this.n4ClampLanding(
+          this.n4Hip(foot),
+          this.r3cAimPoint(foot === this.leftFoot, tau, r3cPel),
+          tau,
+          r3cPel,
+          2 * 0.41 * this.heightScale * R3C_TD_REACH
+        );
+        const ddx = want.x - foot.targetPos.x;
+        const ddz = want.z - foot.targetPos.z;
+        const dd = Math.hypot(ddx, ddz);
+        const k = dd > 1e-6 ? Math.min(1, (R3C_AIM_RATE * dt) / dd) : 0;
+        foot.targetPos.x += ddx * k;
+        foot.targetPos.z += ddz * k;
+      }
       if (n4 && foot.n4Clamp && foot.progress < 0.9) {
         // N4: keep the landing inside the reach of the pelvis at landing (the pelvis may speed up
         // after launch); the target moves <= 2.5 m/s so the swing foot never jumps
@@ -2610,6 +2840,8 @@ export class ProceduralCharacter {
         landedStep = true;
         if (foot === this.leftFoot) this.r3.landL = 0.08;
         else this.r3.landR = 0.08;
+        if (foot === this.leftFoot) this.r3c.landL = this.r3c.clock;
+        else this.r3c.landR = this.r3c.clock;
         if (m3) {
           // Foot strike event: pelvis loads (dips) on the landing leg; a lunge lands heel first.
           // A dip still running from the other foot continues from its current depth (restarting it
@@ -2720,6 +2952,9 @@ export class ProceduralCharacter {
         if (rErr > 0.72) this.startFootStep(this.rightFoot, rIdeal, 0.15, 0.09);
         else if (lErr > 0.72) this.startFootStep(this.leftFoot, lIdeal, 0.15, 0.09);
       }
+    } else if (r3c && this.r3c.on && this.animState === 'run' && this.lungeRecoilTimer <= 0 && this.legIkBlend > 0.5) {
+      // R3c: free running on a speed-dependent cadence (see r3cFreeRunStep)
+      this.r3cFreeRunStep(horizSpeed);
     } else if (this.animState !== 'split_step') {
       // Crisp 2-3 big badminton steps across court (zero tiny jogging treadmill steps!)
       const triggerDist =
@@ -2773,7 +3008,9 @@ export class ProceduralCharacter {
       };
       const takePlanned = (f: typeof this.leftFoot, st: FootworkPattern['steps'][number]) => {
         this.stepSrc = 4;
-        this.startFootStep(f, st.target, Math.max(0.09, st.duration), st.lift, st.kind !== 'lunge');
+        // (R3c: it keeps its planned landing time: a longer swing instead of an early landing and a second step)
+        const dur = r3cOn() ? THREE.MathUtils.clamp(st.start + st.duration - this.patternClock, st.duration, st.duration + R3C_EARLY_EXTRA) : st.duration;
+        this.startFootStep(f, pat ? this.r3cPatternTarget(pat, st) : st.target, Math.max(0.09, dur), st.lift, st.kind !== 'lunge');
         (st as { n4Done?: boolean }).n4Done = true;
         if (pat?.recovery && st.kind === 'push') this.lungeStanceTimer = -1;
       };
@@ -2806,6 +3043,8 @@ export class ProceduralCharacter {
             // (or until it really slips): lifting it on the predicted reach cut the lunge stance short
             if (side === 'R' && pat?.recovery && plannedFor('R')?.kind === 'push') continue;
             if (this.n4HipDist(this.n4Hip(f), f.worldPos, pel) <= reach) continue;
+            // R3c: no predictive lift right after a touch-down (the reach drop settles a landing first)
+            if (r3c && this.r3cSinceLand(f) < R3C_SETTLE) continue;
             if (other.stepping && other.progress < 0.3 && horizSpeed < 2.5) continue;
           }
           let planned = plannedFor(side);
@@ -2814,9 +3053,13 @@ export class ProceduralCharacter {
           if (planned) {
             takePlanned(f, planned);
           } else {
-            const dur = THREE.MathUtils.clamp(0.205 - horizSpeed * 0.013, 0.12, 0.19);
             this.stepSrc = slipping ? 10 : 3;
-            this.startFootStep(f, this.computeIdealFootWorld(isLeft, dur + 0.08 + R3B_EXTRA_LEAD * this.r3b.w), dur, horizSpeed > 2.2 ? 0.12 : 0.08);
+            if (r3c && this.r3c.on && !pat && this.animState === 'run') {
+              this.r3cLaunch(f, isLeft, horizSpeed);
+            } else {
+              const dur = THREE.MathUtils.clamp(0.205 - horizSpeed * 0.013, 0.12, 0.19);
+              this.startFootStep(f, this.computeIdealFootWorld(isLeft, dur + 0.08 + R3B_EXTRA_LEAD * this.r3b.w), dur, horizSpeed > 2.2 ? 0.12 : 0.08);
+            }
           }
           break;
         }
@@ -2846,6 +3089,8 @@ export class ProceduralCharacter {
         ] as const) {
           if (f.stepping || f.resid <= 0.008) continue;
           if (other.stepping && other.progress < 0.4) continue;
+          // R3c: a foot that has just landed gets the reach drop first (its pelvis is higher)
+          if (r3c && this.r3cSinceLand(f) < R3C_SETTLE) continue;
           if (plannedSoon(side)) continue;
           this.stepSrc = 5;
           this.startFootStep(f, ideal, 0.13, 0.06);
@@ -2909,7 +3154,9 @@ export class ProceduralCharacter {
         if (n4 && f === this.leftFoot && isLungeState) continue; // N4: the lunge rear foot drags instead
         hip.getWorldPosition(hipW);
         const d = Math.hypot(hipW.x - f.worldPos.x, hipW.z - f.worldPos.z);
-        const maxHipY = f.worldPos.y + 0.056 * hs + Math.sqrt(Math.max(0, reach * reach - d * d));
+        let maxHipY = f.worldPos.y + 0.056 * hs + Math.sqrt(Math.max(0, reach * reach - d * d));
+        // R3c: a rear foot pushes off from its ball (heel rise) instead of pulling the pelvis down
+        if (r3c && this.r3b.w > 0) maxHipY += this.r3bHeelAllowance(f.worldPos, this.pos);
         need = Math.max(need, hipW.y - maxHipY);
         if (f.n4Down >= 3) needHeld = Math.max(needHeld, hipW.y - maxHipY);
       }
@@ -3797,7 +4044,18 @@ export class ProceduralCharacter {
 
     // pelvis: r3 height, a little lower when covering distance (longer strides, still no sitting crouch)
     const speedN = THREE.MathUtils.clamp(horizSpeed / 4.6, 0, 1);
-    pose.bodyY = hs * (mix(0.805 - 0.035 * speedN, 0.775, 0.79) - 0.06 * r.wB);
+    if (r3cOn()) {
+      // R3c: a higher running pelvis while covering distance (stance knee ~25 deg at touch-down, ~45-50 deg at
+      // mid-stance), back down toward the r3b height in the last steps before a stroke / lunge and when braking
+      const w = this.r3c.w * (1 - 0.75 * this.r3c.endW);
+      pose.bodyY = hs * (mix(
+        THREE.MathUtils.lerp(0.805 - 0.035 * speedN, R3C_PELVIS_Y, w),
+        THREE.MathUtils.lerp(0.775, R3C_PELVIS_Y - 0.035, w),
+        THREE.MathUtils.lerp(0.79, R3C_PELVIS_Y - 0.03, w)
+      ) - 0.06 * r.wB);
+    } else {
+      pose.bodyY = hs * (mix(0.805 - 0.035 * speedN, 0.775, 0.79) - 0.06 * r.wB);
+    }
     const accLean = THREE.MathUtils.clamp(0.5 * Math.atan2(laz, 9.81), -0.12, 0.2);
     pose.bodyPitch = mix(0.16, 0.2, 0.08) + accLean * (1 - r.wB) - 0.12 * r.wB;
     pose.torsoPitch = 0.1;
@@ -4589,6 +4847,7 @@ export class ProceduralCharacter {
     it.z = z;
     it.limits = limits;
     it.age = 0;
+    this.r3c.intentT = this.r3c.clock;
   }
 
   private applyMotionMatching(pose: JointPose, dt: number): void {

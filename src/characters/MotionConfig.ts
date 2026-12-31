@@ -13,6 +13,7 @@
  *   ?motion=-n2             -> defaults without one round-2 feature (n1 dive, n2 moving contact, n3 match timing, n4 feet)
  *   ?motion=-r3             -> without the r3 running gait (exact pre-r3 run pose)
  *   ?motion=-r3b            -> r3 running gait without its round-2 upper body / stride (exact r3 behaviour)
+ *   ?motion=-r3c            -> r3b running gait without the round-3 cadence / stride / pelvis height (exact r3b behaviour)
  *
  * Priority: URL > localStorage (`island.motion`) > defaults. In the console:
  *   window.__islandMotion.set('legacy') / .set('new') / .toggle('m3') / .flags
@@ -56,23 +57,31 @@ export interface MotionFlags {
    * reach before a re-plant), higher heel recovery in the swing
    */
   r3b: boolean;
+  /**
+   * R3c (running gait round 3, only with r3 + r3b): free running steps on a speed-dependent cadence and step
+   * length (~2.7-3.2 steps/s, 1.0-1.5 m between corners; short adjusting steps only at low speed / braking),
+   * a higher running pelvis (stance knee ~25 deg at touch-down, ~45-50 deg at mid-stance, lower again before a
+   * stroke), rear-leg extension and heel rise counted in the leg reach (push-off instead of a crouch), a short
+   * flight phase at speed, and pattern steps taken early by the N4 re-plant keep their planned landing time
+   */
+  r3c: boolean;
 }
 
 export type MotionFlagKey = keyof MotionFlags;
 
-const KEYS: MotionFlagKey[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm8', 'm10', 'n1', 'n2', 'n3', 'n4', 'r3', 'r3b'];
+const KEYS: MotionFlagKey[] = ['m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'm8', 'm10', 'n1', 'n2', 'n3', 'n4', 'r3', 'r3b', 'r3c'];
 const STORAGE_KEY = 'island.motion';
 
 const DEFAULTS: MotionFlags = {
   m1: true, m2: true, m3: true, m4: true, m5: true, m6: true, m8: false, m10: true,
-  n1: true, n2: true, n3: true, n4: true, r3: true, r3b: true,
+  n1: true, n2: true, n3: true, n4: true, r3: true, r3b: true, r3c: true,
 };
 const LEGACY: MotionFlags = {
   m1: false, m2: false, m3: false, m4: false, m5: false, m6: false, m8: false, m10: false,
-  n1: false, n2: false, n3: false, n4: false, r3: false, r3b: false,
+  n1: false, n2: false, n3: false, n4: false, r3: false, r3b: false, r3c: false,
 };
 /** Round-1 (motion-m1-m10 + M6 timing) behaviour: every M default, no N feature. */
-const ROUND1: MotionFlags = { ...DEFAULTS, n1: false, n2: false, n3: false, n4: false, r3: false, r3b: false };
+const ROUND1: MotionFlags = { ...DEFAULTS, n1: false, n2: false, n3: false, n4: false, r3: false, r3b: false, r3c: false };
 
 const listeners = new Set<(f: MotionFlags) => void>();
 
