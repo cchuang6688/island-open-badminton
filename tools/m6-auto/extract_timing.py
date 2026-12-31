@@ -25,7 +25,9 @@ Usage:
     --footwork-csv docs/timing/footwork-kinematics-data.csv   (default)   --no-footwork to skip
 
   Video-match mode (?videomatch in the game): `--dump-track OUT.json` also writes the per-frame track
-  (TrackFile v1, src/debug/videomatch/types.ts; see track_dump.py). Other outputs are unchanged.
+  (TrackFile v1, src/debug/videomatch/types.ts; see track_dump.py) of the longest rear-camera shot, with the
+  two players separated first (player_tracks.py), and OUT.mp4 to load with it:
+    --frames-manifest data/video-frames/<clip>/manifest.json --dump-track data/video-frames/<clip>/rally.track.json
 """
 from __future__ import annotations
 
@@ -922,13 +924,14 @@ def _pose_from_roi(
 
 
 def _resolve_homography(court_px: Any, frame_bgr: Any = None) -> Any:
-    """court_px (manifest / CLI) first, then the optional cv2 auto line fit; None -> approximation."""
+    """court_px (manifest / CLI) first, then the automatic fit on all court lines; None -> approximation."""
     if court_homography is None:
         return None
     if court_px:
         return court_homography.homography_from_court_px(court_px)
     if frame_bgr is not None:
-        return court_homography.detect_court_homography(frame_bgr)
+        fit = court_homography.fit_court_homography(frame_bgr)
+        return fit.hom if fit is not None else None
     return None
 
 
@@ -943,6 +946,25 @@ def extract_from_video(video_path: Path, meta: VideoMeta, *, max_seconds: Option
     return extract_from_video_full(video_path, meta, max_seconds=max_seconds, footwork=False)["timing"]
 
 
+def _read_window(cap: Any, fps: float, start_sec: float, seconds: float, *, max_frames: int = 600) -> Tuple[List[Any], List[float]]:
+    """Frames of a time window, at most 1280 px wide, held in memory (hence the limit)."""
+    cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(start_sec * fps)))
+    n0 = int(round(start_sec * fps))
+    n = int(round(seconds * fps))
+    if n > max_frames:
+        print(f"[extract_timing] window cut to {max_frames / fps:.1f} s ({max_frames} frames)", file=sys.stderr)
+        n = max_frames
+    frames: List[Any] = []
+    while len(frames) < n:
+        ok, f = cap.read()
+        if not ok:
+            break
+        if f.shape[1] > 1280:
+            f = cv2.resize(f, (1280, int(round(f.shape[0] * 1280 / f.shape[1]))), interpolation=cv2.INTER_AREA)
+        frames.append(f)
+    return frames, [(n0 + i) / fps for i in range(len(frames))]
+
+
 def extract_from_video_full(
     video_path: Path,
     meta: VideoMeta,
@@ -951,6 +973,10 @@ def extract_from_video_full(
     court_px: Any = None,
     footwork: bool = True,
     follow_roi: bool = False,
+    separate: bool = False,
+    start_sec: float = 0.0,
+    manual_hits: Sequence[HitEvent] = (),
+    workers: int = 4,
 ) -> Dict[str, Any]:
     """{"timing": rows, "footwork": rows, "view_quality": "homography"|"approx", "homography_rms_m": float|None}"""
     if cv2 is None or np is None or mp is None:
@@ -969,6 +995,10 @@ def extract_from_video_full(
         fps = meta.fps or 30.0
     meta.fps = fps
     max_frames = int(round(max_seconds * fps)) if max_seconds else None
+    if separate:
+        frames, times = _read_window(cap, fps, start_sec, max_seconds or 12.0)
+        cap.release()
+        return extract_players(frames, times, fps, meta, court_px=court_px, footwork=footwork, manual_hits=manual_hits, workers=workers)
 
     audio_hits = detect_audio_hit_frames(video_path, fps)
 
@@ -1084,6 +1114,55 @@ def extract_from_video_full(
     }
 
 
+def load_manifest_frames(manifest: Dict[str, Any], base_dir: Path, fps: float, *, raw: bool = False) -> Dict[str, Any]:
+    """
+    Frames of a capture with its two known faults undone (clip_cleanup.py): the picture cut off when the page
+    grew the player during captures made before capture_version 2, and pictures repeated because the footage has
+    a lower frame rate than the file. {"frames", "index" (frame number at "fps"), "fps", "pad", "notes"}
+    """
+    import clip_cleanup
+
+    frames: List[Any] = []
+    index: List[int] = []
+    times: List[float] = []
+    for item in manifest.get("frames", []):
+        img = cv2.imread(str(base_dir / item["file"]))
+        if img is None:
+            continue
+        index.append(int(item.get("frame_idx", len(index))))
+        times.append(float(item.get("time_s", index[-1] / fps)))
+        frames.append(img)
+    out: Dict[str, Any] = {"frames": frames, "index": index, "times": times, "fps": fps, "pad": (0, 0, 0, 0), "notes": []}
+    if raw or len(frames) < 12:
+        return out
+    if int(manifest.get("capture_version") or 1) < 2:
+        lay = clip_cleanup.find_layout_change([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames[:12]])
+        if lay is not None:
+            frames = [clip_cleanup.pad_even(f, lay.pad) for f in frames[lay.first:]]
+            index, times = index[lay.first:], times[lay.first:]
+            out["pad"] = lay.pad
+            out["notes"].append(f"cut-off capture padded back to the full picture (left {lay.pad[0]}, top {lay.pad[1]}, right {lay.pad[2]}, bottom {lay.pad[3]} px)")
+    rep = clip_cleanup.repeated_frames(clip_cleanup.frame_differences([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in frames]))
+    tm = clip_cleanup.native_timing(times, rep, fps)
+    if tm.repeated:
+        out["notes"].append(f"{tm.repeated} repeated frame(s) dropped" + (f", native rate {tm.fps:g} fps" if tm.retimed else ""))
+    if tm.retimed:
+        first = int(round(times[tm.keep[0]] * tm.fps))
+        index = [first + int(n) for n in tm.index]
+    else:
+        index = [index[i] for i in tm.keep]
+    out.update(frames=[frames[i] for i in tm.keep], index=index, times=[times[i] for i in tm.keep], fps=tm.fps)
+    return out
+
+
+def _shifted_court_px(court_px: Any, pad: Tuple[int, int, int, int]) -> Any:
+    """Court points measured on the cut-off frames, moved into the padded picture."""
+    if not court_px or not (pad[0] or pad[1]) or court_homography is None:
+        return court_px
+    img, crt = court_homography.court_pairs(court_px)
+    return [{"court": [x, z], "px": [u + pad[0], v + pad[1]]} for (u, v), (x, z) in zip(img, crt)]
+
+
 def extract_from_frames_manifest(manifest_path: Path, meta_override: Optional[VideoMeta] = None) -> List[Dict[str, Any]]:
     """Timing rows only (unchanged return shape). See extract_from_frames_manifest_full."""
     return extract_from_frames_manifest_full(manifest_path, meta_override, footwork=False)["timing"]
@@ -1096,11 +1175,16 @@ def extract_from_frames_manifest_full(
     court_px: Any = None,
     footwork: bool = True,
     follow_roi: bool = False,
+    separate: bool = False,
+    raw_frames: bool = False,
+    manual_hits: Sequence[HitEvent] = (),
+    workers: int = 4,
 ) -> Dict[str, Any]:
     """
     Deterministic CV extraction from a browser_capture.mjs `manifest.json` frame sequence.
     Zero video files downloaded; operates purely on captured frames + exact timestamps.
     `court_px` overrides the manifest's own "court_px" field (full-frame pixels of named court points).
+    Capture faults are repaired first unless `raw_frames` (load_manifest_frames); `separate`: see extract_players.
     """
     if cv2 is None or np is None or mp is None:
         missing = [name for name, mod in [("opencv-python-headless", cv2), ("numpy", np), ("mediapipe", mp)] if mod is None]
@@ -1126,15 +1210,21 @@ def extract_from_frames_manifest_full(
     )
     if court_px is None:
         court_px = manifest.get("court_px")
+    clip = load_manifest_frames(manifest, base_dir, fps, raw=raw_frames)
+    fps = meta.fps = clip["fps"]
+    court_px = _shifted_court_px(court_px, clip["pad"])
+    for note in clip["notes"]:
+        print(f"[extract_timing] {note}", file=sys.stderr)
+    if separate:
+        return extract_players(clip["frames"], clip["times"], fps, meta, court_px=court_px, footwork=footwork,
+                               manual_hits=manual_hits, workers=workers, notes=clip["notes"], index=clip["index"])
     hom = _resolve_homography(court_px) if footwork else None
     hom_tried = bool(court_px) or not footwork
-    all_items = manifest.get("frames", [])
-    if footwork and hom is None and all_items:
-        step = max(1, len(all_items) // 12)
+    if footwork and hom is None and clip["frames"]:
+        step = max(1, len(clip["frames"]) // 12)
         best_hom = None
-        for sample_item in all_items[::step]:
-            s_img = cv2.imread(str(base_dir / sample_item["file"]))
-            if s_img is None or not is_broadcast_rear_frame(s_img):
+        for s_img in clip["frames"][::step]:
+            if not is_broadcast_rear_frame(s_img):
                 continue
             cand_hom = _resolve_homography(None, s_img)
             if cand_hom is not None and (best_hom is None or cand_hom.quality > best_hom.quality):
@@ -1159,15 +1249,10 @@ def extract_from_frames_manifest_full(
     frame_w = frame_h = 0
 
     try:
-        for item in manifest.get("frames", []):
-            img_path = base_dir / item["file"]
-            frame = cv2.imread(str(img_path))
-            if frame is None:
-                continue
+        for frame, f_idx in zip(clip["frames"], clip["index"]):
             h, w = frame.shape[:2]
             frame_w, frame_h = w, h
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            f_idx = int(item.get("frame_idx", len(frame_indices)))
             frame_indices.append(f_idx)
 
             is_rear = is_broadcast_rear_frame(frame)
@@ -1235,13 +1320,195 @@ def extract_from_frames_manifest_full(
     }
 
 
+class _FixedPose:
+    """Stands in for the pose model: hands _pose_from_roi landmarks that are already known (full-frame px)."""
+
+    def __init__(self, w: int, h: int) -> None:
+        self.size = (float(w), float(h))
+        self.kp: Any = None
+
+    def detect(self, _crop: Any) -> List[_NormLm]:
+        w, h = self.size
+        return [_NormLm(float(x) / w, float(y) / h, float(min(1.0, max(0.0, v)))) for x, y, v in self.kp]
+
+
+def _shuttle_candidates(frames: Sequence[Any]) -> Tuple[List[float], List[Optional[Tuple[float, float]]]]:
+    """(mean frame difference, bright moving blob) per frame, as in the wide-crop extraction."""
+    energy: List[float] = [0.0]
+    blobs: List[Optional[Tuple[float, float]]] = [None]
+    prev = cv2.cvtColor(frames[0], cv2.COLOR_BGR2GRAY)
+    for frame in frames[1:]:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        diff = cv2.absdiff(gray, prev)
+        prev = gray
+        energy.append(float(np.mean(diff)))
+        _, thresh = cv2.threshold(diff, 35, 255, cv2.THRESH_BINARY)
+        cnts, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best = None
+        for c in cnts:
+            if 4.0 <= cv2.contourArea(c) <= 140.0:
+                x, y, bw, bh = cv2.boundingRect(c)
+                if y < int(gray.shape[0] * 0.78):
+                    best = (x + bw * 0.5, y + bh * 0.5)
+                    break
+        blobs.append(best)
+    return energy, blobs
+
+
+def extract_players(
+    frames: Sequence[Any],
+    times: Sequence[float],
+    fps: float,
+    meta: VideoMeta,
+    *,
+    court_px: Any = None,
+    footwork: bool = True,
+    manual_hits: Sequence[HitEvent] = (),
+    workers: int = 4,
+    notes: Sequence[str] = (),
+    index: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """
+    Same result as the extract_*_full functions, from the longest fixed rear-camera shot in `frames`, with the
+    two players separated before pose estimation (player_tracks.py). RuntimeError when there is no such shot
+    or its court lines cannot be fitted. manual_hits: times in seconds from the start of the shot.
+    index: frame numbers at `fps` when the frames are cleaned already (load_manifest_frames); else done here.
+    """
+    import clip_cleanup
+    import player_tracks as pt
+
+    notes = list(notes)
+    shots = clip_cleanup.rear_shots(frames, is_broadcast_rear_frame, fps)
+    if not shots:
+        raise RuntimeError("no shot of 1.5 s or longer from a fixed camera behind the court in this clip")
+    hom = _resolve_homography(court_px) if court_px else None
+    shot = shots[0]
+    if hom is None:
+        for shot in shots:
+            hom = _resolve_homography(None, shot.background)
+            if hom is not None:
+                break
+        else:
+            raise RuntimeError(f"court lines not found in any of the {len(shots)} rear-view shot(s); give --court-px")
+    pos = np.arange(shot.a, shot.b)
+    if index is not None:
+        idx = np.asarray(index, dtype=int)[pos] - int(index[shot.a])
+    else:
+        gray = [cv2.cvtColor(frames[i], cv2.COLOR_BGR2GRAY) for i in pos]
+        tm = clip_cleanup.native_timing([times[i] for i in pos], clip_cleanup.repeated_frames(clip_cleanup.frame_differences(gray)), fps)
+        pos, idx, fps = pos[tm.keep], tm.index, tm.fps
+        if tm.repeated:
+            notes.append(f"{tm.repeated} repeated frame(s) dropped" + (f", native rate {fps:g} fps" if tm.retimed else ""))
+    meta.fps = fps
+    stack = np.stack([clip_cleanup.pad_even(frames[i], (0, 0, 0, 0)) for i in pos])
+    T, h, w = stack.shape[:3]
+    cam = court_homography.camera_from_homography(hom, w, h)
+    if cam is None:
+        raise RuntimeError("the court points do not fit a camera behind the court")
+    t_src = float(times[int(pos[0])])
+    print(f"[extract_timing] shot {t_src:.2f}-{t_src + idx[-1] / fps:.2f} s, {T} frames @ {fps:g} fps; court fit {hom.rms_m * 100:.1f} cm", file=sys.stderr)
+
+    sep = pt.separate(stack, clip_cleanup.pad_even(shot.background, (0, 0, 0, 0)), cam)  # same size as the frames
+    passes = pt.pose_passes(stack, sep, str(_ensure_pose_task_model()), workers=workers)
+    model = _FixedPose(w, h)
+    tracks: Dict[str, List[PoseFrame]] = {}
+    events: Dict[str, List[PoseFrame]] = {}
+    for side in pt.SIDES:
+        fused = pt.clean_track(pt.fuse_poses(passes[side], sep, side), sep.boxes[side].hp)
+        hidden = pt.hidden_feet(fused.kp, sep, side)
+        info: Dict[str, Any] = {}
+        for K, dst in ((fused.kp, tracks), (fused.raw, events)):   # landings need the unsmoothed feet
+            tr = []
+            for t in range(T):
+                if np.isnan(K[t, 0, 0]):
+                    continue
+                model.kp = K[t]
+                pf = _pose_from_roi(model, stack[t], 0, 0, w, h, t, fps, side, hom, approx_box=_fixed_box(side, w, h))  # type: ignore[arg-type]
+                if pf is not None:
+                    tr.append(pf)
+            info = info or pt.correct_floor(tr, K[:, [23, 24], :2].mean(axis=1), hom, fps, hidden, sep.boxes[side].hp)
+            if dst is events:
+                pt.correct_floor(tr, K[:, [23, 24], :2].mean(axis=1), hom, fps, hidden, sep.boxes[side].hp, keep_airborne=True)
+            for p in tr:                          # a leg nobody can see is a guess: below the 0.3 that ?videomatch compares
+                for q, js in enumerate(((25, 27, 29, 31), (26, 28, 30, 32))):
+                    if hidden[p.frame_idx, q] and p.kp_px:
+                        p.kp_px = [(u, v, min(c, 0.2)) if j in js else (u, v, c) for j, (u, v, c) in enumerate(p.kp_px)]
+            dst[side] = tr
+        spans = ", ".join(f"{idx[a] / fps:.2f}-{idx[b] / fps:.2f}" for a, b in info["airborne"])
+        notes.append(f"{side}: pose in {fused.n_measured}/{T} frames, {fused.n_filled} interpolated"
+                     + (f", {info['hidden']} frames with a hidden foot (position from the hips)" if info["hidden"] else "")
+                     + (f", {info['unreachable']} positions replaced (too far to run to)" if info["unreachable"] else "")
+                     + (f", path bridged while off the floor at {spans} s" if spans else ""))
+    notes.append(f"players separated by motion, size and clothing colour (colour difference {sep.colour_separation:.2f} of 1)")
+
+    # everything onto the source's frame numbers
+    first = int(round(t_src * fps))
+    for tr in list(tracks.values()) + list(events.values()):
+        for p in tr:
+            p.frame_idx = first + int(idx[p.frame_idx])
+            p.time_s = p.frame_idx / fps
+    if manual_hits:
+        hits = [HitEvent(frame_idx=first + int(round(x.time_s * fps)), time_s=first / fps + x.time_s, hitter=x.hitter, source="manual", conf=x.conf) for x in manual_hits]
+        notes.append(f"{len(hits)} hit(s) given by hand")
+        near, far = events["near"], events["far"]
+    else:
+        energy, blobs = _shuttle_candidates(stack)
+        hits = [HitEvent(frame_idx=first + int(idx[i]), time_s=(first + int(idx[i])) / fps, hitter="unknown", source="visual", conf=0.82)
+                for i in detect_visual_shuttle_hits(blobs, fps) if not is_slowmo_or_replay(energy, i)]
+        near, far = events["near"], events["far"]
+        notes.append(f"{len(hits)} hit(s) guessed from bright moving blobs: unreliable, check them or give --hits")
+    timing = segment_events_from_tracks(tracks["near"], tracks["far"], hits, meta)  # also assigns hitters
+    return {
+        "timing": timing,
+        "footwork": _footwork_rows(near, far, hits, meta) if footwork else [],
+        "view_quality": "homography",
+        "homography_rms_m": round(float(hom.rms_m), 4),
+        "_dump": {
+            "meta": meta, "width": w, "height": h, "hom": hom, "court_px": court_px,
+            "near_track": tracks["near"], "far_track": tracks["far"], "live_near": near, "live_far": far,
+            "frame_indices": [first + i for i in range(int(idx[-1]) + 1)], "hits": hits, "video_file": "",
+            "first_frame": first, "clip": (stack, idx), "source_start_s": t_src, "notes": notes,
+        },
+    }
+
+
+def write_clip(path: Path, frames: Any, index: Any, fps: float) -> bool:
+    """H.264 clip with one picture per track frame (a missing frame repeats the one before). Needs ffmpeg."""
+    T, h, w = frames.shape[:3]
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", f"{fps:g}", "-i", "-",
+           "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p", "-g", "12", "-movflags", "+faststart", str(path)]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    except FileNotFoundError:
+        return False
+    assert proc.stdin is not None
+    for n in range(int(index[-1]) + 1):
+        proc.stdin.write(frames[int(np.searchsorted(index, n, side="right")) - 1].tobytes())
+    proc.stdin.close()
+    return proc.wait() == 0
+
+
 def dump_track_from_result(result: Dict[str, Any], out_path: Path) -> Optional[int]:
     """Write the TrackFile v1 JSON for an extract_*_full result; returns the frame count (None = no data)."""
     d = result.get("_dump")
     if not d:
         return None
+    import copy
+
     import track_dump  # numpy only
 
+    first = int(d.get("first_frame", 0))
+    if first:  # the track starts at 0 and belongs to the clip written next to it
+        moved = lambda seq: [_moved(copy.copy(p), first, d["meta"].fps) for p in seq]  # noqa: E731
+        d = {**d, **{k: moved(d[k]) for k in ("near_track", "far_track", "live_near", "live_far", "hits")},
+             "frame_indices": [i - first for i in d["frame_indices"]]}
+    if d.get("clip"):
+        clip_path = Path(out_path).with_name(Path(out_path).name.removesuffix(".json").removesuffix(".track") + ".mp4")
+        clip_path.parent.mkdir(parents=True, exist_ok=True)
+        if write_clip(clip_path, *d["clip"], d["meta"].fps):
+            d["video_file"] = str(clip_path)
+        else:
+            print("[extract_timing] ffmpeg is missing or failed: no video clip written for the track", file=sys.stderr)
     track = track_dump.build_track_file(
         d["meta"],
         width=d["width"],
@@ -1254,9 +1521,27 @@ def dump_track_from_result(result: Dict[str, Any], out_path: Path) -> Optional[i
         hom=d["hom"],
         court_px=d["court_px"],
         video_file=d.get("video_file") or None,
+        extra_notes=([f"clip starts at {d['source_start_s']:.2f} s of the source"] if "source_start_s" in d else []) + list(d.get("notes", [])),
     )
     track_dump.write_track_file(out_path, track)
     return len(d["frame_indices"])
+
+
+def _moved(p: Any, first: int, fps: float) -> Any:
+    p.frame_idx -= first
+    p.time_s = p.frame_idx / fps
+    return p
+
+
+def parse_hits(arg: str) -> List[HitEvent]:
+    """"near:1.96,far:2.68" (seconds from the start of the shot) -> hits"""
+    out = []
+    for part in filter(None, (q.strip() for q in arg.split(","))):
+        side, _, t = part.partition(":")
+        if side not in ("near", "far"):
+            raise ValueError(f"hit '{part}' is not near:SECONDS or far:SECONDS")
+        out.append(HitEvent(frame_idx=0, time_s=float(t), hitter=side, source="manual", conf=0.9))
+    return sorted(out, key=lambda q: q.time_s)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1298,8 +1583,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--dump-track",
         default="",
         help="Also write the per-frame video-match track (TrackFile v1, src/debug/videomatch/types.ts) to this JSON path: "
-        "33 BlazePose landmarks per player and frame in full-frame px, court-plane pelvis / ankles, footwork events",
+        "33 BlazePose landmarks per player and frame in full-frame px, court-plane pelvis / ankles, footwork events. "
+        "Turns on --separate-players and writes the matching video clip next to it (OUT.mp4 for OUT.track.json)",
     )
+    parser.add_argument(
+        "--separate-players",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Tell the two players apart (motion, size on the court, clothing colour) before estimating poses, on the longest "
+        "fixed rear-camera shot. Default: on with --dump-track, otherwise off (old wide crops).",
+    )
+    parser.add_argument("--raw-frames", action="store_true", help="Do not repair a frames manifest (cut-off pictures, repeated frames)")
+    parser.add_argument("--start-sec", type=float, default=0.0, help="--separate-players with --video: start of the window read (length: --max-seconds [12])")
+    parser.add_argument("--hits", default="", help='--separate-players: hits read by eye, seconds from the start of the shot, e.g. "far:1.12,near:1.96"')
+    parser.add_argument("--workers", type=int, default=4, help="--separate-players: pose processes [4]")
     return parser
 
 
@@ -1319,6 +1616,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (ValueError, json.JSONDecodeError) as exc:
             print(f"[extract_timing] invalid --court-px: {exc}", file=sys.stderr)
             return 1
+    separate = args.separate_players if args.separate_players is not None else bool(args.dump_track) and not args.follow_roi
+    kw: Dict[str, Any] = {"follow_roi": True} if args.follow_roi else {}
+    if separate:
+        try:
+            kw = {"separate": True, "manual_hits": parse_hits(args.hits), "workers": max(1, args.workers)}
+        except ValueError as exc:
+            print(f"[extract_timing] invalid --hits: {exc}", file=sys.stderr)
+            return 1
     if args.frames_manifest:
         m_path = Path(args.frames_manifest)
         if not m_path.exists():
@@ -1335,8 +1640,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             near_hand=args.near_hand.upper(),
             far_hand=args.far_hand.upper(),
         ) if args.title or args.url else None
-        kw: Dict[str, Any] = {"follow_roi": True} if args.follow_roi else {}
-        result = extract_from_frames_manifest_full(m_path, meta_ov, court_px=court_px, footwork=want_footwork, **kw)
+        if args.raw_frames:
+            kw["raw_frames"] = True
+        try:
+            result = extract_from_frames_manifest_full(m_path, meta_ov, court_px=court_px, footwork=want_footwork, **kw)
+        except RuntimeError as exc:
+            print(f"[extract_timing] {m_path}: {exc}", file=sys.stderr)
+            return 1
         src_label = m_path.name
     else:
         video_path = Path(args.video)
@@ -1354,8 +1664,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             near_hand=args.near_hand.upper(),
             far_hand=args.far_hand.upper(),
         )
-        kw = {"follow_roi": True} if args.follow_roi else {}
-        result = extract_from_video_full(video_path, meta, max_seconds=args.max_seconds, court_px=court_px, footwork=want_footwork, **kw)
+        if separate and args.start_sec:
+            kw["start_sec"] = args.start_sec
+        try:
+            result = extract_from_video_full(video_path, meta, max_seconds=args.max_seconds, court_px=court_px, footwork=want_footwork, **kw)
+        except RuntimeError as exc:
+            print(f"[extract_timing] {video_path}: {exc}", file=sys.stderr)
+            return 1
         src_label = video_path.name
     raw_rows = result["timing"]
     fw_rows = result["footwork"]

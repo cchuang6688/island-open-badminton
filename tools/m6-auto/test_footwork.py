@@ -397,6 +397,94 @@ class TestFootworkSegmentation(unittest.TestCase):
                 RESULTS.append((f"RECOVER_FROM_NET {mode} {fps:.0f}fps", "rear_foot_mode", 0.0, 0.0))
                 self.assertEqual(r["rear_foot_mode"], mode)
 
+    def test_native_25_fps(self) -> None:
+        """At 25 fps the smoothing kernel (5 frames) is longer than the shortest contacts (3-4 frames)."""
+        for seed in range(40, 48):
+            s, tru = net_approach(25.0, seed=seed)
+            r = find(fk.segment_footwork(s.frames(), [H(tru["t_opp"], "far"), H(tru["t_hit"], "near")], META(25.0), "near"), "FH_NET")
+            self.assertEqual(r["step_count"], 3)
+            self.assertAlmostEqual(r["dist_m"], tru["D"], delta=0.05)
+            self.assertAlmostEqual(r["stride_mean_m"], tru["stride"], delta=0.05)
+        s = Synth(25.0, 2.4, (0.2, -3.6), (-0.2, -3.6), (0.0, -3.6), side="far", seed=44)   # three quick chasse steps
+        s.step("R", 0.60, 0.20, (-0.75, -4.3)).step("L", 0.72, 0.20, (-0.35, -4.6)).step("R", 0.98, 0.20, (-1.15, -5.1))
+        tr = fk.build_track(s.frames(), 25.0, "far")
+        self.assertEqual([x.foot for x in tr.all_stances() if x.t_td > 0.3], ["R", "L", "R"])
+
+    @staticmethod
+    def standing(fps: float, side: str = "near", seed: int = 0) -> List:
+        z = 3.6 if side == "near" else -3.6
+        return Synth(fps, 3.0, (-0.25, z), (0.25, z), (0.0, z), side=side, seed=seed).frames()
+
+    def test_unmeasured_feet_are_not_in_the_air(self) -> None:
+        for fps in (25.0, 50.0):
+            tr = self.standing(fps)
+            for p in tr:
+                if 1.0 <= p.time_s < 1.3:
+                    p.l_ankle_x = p.l_ankle_z = p.r_ankle_x = p.r_ankle_z = None
+            t = fk.build_track(tr, fps, "near")
+            self.assertIsNone(fk.detect_split(t, 1.1, near_player=True))
+            self.assertEqual(fk.segment_footwork(tr, [H(1.1, "far"), H(2.0, "near")], META(fps), "near"), [])
+            ev = [e for e in fk.track_events(tr, [H(1.1, "far")], META(fps), "near") if e["type"] != "step_off"]
+            self.assertEqual(ev, [])
+            # the same gap inside a real approach: distance and speed stay, whatever needs the feet is blank
+            s, tru = net_approach(fps)
+            fr, hits = s.frames(), [H(tru["t_opp"], "far"), H(tru["t_hit"], "near")]
+            whole = find(fk.segment_footwork(fr, hits, META(fps), "near"), "FH_NET")
+            mid = 0.5 * (tru["t_opp"] + tru["t_hit"]) + 0.1
+            for p in fr:
+                if mid <= p.time_s < mid + 0.17:
+                    p.l_ankle_x = p.l_ankle_z = None
+            r = find(fk.segment_footwork(fr, hits, META(fps), "near"), "FH_NET")
+            self.assertEqual(whole["step_count"], 3)
+            for col in ("step_count", "stride_mean_m", "overlap_ratio", "lunge_lead_m"):
+                self.assertEqual(r[col], "", col)
+            self.assertAlmostEqual(r["dist_m"], whole["dist_m"], delta=0.03)
+            self.assertIn("not measured", r["notes"])
+            self.assertIn("step_count", qc_filter.validate_footwork_row(r)[1])
+
+    def test_pose_jumps_and_raised_heels_are_no_steps(self) -> None:
+        for fps in (25.0, 50.0):
+            for side in ("near", "far"):
+                tr = self.standing(fps, side, seed=3)
+                rng = np.random.default_rng(5)
+                for p in tr:
+                    # depth is about three times noisier than x on real clips; the pose of a standing player
+                    # jumps up the legs for a quarter of a second: both feet project further from the camera
+                    up = 0.20 if 1.0 <= p.time_s < 1.24 else 0.0
+                    p.l_ankle_z += rng.normal(0, 0.03) - up
+                    p.r_ankle_z += rng.normal(0, 0.03) - up
+                    p.l_toe_x, p.l_toe_z = p.l_ankle_x, p.l_ankle_z + 0.15
+                    # right heel up from 1.8 s: the ankle's floor point moves, the toe's does not
+                    p.r_toe_x, p.r_toe_z = p.r_ankle_x, p.r_ankle_z + 0.15
+                    if p.time_s >= 1.8:
+                        p.r_ankle_z -= 0.45
+                t = fk.build_track(tr, fps, side)
+                other = "far" if side == "near" else "near"
+                self.assertIsNone(fk.detect_split(t, 1.1, near_player=False))
+                self.assertEqual([x for x in t.all_stances() if math.isfinite(x.shift[0]) and x.is_step], [], (fps, side))
+                self.assertEqual([e["type"] for e in fk.track_events(tr, [H(1.1, other)], META(fps), side)], [])
+
+    def test_noisy_feet_are_not_counted(self) -> None:
+        s, tru = net_approach(25.0)
+        fr, rng = s.frames(), np.random.default_rng(1)
+        for p in fr:
+            p.l_ankle_z += rng.normal(0, 0.12)
+            p.r_ankle_z += rng.normal(0, 0.12)
+        t = fk.build_track(fr, 25.0, "near")
+        self.assertIn("noisy", t.feet_problem(0, 5))
+        for r in fk.segment_footwork(fr, [H(tru["t_opp"], "far"), H(tru["t_hit"], "near")], META(25.0), "near"):
+            self.assertNotEqual(r["phase"], "split")
+            self.assertEqual(r["step_count"], "")
+
+    def test_foot_landing_from_the_split_is_no_step_of_the_approach(self) -> None:
+        for fps in (25.0, 50.0):
+            s, tru = net_approach(fps)
+            # the left foot is still coming down when the right one leaves at 1.10
+            s.swings.insert(0, ("L", 0.90, 0.24, np.array((-0.5, 3.8)), np.array((-0.2, 3.8))))
+            s.L0 = np.array((-0.5, 3.8))
+            r = find(fk.segment_footwork(s.frames(), [H(tru["t_opp"], "far"), H(tru["t_hit"], "near")], META(fps), "near"), "FH_NET")
+            self.assertEqual(r["step_count"], 3)
+
     def test_split_width_and_drop(self) -> None:
         for fps, seed in ((50.0, 30), (30.0, 31)):
             s = Synth(fps, 2.0, (-0.2, 3.8), (0.2, 3.8), (0.0, 3.8), seed=seed)

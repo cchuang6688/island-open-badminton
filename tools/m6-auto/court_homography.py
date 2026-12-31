@@ -273,150 +273,250 @@ def homography_from_court_px(court_px: Any) -> Optional[CourtHomography]:
 # Optional best-effort automatic line detector (cv2 only)
 # ---------------------------------------------------------------------------
 
-def _line_intersection(l1: Tuple[float, float, float, float], l2: Tuple[float, float, float, float]) -> Optional[Tuple[float, float]]:
-    x1, y1, x2, y2 = l1
-    x3, y3, x4, y4 = l2
-    den = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4)
-    if abs(den) < 1e-9:
-        return None
-    a = x1 * y2 - y1 * x2
-    b = x3 * y4 - y3 * x4
-    return ((a * (x3 - x4) - (x1 - x2) * b) / den, (a * (y3 - y4) - (y1 - y2) * b) / den)
+# ---------------------------------------------------------------------------
+# Automatic court fit from all painted lines
+# ---------------------------------------------------------------------------
+
+def court_lines() -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """The 12 painted segments, as court (x, z) end points."""
+    D, S_, B, L, V = DOUBLES_HALF_WIDTH, SINGLES_HALF_WIDTH, HALF_LENGTH, DOUBLES_LONG_SERVICE, SHORT_SERVICE
+    out = [((-D, sg * z), (D, sg * z)) for sg in (1.0, -1.0) for z in (B, L, V)]
+    out += [((x, B), (x, -B)) for x in (-D, -S_, S_, D)]
+    out += [((0.0, B), (0.0, V)), ((0.0, -V), (0.0, -B))]
+    return out
 
 
-def detect_court_homography(frame_bgr: Any, *, min_support: float = 0.55) -> Optional[CourtHomography]:
+@dataclass
+class CourtFit:
+    hom: CourtHomography
+    rms_px: float              # line-centre residual of the samples used
+    support: float             # share of the line samples with a white line where the model says (0-1)
+    lines_ok: int              # painted segments (of 12) with at least 40 % support
+
+
+def _line_samples(n: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    pts, tangents, ids = [], [], []
+    for k, (a, b) in enumerate(court_lines()):
+        a_, b_ = np.asarray(a), np.asarray(b)
+        for t in np.linspace(0.02, 0.98, n):
+            pts.append(a_ + (b_ - a_) * t)
+            tangents.append((b_ - a_) / np.linalg.norm(b_ - a_) * 0.05)
+            ids.append(k)
+    return np.asarray(pts), np.asarray(tangents), np.asarray(ids)
+
+
+def _quad_to_court_to_image(quad: np.ndarray) -> np.ndarray:
+    """Exact court -> image homography from the 4 image corners (far L, far R, near L, near R)."""
+    # double precision (cv2.getPerspectiveTransform is not): the optimiser differentiates through this
+    D, B = DOUBLES_HALF_WIDTH, HALF_LENGTH
+    A, y = np.zeros((8, 8)), np.zeros(8)
+    for i, ((x, z), (u, v)) in enumerate(zip(((-D, -B), (D, -B), (-D, B), (D, B)), np.asarray(quad, dtype=float))):
+        A[2 * i] = (x, z, 1, 0, 0, 0, -u * x, -u * z)
+        A[2 * i + 1] = (0, 0, 0, x, z, 1, -v * x, -v * z)
+        y[2 * i : 2 * i + 2] = u, v
+    return np.append(np.linalg.solve(A, y), 1.0).reshape(3, 3)
+
+
+def fit_court_homography(background_bgr: Any, *, max_rms_px: float = 1.2, min_support: float = 0.6) -> Optional[CourtFit]:
     """
-    Deterministic best-effort fit for a broadcast_rear frame: white-line mask -> Canny -> HoughLinesP,
-    the outermost near-horizontal segments are taken as the far / near baselines and the outermost
-    slanted ones as the doubles sidelines; their 4 intersections give H. The fit is then verified by
-    projecting the short service lines and centre line back into the image and counting white pixels
-    along them. Returns None (caller falls back to `court_px` or the approximation) whenever any step
-    is not confident. Requires cv2; returns None without it.
+    Court fit from all 12 painted lines of a clean broadcast_rear picture (a median over the shot).
+
+    Four outer lines alone are not enough: the long service line passes for the baseline and a singles for a
+    doubles sideline. Every combination of candidate lines is scored on all 12 lines, the best ones are pulled
+    onto the lines (distance to the nearest line pixel, coarse to fine), and the winner is refined to sub-pixel
+    line centres. None unless the lines are really there: `min_support` of the samples, 9 of 12 segments,
+    rms <= max_rms_px. Requires cv2 and scipy.
     """
-    if cv2 is None or frame_bgr is None:
+    if cv2 is None or background_bgr is None:
         return None
-    h, w = frame_bgr.shape[:2]
-    hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
-    # Restrict white-line search to the green/teal court mat region so stadium ad-boards
-    # and scoreboards cannot hijack the outermost baseline/sideline picks.
+    from scipy.optimize import least_squares  # in requirements.txt; only this function needs it
+
+    img = background_bgr
+    h, w = img.shape[:2]
+    k = max(7, int(round(w / 97)) | 1)
+    low = img.min(axis=2)
+    ridge = cv2.morphologyEx(low, cv2.MORPH_TOPHAT, np.ones((k, k), np.uint8)).astype(np.float32)
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     green = cv2.inRange(hsv, (35, 30, 30), (105, 255, 240))
-    green = cv2.morphologyEx(green, cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
-    cnts, _ = cv2.findContours(green, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    court_mask = np.zeros((h, w), dtype=np.uint8)
-    if cnts:
-        biggest = max(cnts, key=cv2.contourArea)
-        if cv2.contourArea(biggest) > 0.08 * h * w:
-            hull = cv2.convexHull(biggest)
-            cv2.drawContours(court_mask, [hull], -1, 255, thickness=-1)
-            court_mask = cv2.dilate(court_mask, np.ones((17, 17), np.uint8))
-    if np.count_nonzero(court_mask) == 0:
-        court_mask[int(0.18 * h) : int(0.98 * h), int(0.05 * w) : int(0.95 * w)] = 255
-
-    white = cv2.inRange(hsv, (0, 0, 160), (180, 75, 255))
-    white = cv2.bitwise_and(white, court_mask)
-    edges = cv2.Canny(white, 40, 130)
-    segs = cv2.HoughLinesP(edges, 1, np.pi / 360, threshold=40, minLineLength=max(30, w // 18), maxLineGap=14)
-    if segs is None or len(segs) < 4:
+    green = cv2.morphologyEx(green, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    # line pixel = narrow, brighter than its surroundings, with mat on both sides of it
+    mat = cv2.boxFilter((green > 0).astype(np.float32), -1, (2 * k + 1, 2 * k + 1))
+    line = ((ridge > 22) & (mat > 0.35)).astype(np.uint8)
+    n_lab, lab, st, _ = cv2.connectedComponentsWithStats(line, connectivity=8)
+    for i in range(1, n_lab):  # letters and specks
+        if max(st[i, 2], st[i, 3]) < 0.03 * w:
+            line[lab == i] = 0
+    if np.count_nonzero(line) < 0.002 * w * h:
         return None
-    horiz: List[Tuple[float, float, float, float]] = []
-    slant: List[Tuple[float, float, float, float]] = []
-    for s in segs.reshape(-1, 4):
-        x1, y1, x2, y2 = map(float, s)
-        ang = abs(math.degrees(math.atan2(y2 - y1, x2 - x1))) % 180.0
-        ang = min(ang, 180.0 - ang)
-        if ang < 7.0:
-            horiz.append((x1, y1, x2, y2))
-        elif 30.0 < ang < 85.0:
-            slant.append((x1, y1, x2, y2))
-    if len(horiz) < 2 or len(slant) < 2:
+    dist = cv2.distanceTransform(1 - line, cv2.DIST_L2, 5)
+
+    segs = cv2.HoughLinesP(line * 255, 1, np.pi / 720, threshold=60, minLineLength=int(0.12 * w), maxLineGap=int(0.03 * w))
+    if segs is None:
         return None
+    flat: List[Tuple[float, float, float]] = []   # (row at the picture centre, slope, length)
+    steep: List[Tuple[float, float, float]] = []  # (column at mid height, dx/dy, length)
+    for x1, y1, x2, y2 in segs.reshape(-1, 4).astype(float):
+        ln = math.hypot(x2 - x1, y2 - y1)
+        if abs(y2 - y1) < 0.12 * abs(x2 - x1):
+            m = (y2 - y1) / (x2 - x1)
+            flat.append((y1 + (w / 2 - x1) * m, m, ln))
+        elif abs(y2 - y1) > 0.7 * abs(x2 - x1):
+            m = (x2 - x1) / (y2 - y1)
+            steep.append((x1 + (0.6 * h - y1) * m, m, ln))
 
-    # Cluster near-duplicate segments by y (horizontal) and x_at_mid (slanted)
-    horiz.sort(key=lambda l: 0.5 * (l[1] + l[3]))
-    horiz_u: List[Tuple[float, float, float, float]] = []
-    for seg in horiz:
-        ym = 0.5 * (seg[1] + seg[3])
-        if not horiz_u or abs(ym - 0.5 * (horiz_u[-1][1] + horiz_u[-1][3])) > 0.015 * h:
-            horiz_u.append(seg)
-    if len(horiz_u) < 2:
+    def distinct(c: List[Tuple[float, float, float]], gap: float) -> List[Tuple[float, float, float]]:
+        keep: List[Tuple[float, float, float]] = []
+        for q in sorted(c, key=lambda q: -q[2]):
+            if all(abs(q[0] - o[0]) > gap for o in keep):
+                keep.append(q)
+        return sorted(keep[:14])
+
+    flat, steep = distinct(flat, 0.008 * h), distinct(steep, 0.008 * w)
+    if len(flat) < 2 or len(steep) < 2:
         return None
+    P, T, ids = _line_samples(24)
+    Ph = np.hstack([P, np.ones((len(P), 1))])
 
-    def x_at_mid(l: Tuple[float, float, float, float]) -> float:
-        x1, y1, x2, y2 = l
-        ym = 0.55 * h
-        if abs(y2 - y1) < 1e-6:
-            return 0.5 * (x1 + x2)
-        return x1 + (ym - y1) * (x2 - x1) / (y2 - y1)
+    def project(quad: np.ndarray, pts_h: np.ndarray = Ph) -> np.ndarray:
+        q = pts_h @ _quad_to_court_to_image(quad).T
+        return q[:, :2] / q[:, 2:3]
 
-    slant.sort(key=x_at_mid)
-    slant_u: List[Tuple[float, float, float, float]] = []
-    for seg in slant:
-        xm = x_at_mid(seg)
-        if not slant_u or abs(xm - x_at_mid(slant_u[-1])) > 0.015 * w:
-            slant_u.append(seg)
-    if len(slant_u) < 2:
-        return None
+    def distances(quad: np.ndarray, cap: float) -> np.ndarray:
+        uv = project(quad)
+        x, y = uv[:, 0], uv[:, 1]
+        inside = (x >= 0) & (y >= 0) & (x < w - 1) & (y < h - 1)
+        x0, y0 = np.clip(x, 0, w - 1.001), np.clip(y, 0, h - 1.001)
+        i, j = x0.astype(int), y0.astype(int)
+        fx, fy = x0 - i, y0 - j
+        d = (dist[j, i] * (1 - fx) + dist[j, i + 1] * fx) * (1 - fy) + (dist[j + 1, i] * (1 - fx) + dist[j + 1, i + 1] * fx) * fy
+        return np.where(inside, np.minimum(d, cap), cap)
 
-    check_lines = [
-        (COURT_POINTS["near_short_service_left_doubles"], COURT_POINTS["near_short_service_right_doubles"]),
-        (COURT_POINTS["far_short_service_left_doubles"], COURT_POINTS["far_short_service_right_doubles"]),
-        (COURT_POINTS["near_short_service_centre"], COURT_POINTS["near_baseline_centre"]),
-        (COURT_POINTS["far_short_service_centre"], COURT_POINTS["far_baseline_centre"]),
-    ]
-    dil = cv2.dilate(white, np.ones((7, 7), np.uint8))
-    crt_pts = [COURT_POINTS["far_left"], COURT_POINTS["far_right"], COURT_POINTS["near_left"], COURT_POINTS["near_right"]]
+    def cross(f: Tuple[float, float, float], s: Tuple[float, float, float]) -> Tuple[float, float]:
+        # y = r + m (x - w/2), x = c + n (y - 0.6 h)
+        r, m, _ = f
+        c, n, _ = s
+        y = (r + m * (c - 0.6 * h * n - w / 2)) / (1 - m * n)
+        return c + n * (y - 0.6 * h), y
 
-    far_cands = horiz_u[:3]
-    near_cands = horiz_u[-3:]
-    left_cands = slant_u[:3]
-    right_cands = slant_u[-3:]
-
-    best_hom: Optional[CourtHomography] = None
-    best_score = -1.0
-
-    for far_base in far_cands:
-        for near_base in near_cands:
-            if 0.5 * (near_base[1] + near_base[3]) - 0.5 * (far_base[1] + far_base[3]) < 0.22 * h:
+    cands = []
+    for a in range(len(flat)):
+        for b in range(a + 1, len(flat)):
+            if flat[b][0] - flat[a][0] < 0.2 * h:
                 continue
-            for left in left_cands:
-                for right in right_cands:
-                    if x_at_mid(right) - x_at_mid(left) < 0.22 * w:
+            for c in range(len(steep)):
+                for d_ in range(c + 1, len(steep)):
+                    if steep[d_][0] - steep[c][0] < 0.25 * w or steep[c][1] - steep[d_][1] > -0.02:
                         continue
-                    corners = [
-                        _line_intersection(far_base, left),
-                        _line_intersection(far_base, right),
-                        _line_intersection(near_base, left),
-                        _line_intersection(near_base, right),
-                    ]
-                    if any(c is None for c in corners):
+                    quad = np.array([cross(flat[a], steep[c]), cross(flat[a], steep[d_]), cross(flat[b], steep[c]), cross(flat[b], steep[d_])])
+                    far_w, near_w = quad[1, 0] - quad[0, 0], quad[3, 0] - quad[2, 0]
+                    if far_w < 0.1 * w or near_w < 1.05 * far_w or near_w > 1.6 * w:
                         continue
-                    img_pts = [c for c in corners if c is not None]
-                    if not all(-0.15 * w <= u <= 1.15 * w and -0.1 * h <= v <= 1.15 * h for u, v in img_pts):
-                        continue
-                    # Perspective sanity: near baseline must be wider than far baseline
-                    far_w = img_pts[1][0] - img_pts[0][0]
-                    near_w = img_pts[3][0] - img_pts[2][0]
-                    if far_w <= 0.1 * w or near_w <= far_w * 1.08:
-                        continue
-                    try:
-                        hom = homography_from_pairs(img_pts, crt_pts, source="auto_lines")
-                    except ValueError:
-                        continue
-                    hits = 0
-                    total = 0
-                    for (ax, az), (bx, bz) in check_lines:
-                        for t in np.linspace(0.05, 0.95, 36):
-                            u, v = hom.court_to_image(ax + (bx - ax) * t, az + (bz - az) * t)
-                            if 0 <= int(v) < h and 0 <= int(u) < w:
-                                total += 1
-                                hits += 1 if dil[int(v), int(u)] > 0 else 0
-                    if total >= 40:
-                        score = hits / total
-                        if score > best_score:
-                            best_score = score
-                            best_hom = hom
-
-    if best_hom is None or best_score < min_support:
+                    cands.append((float(distances(quad, 12.0).mean()), quad))
+    if not cands:
         return None
-    best_hom.rms_m = 0.06 * math.sqrt(max(0.0, 1.0 / max(1e-3, best_score) - 1.0))
-    return best_hom
+    cands.sort(key=lambda q: q[0])
+    best = None
+    for _, quad in cands[:12]:
+        x = quad.ravel()
+        for cap in (15.0, 6.0, 3.0):
+            x = least_squares(lambda v: distances(v.reshape(4, 2), cap), x, method="trf", x_scale=1.0, diff_step=1e-4, max_nfev=40).x
+        sc = float(distances(x.reshape(4, 2), 4.0).mean())
+        if best is None or sc < best[0]:
+            best = (sc, x.reshape(4, 2))
+        if sc < 0.35:
+            break
+    assert best is not None
+    quad = best[1]
+
+    # Sub-pixel: centre of the bright ridge across each line, then a robust fit
+    P, T, ids = _line_samples(60)
+    Ph = np.hstack([P, np.ones((len(P), 1))])
+    lowf = cv2.GaussianBlur(low, (3, 3), 0).astype(np.float32)
+    offs = np.arange(-3.5, 3.51, 0.25)
+    res = np.full(len(P), np.nan)
+    for _ in range(4):
+        uv = project(quad, Ph)
+        uv2 = project(quad, np.hstack([P + T, np.ones((len(P), 1))]))
+        t = uv2 - uv
+        t /= np.maximum(1e-9, np.linalg.norm(t, axis=1, keepdims=True))
+        nrm = np.stack([-t[:, 1], t[:, 0]], axis=1)
+        gx = (uv[:, None, 0] + offs * nrm[:, None, 0]).astype(np.float32)
+        gy = (uv[:, None, 1] + offs * nrm[:, None, 1]).astype(np.float32)
+        prof = cv2.remap(lowf, gx, gy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        base = np.percentile(prof, 25, axis=1, keepdims=True)
+        peak = prof.max(axis=1, keepdims=True)
+        wgt = np.maximum(0.0, prof - base - 0.4 * (peak - base))
+        cen = (wgt * offs).sum(1) / np.maximum(1e-6, wgt.sum(1))
+        good = ((peak - base)[:, 0] > 18) & (np.abs(cen) < 2.8) & (uv[:, 0] > 2) & (uv[:, 1] > 2) & (uv[:, 0] < w - 3) & (uv[:, 1] < h - 3)
+        if good.sum() < 100:
+            return None
+        target = uv + cen[:, None] * nrm
+
+        def resid(v: np.ndarray) -> np.ndarray:
+            return ((project(v.reshape(4, 2), Ph[good]) - target[good]) * nrm[good]).sum(1)
+
+        quad = least_squares(resid, quad.ravel(), loss="soft_l1", f_scale=0.4, x_scale=1.0).x.reshape(4, 2)
+        res = np.full(len(P), np.nan)
+        res[good] = resid(quad.ravel())
+    ok = np.abs(np.nan_to_num(res, nan=9.0)) < 1.5
+    support = float(ok.mean())
+    lines_ok = int(sum(ok[ids == i].mean() >= 0.4 for i in range(ids.max() + 1)))
+    rms_px = float(np.sqrt(np.mean(res[ok] ** 2))) if ok.any() else float("inf")
+    if support < min_support or lines_ok < 9 or rms_px > max_rms_px:
+        return None
+    # array index -> image coordinates (centre of the first pixel = 0.5), as pose landmarks and the game use them
+    H = np.linalg.inv(np.array([[1.0, 0.0, 0.5], [0.0, 1.0, 0.5], [0.0, 0.0, 1.0]]) @ _quad_to_court_to_image(quad))
+    H /= H[2, 2]
+    hom = CourtHomography(H=H, rms_m=0.0, n_points=int(ok.sum()), source="auto_lines")
+    # residual in metres on the floor, at the image offset of each sample
+    uv = project(quad, Ph) + 0.5
+    off_m = [math.dist(hom.image_to_court(*(p + r * n)), hom.image_to_court(*p)) for p, r, n, g in zip(uv, res, nrm, ok) if g]
+    hom.rms_m = float(np.sqrt(np.mean(np.square(off_m))))
+    return CourtFit(hom, rms_px, support, lines_ok)
+
+
+@dataclass
+class RearCamera:
+    """Pinhole camera of a court homography: square pixels, optical axis at the picture centre."""
+    P: np.ndarray              # 3 x 4, (x, y up, z, 1) -> (u, v, w)
+    focal_px: float
+    position: np.ndarray       # metres
+
+    def project(self, x: float, y: float, z: float) -> Tuple[float, float]:
+        q = self.P @ np.array([x, y, z, 1.0])
+        return float(q[0] / q[2]), float(q[1] / q[2])
+
+    def scaled(self, k: float) -> "RearCamera":
+        """The same camera for a picture resized by k."""
+        return RearCamera(np.diag([k, k, 1.0]) @ self.P, self.focal_px * k, self.position)
+
+    def height_px(self, x: float, z: float, height_m: float = 1.75) -> float:
+        return self.project(x, 0.0, z)[1] - self.project(x, height_m, z)[1]
+
+
+def camera_from_homography(hom: CourtHomography, width: int, height: int) -> Optional[RearCamera]:
+    """Focal length from the two orthogonality conditions of a floor homography; None when it is unusable."""
+    G = np.linalg.inv(hom.H)  # court (x, z, 1) -> image
+    C = np.array([[1.0, 0.0, -width / 2.0], [0.0, 1.0, -height / 2.0], [0.0, 0.0, 1.0]]) @ G
+    a, b = C[:, 0], C[:, 1]
+    # (a1 b1 + a2 b2) / f^2 + a3 b3 = 0   and   |a|^2 = |b|^2, least squares in 1 / f^2
+    A = np.array([a[0] * b[0] + a[1] * b[1], a[0] ** 2 + a[1] ** 2 - b[0] ** 2 - b[1] ** 2])
+    y = -np.array([a[2] * b[2], a[2] ** 2 - b[2] ** 2])
+    q = float(A @ y) / float(A @ A)
+    if not q > 0:
+        return None
+    f = 1.0 / math.sqrt(q)
+    K = np.diag([f, f, 1.0])
+    M = np.linalg.inv(K) @ C
+    s = 2.0 / (np.linalg.norm(M[:, 0]) + np.linalg.norm(M[:, 1]))
+    if (M[:, 2] * s)[2] < 0:  # court centre in front of the camera
+        s = -s
+    r1, r3, t = M[:, 0] * s, M[:, 1] * s, M[:, 2] * s
+    r2 = np.cross(r3, r1)
+    U, _, Vt = np.linalg.svd(np.stack([r1, r2, r3], axis=1))
+    R = U @ Vt
+    pos = -R.T @ t
+    if pos[1] < 0:
+        return None
+    Kc = np.array([[f, 0.0, width / 2.0], [0.0, f, height / 2.0], [0.0, 0.0, 1.0]])
+    return RearCamera(Kc @ np.hstack([R, t[:, None]]), f, pos)

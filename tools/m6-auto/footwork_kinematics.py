@@ -44,6 +44,12 @@ REAR_COURT_Z = 4.2    # pelvis |z| at contact above this = rear-court contact
 MIN_PATTERN_D = 0.55  # FootworkPlanner: D < 0.55 m -> no pattern
 MIN_CONTACT_SPEED = 0.45  # m/s, floor of the adaptive stance threshold
 JITTER_K = 4.0
+STILL_S = 0.08             # a planted foot stays inside a STILL_X x STILL_Z box (m) for this long
+STILL_X, STILL_Z = 0.05, 0.08  # court x comes from the image column, z from the row: at least twice as noisy
+STILL_K = 2.0              # ... or inside this many noise std of that axis, when that is larger
+STEP_X = 0.10              # a step lands this far (m) from the foot's last contact in x, or STEP_K noise std in z:
+STEP_K = 7.5               # the pose of a standing player jumps in z by up to 6.5, the smallest real steps are 8.3
+FOOT_NOISE_MAX = 0.06      # m in z; above this the contacts of that foot are guesses (good clips: 0.03-0.045)
 APPROACH_TD_TOL_S = 0.06  # a lunge heel strike may land up to this long after the hit and still count
 
 
@@ -93,11 +99,12 @@ def savgol_filter(y: np.ndarray, window: int, polyorder: int, deriv: int = 0, de
     return out / (delta ** deriv)
 
 
+def _odd(x: float) -> int:
+    return int(round(x)) | 1
+
+
 def sg_window(fps: float, seconds: float = 0.12, polyorder: int = 2) -> int:
-    w = int(round(seconds * fps))
-    if w % 2 == 0:
-        w += 1
-    return max(w, polyorder + 3 if (polyorder + 3) % 2 == 1 else polyorder + 4, 5)
+    return max(_odd(seconds * fps), polyorder + 3 if (polyorder + 3) % 2 == 1 else polyorder + 4, 5)
 
 
 # ---------------------------------------------------------------------------
@@ -204,10 +211,46 @@ class Stance:
     t_td: float        # touchdown time (s)
     t_lo: float        # lift-off time (s)
     land: np.ndarray   # landing point (median raw position over the stance), (2,)
+    td_seen: bool = True   # False: the foot was not measured just before i0, so t_td is no touchdown
+    lo_seen: bool = True   # False: the foot was not measured just after i1, so t_lo is no lift-off
+    shift: Tuple[float, float] = (math.inf, math.inf)  # |x|, |z| from the foot's last contact, 1 = step_limit
+
+    @property
+    def is_step(self) -> bool:
+        """The foot went somewhere: a raised heel or a pose that jumps and comes back is no step."""
+        return max(self.shift) > 1.0
 
 
 def contact_threshold(series: Series, *, floor: float = MIN_CONTACT_SPEED, k: float = JITTER_K) -> float:
     return max(floor, k * series.speed_noise)
+
+
+def axis_noise(raw: np.ndarray) -> np.ndarray:
+    """Position noise std per axis (m), from second differences (steady movement cancels out)."""
+    d = raw[2:] - 2.0 * raw[1:-1] + raw[:-2]
+    d = d[np.all(np.isfinite(d), axis=1)]
+    return np.median(np.abs(d), axis=0) * 1.4826 / math.sqrt(6.0) if d.shape[0] else np.zeros(2)
+
+
+def step_limit(raw: np.ndarray) -> np.ndarray:
+    return np.maximum((STEP_X, STILL_Z), (0.0, STEP_K * axis_noise(raw)[1]))
+
+
+def in_place(raw: np.ndarray, fps: float) -> np.ndarray:
+    """
+    Frames in which a foot point stays put: part of a STILL_S window whose measured positions fit in the box.
+    Position instead of speed, because at 25 fps the smoothing kernel spans 5 frames and a contact of 3-5
+    frames never gets slow in the smoothed track: the swings on both sides leak into it.
+    """
+    raw = _fill_short_gaps(np.asarray(raw, dtype=float))
+    n, w = raw.shape[0], max(3, int(round(STILL_S * fps)) + 1)
+    box = np.maximum((STILL_X, STILL_Z), STILL_K * axis_noise(raw))
+    out = np.zeros(n, bool)
+    for i in range(n - w + 1):
+        q = raw[i : i + w]
+        if np.all(np.isfinite(q)) and np.all(np.ptp(q, axis=0) <= box):
+            out[i : i + w] = True
+    return out
 
 
 def _hinge_fit(t: np.ndarray, q: np.ndarray, t_lo: float, t_hi: float, *, mirror: bool = False) -> Optional[float]:
@@ -262,13 +305,32 @@ def _refine_edges(t: np.ndarray, raw: np.ndarray, a: "Stance", b: "Stance", fps:
     return t_lo_fit, t_td_fit
 
 
-def detect_stances(t: np.ndarray, series: Series, foot: str, fps: float, *, threshold: Optional[float] = None) -> List[Stance]:
+def detect_stances(t: np.ndarray, series: Series, foot: str, fps: float, *, threshold: Optional[float] = None, toe: Optional[np.ndarray] = None) -> List[Stance]:
+    """
+    Contacts of one foot: frames where the smoothed ankle point is slow, or where the ankle or the toe point
+    stays in place (the toe holds still while the heel rises). A frame without a measured position is in no
+    stance, and it is not a swing either: the stances next to it get td_seen / lo_seen = False.
+    """
     thr = contact_threshold(series) if threshold is None else threshold
     sp = series.speed
-    ok = np.isfinite(sp)
-    still = ok & (sp < thr)
+    ok = np.all(np.isfinite(series.raw), axis=1)
+    slow = np.isfinite(sp)
+    slow[slow] = sp[slow] < thr
     min_frames = max(3, int(round(0.05 * fps)))
-    runs = [(a, b - 1) for a, b in _runs(still) if (b - a) >= min_frames]
+    runs = [(a, b - 1) for a, b in _runs(slow & ok) if (b - a) >= min_frames]
+    widened = max(0, 5 - _odd(0.12 * fps))   # frames the smoothing kernel is longer than asked for (2 at 25 fps, 0 from 30)
+    put = in_place(series.raw, fps)
+    if toe is not None:
+        put |= in_place(toe, fps)
+    for a, b in _runs(put & ok):
+        b -= 1
+        met = [k for k, r in enumerate(runs) if r[0] <= b and r[1] >= a]
+        if not met:
+            runs.append((a, b))
+        for k in met:   # both rules see it: the slow frames, plus those in place that the kernel can have hidden
+            lo, hi = runs[k]
+            runs[k] = (min(lo, max(a, lo - widened)), max(hi, min(b, hi + widened)))
+    runs.sort()
     # merge stances split by a <= 2-frame blip that moved the foot < 8 cm (noise, slow slide tail):
     # a real swing, even a hop in place, lasts >= 0.1 s
     merged: List[Tuple[int, int]] = []
@@ -285,14 +347,39 @@ def detect_stances(t: np.ndarray, series: Series, foot: str, fps: float, *, thre
     out: List[Stance] = []
     for a, b in merged:
         land = np.nanmedian(series.raw[a : b + 1], axis=0)
-        out.append(Stance(foot=foot, i0=a, i1=b, t_td=float(t[a]), t_lo=float(t[b]), land=land))
+        out.append(Stance(foot=foot, i0=a, i1=b, t_td=float(t[a]), t_lo=float(t[b]), land=land,
+                          td_seen=bool(a > 1 and ok[a - 1]), lo_seen=bool(b + 1 < ok.shape[0] and ok[b + 1])))
+    # how far each contact is from the last one, by the point (ankle or toe) that moved less: raising the heel
+    # shifts the ankle's floor point, turning on the ball of the foot shifts the toe's
+    pts = [(p, step_limit(p)) for p in (series.raw, toe) if p is not None and np.isfinite(p).any()]
+    where = [[np.nanmedian(p[s.i0 : s.i1 + 1], axis=0) / lim if np.isfinite(p[s.i0 : s.i1 + 1]).any() else np.full(2, np.nan) for p, lim in pts] for s in out]
+    if out and out[0].td_seen:                        # was it there before the first contact found?
+        i0 = out[0].i0
+        out[0].shift = min((tuple(float(v) for v in np.abs(np.nanmedian(p[:i0], axis=0) / lim - w)) for (p, lim), w in zip(pts, where[0])
+                            if np.isfinite(p[:i0]).any() and np.all(np.isfinite(w))), key=max, default=(math.inf, math.inf))
+    base = 0                                          # the contact the foot last stepped to
+    for k in range(1, len(out)):
+        d = [np.abs(where[k][q] - where[j][q]) for j in (k - 1, base) for q in range(len(pts))]
+        d = [v for v in d if np.all(np.isfinite(v))]
+        if d:
+            out[k].shift = tuple(float(v) for v in min(d, key=max))
+        if out[k].is_step:
+            base = k
     # sub-frame contact edges from the raw displacement of each swing (threshold edges lag by the
     # smoothing half-window and by the speed ramp)
     for k in range(len(out) - 1):
+        if not np.all(ok[out[k].i1 : out[k + 1].i0 + 1]):
+            continue
         lo, td = _refine_edges(t, series.raw, out[k], out[k + 1], fps)
         # the fit may move an edge outward from the threshold stance by any amount (smoothing lag), but
-        # inward (into the stance) by at most one frame
+        # inward (into the stance) by at most one frame; also outward where the foot is known to move, that is
+        # where the frames in place end with the stance
         dt = 1.0 / fps
+        i, j = out[k].i1, out[k + 1].i0
+        if lo is not None and put[i] and not put[i + 1]:
+            lo = min(lo, float(t[i]) + dt)
+        if td is not None and put[j] and not put[j - 1]:
+            td = max(td, float(t[j]) - dt)
         if lo is not None:
             out[k].t_lo = min(max(lo, float(t[out[k].i1]) - dt, float(t[out[k].i0])), float(t[out[k + 1].i0]))
         if td is not None:
@@ -328,6 +415,19 @@ class FootworkTrack:
     def idx_at(self, time_s: float) -> int:
         return int(np.clip(np.searchsorted(self.t, time_s - 0.5 / self.fps), 0, self.t.shape[0] - 1))
 
+    def departures(self) -> List[Stance]:
+        """Contacts the foot left for another place, by lift-off time."""
+        out = [s for st in self.stances.values() for s, nxt in zip(st, [*st[1:], None]) if s.lo_seen and (nxt is None or nxt.is_step)]
+        return sorted(out, key=lambda s: s.t_lo)
+
+    def feet_problem(self, i0: int, i1: int) -> str:
+        """Why the steps in frames i0..i1 cannot be counted; "" if they can (gaps of up to 2 frames are interpolated)."""
+        if any(axis_noise(f.raw)[1] > FOOT_NOISE_MAX for f in self.feet.values()):
+            return "foot points too noisy"
+        if not all(np.all(np.isfinite(f.raw[max(0, i0) : i1 + 1])) for f in self.feet.values()):
+            return "a foot was not measured in some frames"
+        return ""
+
     def all_stances(self) -> List[Stance]:
         return sorted(self.stances["L"] + self.stances["R"], key=lambda s: s.t_td)
 
@@ -341,6 +441,7 @@ def build_track(track: Sequence[Any], fps: float, side: str, *, smooth_s: float 
     n = f1 - f0 + 1
     nan2 = lambda: np.full((n, 2), np.nan)  # noqa: E731
     pel, la, ra = nan2(), nan2(), nan2()
+    toes = {"L": nan2(), "R": nan2()}
     vis = np.full(n, np.nan)
     hq = np.full(n, np.nan)
     ph = np.full(n, np.nan)
@@ -357,6 +458,8 @@ def build_track(track: Sequence[Any], fps: float, side: str, *, smooth_s: float 
         pel[i] = (_f(px if px is not None else p.pelvis_x), _f(pz if pz is not None else p.pelvis_z))
         la[i] = (_f(p.l_ankle_x), _f(p.l_ankle_z))
         ra[i] = (_f(p.r_ankle_x), _f(p.r_ankle_z))
+        for k, s in (("L", "l"), ("R", "r")):
+            toes[k][i] = (_f(getattr(p, f"{s}_toe_x", None)), _f(getattr(p, f"{s}_toe_z", None)))
         lv = getattr(p, "l_foot_vis", None)
         rv = getattr(p, "r_foot_vis", None)
         vis[i] = np.nanmean([_f(lv) if lv is not None else p.conf, _f(rv) if rv is not None else p.conf])
@@ -370,7 +473,7 @@ def build_track(track: Sequence[Any], fps: float, side: str, *, smooth_s: float 
     pelvis = smooth_series(pel, fps, seconds=pelvis_smooth_s, acc_seconds=pelvis_smooth_s)
     feet = {"L": smooth_series(la, fps, seconds=smooth_s), "R": smooth_series(ra, fps, seconds=smooth_s)}
     thresholds = {k: contact_threshold(s) for k, s in feet.items()}
-    stances = {k: detect_stances(t, s, k, fps, threshold=thresholds[k]) for k, s in feet.items()}
+    stances = {k: detect_stances(t, s, k, fps, threshold=thresholds[k], toe=toes[k]) for k, s in feet.items()}
     return FootworkTrack(
         side=side, fps=fps, t=t, frames=np.arange(n) + f0, pelvis=pelvis, feet=feet, stances=stances,
         thresholds=thresholds, vis=vis, hom_q=np.where(np.isfinite(hq), hq, 0.5), view_quality=vq,
@@ -497,7 +600,7 @@ def _stance_at(stances: Sequence[Stance], i: int) -> Optional[Stance]:
 
 
 def _last_lo_before(stances: Sequence[Stance], t: float) -> Optional[float]:
-    los = [s.t_lo for s in stances if s.t_lo <= t + 1e-9]
+    los = [s.t_lo for s in stances if s.lo_seen and s.t_lo <= t + 1e-9]
     return max(los) if los else None
 
 
@@ -515,7 +618,8 @@ def detect_split(tr: FootworkTrack, t_opp: float, *, near_player: bool) -> Optio
     Split step around the opponent's hit: both feet out of stance at the same time (>= 2 frames;
     through a ground-plane homography a lifted foot projects away from its stance point, so a hop
     shows as simultaneous swing), then both feet touching down within 0.10 s of each other inside
-    [t_opp - 0.35, t_opp + 0.40].
+    [t_opp - 0.35, t_opp + 0.40]. Frames without a measured foot are unknown, not airborne: the flight and
+    both touchdowns must have been measured.
     """
     lo_w, hi_w = t_opp - 0.35, t_opp + 0.40
     L = [s for s in tr.stances["L"] if lo_w <= s.t_td <= hi_w]
@@ -525,6 +629,10 @@ def detect_split(tr: FootworkTrack, t_opp: float, *, near_player: bool) -> Optio
         for sr in R:
             if abs(sl.t_td - sr.t_td) > 0.10:
                 continue
+            # the pose of a standing player can jump up and back for some frames, which looks like a hop but
+            # leaves x alone; a split step spreads the feet
+            if min(sl.shift[0], sr.shift[0]) * STEP_X <= STILL_X:
+                continue
             # previous stances of each foot must have lifted off before both landed, overlapping in air
             pl = [s for s in tr.stances["L"] if s.i1 < sl.i0]
             pr = [s for s in tr.stances["R"] if s.i1 < sr.i0]
@@ -532,7 +640,7 @@ def detect_split(tr: FootworkTrack, t_opp: float, *, near_player: bool) -> Optio
                 continue
             air0 = max(pl[-1].i1, pr[-1].i1) + 1
             air1 = min(sl.i0, sr.i0) - 1
-            if air1 - air0 + 1 < 2:
+            if air1 - air0 + 1 < 2 or tr.feet_problem(min(pl[-1].i1, pr[-1].i1), max(sl.i0, sr.i0)):
                 continue
             if best is None or abs(0.5 * (sl.t_td + sr.t_td) - t_opp) < abs(0.5 * (best[0].t_td + best[1].t_td) - t_opp):
                 best = (sl, sr)
@@ -543,7 +651,18 @@ def detect_split(tr: FootworkTrack, t_opp: float, *, near_player: bool) -> Optio
     pl = [s for s in tr.stances["L"] if s.i1 < sl.i0][-1]
     pr = [s for s in tr.stances["R"] if s.i1 < sr.i0][-1]
     i_air = max(pl.i1, pr.i1) + 1
-    width = float(np.linalg.norm(sl.land - sr.land))
+    # frame by frame, because the pose moves both feet up or down the picture together; as long as both stay put
+    ends = []
+    for s in (sl, sr):
+        end = s.i1
+        for q in tr.stances[s.foot]:
+            if q.i0 > end:
+                if q.is_step:
+                    break
+                end = q.i1
+        ends.append(end)
+    apart = np.linalg.norm(tr.feet["L"].raw - tr.feet["R"].raw, axis=1)[i_land : max(i_land, min(ends)) + 1]
+    width = float(np.nanmedian(apart)) if np.isfinite(apart).any() else float(np.linalg.norm(sl.land - sr.land))
     drop: Optional[float] = None
     if near_player:
         fps = tr.fps
@@ -695,7 +814,7 @@ def segment_footwork(
     opp = sorted(h.time_s for h in hits if h.hitter == other)
     t_lo_track, t_hi_track = float(tr.t[0]), float(tr.t[-1])
     rows: List[Dict[str, Any]] = []
-    all_st = tr.all_stances()
+    leaving = tr.departures()
     base_tier = "tier high: steps/dist/stride/split width/overlap/speed/accel" + ("/rear-foot" if getattr(meta, "view", "broadcast_rear") == "broadcast_rear" else "")
     vq_note = f"view-quality {tr.view_quality}"
     thr_note = f"contact thr L{tr.thresholds['L']:.2f}/R{tr.thresholds['R']:.2f} m/s"
@@ -731,7 +850,7 @@ def segment_footwork(
         if prev:
             to = prev[-1]
             t_from = splits[to].t_land if to in splits else to - 0.05
-            los = [s.t_lo for s in all_st if t_from - 1e-6 <= s.t_lo < th - 0.05]
+            los = [s.t_lo for s in leaving if t_from - 1e-6 <= s.t_lo < th - 0.05]
             if los:
                 t_start = min(los)
                 i0 = tr.idx_at(t_start)
@@ -755,14 +874,19 @@ def segment_footwork(
 
 
 def _steps_between(tr: FootworkTrack, t_a: float, t_b: float) -> List[Stance]:
-    return [s for s in tr.all_stances() if t_a + 1e-6 < s.t_td <= t_b + 1e-6]
+    return [s for s in tr.all_stances() if s.is_step and t_a + 1e-6 < s.t_td <= t_b + 1e-6]
 
 
 def _approach_row(tr, meta, player, zone, i0, i_hit, t_start, th, d, fwd, racket, lead_foot, base_tier, vq_note, thr_note) -> Dict[str, Any]:
     fps = tr.fps
     row = _blank_row(meta, player, zone, "approach", t_start, fps)
     D = float(np.linalg.norm(d))
-    steps = _steps_between(tr, t_start, th + APPROACH_TD_TOL_S)
+    # a foot that was already in the air at the start (landing from the split) takes no step of this movement
+    steps = []
+    for s in _steps_between(tr, t_start, th + APPROACH_TD_TOL_S):
+        before = [q for q in tr.stances[s.foot] if q.i1 < s.i0]
+        if not before or before[-1].t_lo >= t_start - 1e-6:
+            steps.append(s)
     start_land: Dict[str, np.ndarray] = {}
     for foot in ("L", "R"):
         s0 = _stance_at(tr.stances[foot], i0)
@@ -779,20 +903,21 @@ def _approach_row(tr, meta, player, zone, i0, i_hit, t_start, th, d, fwd, racket
     i_end = max(i_hit, tr.idx_at(steps[-1].t_td)) if steps else i_hit
     row["dist_m"] = _r(D)
     row["time_avail_s"] = _r(th - t_start)
-    row["step_count"] = len(steps)
-    row["stride_mean_m"] = _r(_stride_mean(steps, start_land))
+    problem = tr.feet_problem(i0, i_end)
+    row["step_count"] = len(steps) if not problem else ""
+    row["stride_mean_m"] = _r(_stride_mean(steps, start_land)) if not problem else ""
     row["plant_reach_max_m"] = _r(_plant_reach(tr, i0, i_end))
     ov, clipped = overlap_stats(steps, prev_lo)
-    row["overlap_ratio"] = _r(ov)
+    row["overlap_ratio"] = _r(ov) if not problem else ""
     g = d / max(D, 1e-9)
-    notes = [base_tier, vq_note, thr_note]
+    notes = [base_tier, vq_note, thr_note] + ([f"{problem}: steps, stride and overlap left blank"] if problem else [])
     if zone.endswith("_NET"):
-        lead_steps = [s for s in steps if s.foot == lead_foot]
-        if lead_steps:
+        lead_steps = [s for s in steps if s.foot == lead_foot and s.td_seen]
+        if lead_steps and not problem:
             s = lead_steps[-1]
             i_td = tr.idx_at(s.t_td)
             row["lunge_lead_m"] = _r(float((s.land - tr.pelvis.pos[i_td]) @ g))
-    if zone.endswith("_SIDE") and steps:
+    if zone.endswith("_SIDE") and steps and not problem:
         s = steps[-1]
         row["side_step_m"] = _r(abs(float((s.land - tr.pelvis.pos[i_end]) @ racket)))
     vmax, acc, dec = pelvis_kinematics(tr, i0, i_end)
@@ -810,7 +935,25 @@ def _recovery_row(tr, meta, player, zone, i_hit, i1, th, to, d, lead_foot, base_
     fps = tr.fps
     row = _blank_row(meta, player, zone, "recovery", th, fps)
     D = float(np.linalg.norm(d))
+    problem = tr.feet_problem(i_hit, i1)
+    notes = [base_tier, vq_note, thr_note] + ([f"{problem}: steps, stride and overlap left blank"] if problem else [])
     steps = _steps_between(tr, th + APPROACH_TD_TOL_S, to)
+    if zone == "RECOVER_FROM_NET" and not problem:
+        # lead = the foot further toward the net at the hit (normally the racket foot)
+        fwd, _ = player_frame(tr.side)
+        lead = lead_foot
+        sl = _stance_at(tr.stances["L"], i_hit)
+        sr = _stance_at(tr.stances["R"], i_hit)
+        if sl is not None and sr is not None:
+            lead = "L" if float(sl.land @ fwd) > float(sr.land @ fwd) else "R"
+        mode, why = rear_foot_mode(tr, i_hit, lead)
+        row["rear_foot_mode"] = mode or ""
+        notes.append(f"rear-foot: {why}")
+        if mode == "hop":   # its landing is a step even on the same spot
+            rear = "L" if lead == "R" else "R"
+            hop = next((s for s in tr.stances[rear] if s.i0 > i_hit and s.t_td > th + APPROACH_TD_TOL_S), None)
+            if hop is not None and hop.t_td <= to and not hop.is_step:
+                steps = sorted([*steps, hop], key=lambda s: s.t_td)
     start_land: Dict[str, np.ndarray] = {}
     prev_lo: Dict[str, float] = {}
     for foot in ("L", "R"):
@@ -822,23 +965,11 @@ def _recovery_row(tr, meta, player, zone, i_hit, i1, th, to, d, lead_foot, base_
             prev_lo[foot] = lo
     row["dist_m"] = _r(D)
     row["time_avail_s"] = _r(to - th)
-    row["step_count"] = len(steps)
-    row["stride_mean_m"] = _r(_stride_mean(steps, start_land))
+    row["step_count"] = len(steps) if not problem else ""
+    row["stride_mean_m"] = _r(_stride_mean(steps, start_land)) if not problem else ""
     row["plant_reach_max_m"] = _r(_plant_reach(tr, i_hit, i1))
     ov, clipped = overlap_stats(steps, prev_lo)
-    row["overlap_ratio"] = _r(ov)
-    notes = [base_tier, vq_note, thr_note]
-    if zone == "RECOVER_FROM_NET":
-        # lead = the foot further toward the net at the hit (normally the racket foot)
-        fwd, _ = player_frame(tr.side)
-        lead = lead_foot
-        sl = _stance_at(tr.stances["L"], i_hit)
-        sr = _stance_at(tr.stances["R"], i_hit)
-        if sl is not None and sr is not None:
-            lead = "L" if float(sl.land @ fwd) > float(sr.land @ fwd) else "R"
-        mode, why = rear_foot_mode(tr, i_hit, lead)
-        row["rear_foot_mode"] = mode or ""
-        notes.append(f"rear-foot: {why}")
+    row["overlap_ratio"] = _r(ov) if not problem else ""
     vmax, acc, dec = pelvis_kinematics(tr, i_hit, i1)
     row["vmax_mps"] = _r(vmax)
     row["accel_mps2"] = _r(acc, 2)
@@ -863,9 +994,10 @@ def track_events(track: Sequence[Any], hits: Sequence[Any], meta: Any, side: str
                  hand: Optional[str] = None) -> List[Dict[str, Any]]:
     """
     Timed events of one player's footwork in the TrackEvent shape of src/debug/videomatch/types.ts:
-      step_land / step_off  every foot stance found by detect_stances (touchdown / lift-off edge, with the
-                            stance's landing point x, z); a stance that starts at the first track frame has
-                            no step_land and one that runs to the last frame no step_off (not observed)
+      step_land / step_off  every step found by detect_stances (touchdown / lift-off edge, with the
+                            stance's landing point x, z); a stance that starts at the first track frame or right
+                            after frames without a foot position has no step_land, one that ends that way no
+                            step_off (not observed); neither has a contact in the same place as the last one
       split_land            detect_split around each opponent hit (t = later foot touchdown, x/z = midpoint
                             of the two landing points)
       lunge_land            for each own hit in the front court whose approach classifies as *_NET (same
@@ -882,7 +1014,6 @@ def track_events(track: Sequence[Any], hits: Sequence[Any], meta: Any, side: str
         hand = getattr(meta, "near_hand" if side == "near" else "far_hand", "R") or "R"
     fwd, racket = player_frame(side, hand)
     lead_foot = "R" if str(hand).upper() != "L" else "L"
-    n = tr.t.shape[0]
     out: List[Dict[str, Any]] = []
 
     def ev(t: float, typ: str, foot: Optional[str] = None, xz: Optional[np.ndarray] = None) -> None:
@@ -895,10 +1026,11 @@ def track_events(track: Sequence[Any], hits: Sequence[Any], meta: Any, side: str
         out.append(e)
 
     for foot in ("L", "R"):
-        for s in tr.stances[foot]:
-            if s.i0 > 0:
+        st = tr.stances[foot]
+        for s, nxt in zip(st, [*st[1:], None]):
+            if s.td_seen and s.is_step:
                 ev(s.t_td, "step_land", foot, s.land)
-            if s.i1 < n - 1:
+            if s.lo_seen and (nxt is None or nxt.is_step):
                 ev(s.t_lo, "step_off", foot, s.land)
 
     other = "far" if side == "near" else "near"
@@ -918,7 +1050,7 @@ def track_events(track: Sequence[Any], hits: Sequence[Any], meta: Any, side: str
         mid = 0.5 * (sl.land + sr.land) if sl is not None and sr is not None else tr.pelvis.pos[sp.i_land]
         ev(sp.t_land, "split_land", None, mid)
 
-    all_st = tr.all_stances()
+    leaving = tr.departures()
     for th in own:
         if not (t_lo_track <= th <= t_hi_track):
             continue
@@ -931,7 +1063,7 @@ def track_events(track: Sequence[Any], hits: Sequence[Any], meta: Any, side: str
             continue
         to = prev[-1]
         t_from = splits[to].t_land if to in splits else to - 0.05
-        los = [s.t_lo for s in all_st if t_from - 1e-6 <= s.t_lo < th - 0.05]
+        los = [s.t_lo for s in leaving if t_from - 1e-6 <= s.t_lo < th - 0.05]
         if not los:
             continue
         t_start = min(los)
@@ -942,7 +1074,7 @@ def track_events(track: Sequence[Any], hits: Sequence[Any], meta: Any, side: str
         zone = classify_approach(d, fwd, racket, True)
         if zone is None or not zone.endswith("_NET"):
             continue
-        lead_steps = [s for s in _steps_between(tr, t_start, th + APPROACH_TD_TOL_S) if s.foot == lead_foot]
+        lead_steps = [s for s in _steps_between(tr, t_start, th + APPROACH_TD_TOL_S) if s.foot == lead_foot and s.td_seen]
         if lead_steps:
             s = lead_steps[-1]
             ev(s.t_td, "lunge_land", s.foot, s.land)

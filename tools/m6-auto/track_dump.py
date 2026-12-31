@@ -150,6 +150,7 @@ def build_track_file(
     hom: Any = None,
     court_px: Any = None,
     video_file: Optional[str] = None,
+    extra_notes: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """TrackFile v1 dict. `event_tracks` ({"near": ..., "far": ...}, default the dumped tracks) feeds the
     footwork events (the extractor passes its replay-filtered live tracks, as for the CSV rows)."""
@@ -173,7 +174,10 @@ def build_track_file(
         events += fk.track_events(ev_tr.get(side, []), hits, meta, side) if hom is not None else []
     for h in hits:
         if getattr(h, "hitter", None) in ("near", "far"):
-            events.append({"t": round(float(h.time_s), 4), "player": h.hitter, "type": "hit"})
+            e: Dict[str, Any] = {"t": round(float(h.time_s), 4), "player": h.hitter, "type": "hit"}
+            if getattr(h, "source", "") == "manual":  # the video-match puppet swings at hits it can trust
+                e["conf"] = round(float(h.conf), 2)
+            events.append(e)
     events.sort(key=lambda e: (e["t"], e["type"]))
     video: Dict[str, Any] = {"fps": fps, "width": int(width), "height": int(height)}
     if video_file:
@@ -190,9 +194,10 @@ def build_track_file(
             p["gender"] = gender
         name = getattr(meta, f"{side}_player", "")
         if name:
-            notes.append(f"{side} = {name}")
+            notes.append(f"{side} = {name} (as given, not checked)")
         p["frames"] = player_frames(tr, frame_indices, fps)
         players.append(p)
+    notes += list(extra_notes)
     return {
         "format": FORMAT,
         "version": VERSION,

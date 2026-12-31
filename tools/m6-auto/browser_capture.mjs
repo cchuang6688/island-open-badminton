@@ -4,8 +4,13 @@
  *
  * Opens a YouTube match URL online in local Chrome via Chrome DevTools Protocol (Node 22+ built-in
  * WebSocket, zero npm dependencies), seeks to a target rally window, steps frame-by-frame on the
- * live <video> element, captures cropped video frames to --out-dir, and writes `manifest.json`
+ * live <video> element, captures the video frames to --out-dir, and writes `manifest.json`
  * for `tools/m6-auto/extract_timing.py --frames-manifest`.
+ *
+ * The <video> is pinned to a fixed 1280x720 box while capturing and its box is checked around every
+ * screenshot, so a late page layout cannot cut off the picture. Frame rate and frame times come from
+ * the presented frames' own timestamps; a frame shown twice is saved once. (Pictures repeated inside
+ * the stream itself, e.g. 25 fps footage in a 30 fps file, are removed by extract_timing.py.)
  *
  * Never downloads video files and never bypasses CAPTCHAs/bot checks (exits with code 2 if gated).
  *
@@ -21,6 +26,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 function parseFlags(argv) {
   const f = {
@@ -57,6 +63,22 @@ function parseFlags(argv) {
     else if (a === '-h' || a === '--help') f.help = true;
   }
   return f;
+}
+
+/** Size the <video> is pinned to while capturing (16:9, inside the 1280x800 page) */
+const PIN_W = 1280;
+const PIN_H = 720;
+const STANDARD_FPS = [24000 / 1001, 24, 25, 30000 / 1001, 30, 50, 60000 / 1001, 60];
+
+/** Frame rate from presented-frame timestamps sampled finer than the frame spacing. */
+export function nativeFps(mediaTimes) {
+  const u = [...new Set(mediaTimes.map((t) => Math.round(t * 1e5) / 1e5))].sort((a, b) => a - b);
+  if (u.length < 3) return { fps: 30, measured: false };
+  const raw = (u.length - 1) / (u[u.length - 1] - u[0]);
+  const best = STANDARD_FPS.reduce((a, b) => (Math.abs(b - raw) < Math.abs(a - raw) ? b : a));
+  if (Math.abs(best - raw) / raw > 0.04) return { fps: Number(raw.toFixed(3)), measured: true };
+  // 23.976 / 29.97 / 59.94 cannot be told from 24 / 30 / 60 over a few frames; use the round number
+  return { fps: Math.round(best), measured: true };
 }
 
 function findChrome(explicitPath) {
@@ -142,7 +164,7 @@ async function main() {
   if (typeof process.getuid === 'function' && process.getuid() === 0) args.push('--no-sandbox');
   args.push('about:blank');
 
-  const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(chromeBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
   let wsUrl = '';
   let stderrBuf = '';
   proc.stderr.on('data', (chunk) => {
@@ -217,80 +239,131 @@ async function main() {
       throw new Error('Timed out waiting for YouTube video to load (possible ad/network/region block).');
     }
 
-    // Pause, hide YouTube overlays cleanly, seek to startSec, and determine FPS
-    const info = await evalJs(cdp, sid, `(() => {
+    // Pause and pin the <video> to a fixed 16:9 box at the top-left of the page. The watch page keeps
+    // re-laying out for a while after load, and a clip rectangle measured once then cuts off part of the
+    // picture, so the picture must not depend on the page layout. Everything else is made invisible: a
+    // z-index is not enough, the player sits in a layer below the page's header, title and thumbnails.
+    await evalJs(cdp, sid, `(() => {
       const v = document.querySelector('video.html5-main-video');
       v.pause();
       v.muted = true;
-      const targetT = Math.min(${opts.startSec}, Math.max(0, v.duration - ${opts.durationSec} - 2));
-      v.currentTime = targetT;
-      const r = v.getBoundingClientRect();
-      // Hide chrome overlays during capture
       const style = document.createElement('style');
-      style.textContent = '.ytp-chrome-bottom, .ytp-chrome-top, .ytp-gradient-bottom, .ytp-gradient-top, .ytp-ce-element { opacity: 0 !important; pointer-events: none !important; }';
+      style.textContent = \`
+        html { overflow: hidden !important; }
+        body, body * { visibility: hidden !important; }
+        video.html5-main-video { visibility: visible !important; position: fixed !important; left: 0 !important; top: 0 !important;
+          width: ${PIN_W}px !important; height: ${PIN_H}px !important; max-width: none !important; max-height: none !important;
+          margin: 0 !important; transform: none !important; border-radius: 0 !important; object-fit: contain !important;
+          background: #000 !important; z-index: 2147483647 !important; }\`;
       document.head.appendChild(style);
-      const qLabel = document.querySelector('.ytp-settings-button sup')?.textContent || '';
-      const fpsGuess = /60/.test(qLabel) ? 60 : /50/.test(qLabel) ? 50 : 30;
-      return {
-        targetT,
-        fps: fpsGuess,
-        rect: { x: Math.max(0, Math.round(r.x)), y: Math.max(0, Math.round(r.y)), width: Math.round(r.width), height: Math.round(r.height) },
-        title: document.title.replace(/\\s*-\\s*YouTube$/, '').trim(),
+      window.__m6Rect = () => {
+        const r = v.getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
       };
+      // true when nothing else is painted over the video (sampled on a grid)
+      window.__m6Clear = () => {
+        const r = v.getBoundingClientRect();
+        for (const fx of [0.05, 0.5, 0.95]) for (const fy of [0.05, 0.5, 0.95]) {
+          if (document.elementFromPoint(r.x + fx * r.width, r.y + fy * r.height) !== v) return false;
+        }
+        return true;
+      };
+      // Seek, wait until that frame is really presented, and return its own media timestamp
+      window.__m6Seek = (t) => new Promise((resolve) => {
+        let media = null, seeked = false, done = false;
+        const finish = (ok) => { if (!done) { done = true; resolve({ ok, media, currentTime: v.currentTime }); } };
+        const check = () => { if (seeked && !v.seeking && v.readyState >= 2 && (media !== null || !v.requestVideoFrameCallback)) requestAnimationFrame(() => requestAnimationFrame(() => finish(true))); };
+        if (v.requestVideoFrameCallback) v.requestVideoFrameCallback((now, m) => { media = m.mediaTime; check(); });
+        v.addEventListener('seeked', () => {
+          seeked = true;
+          check();
+          // same frame as before: some builds present nothing new, so no frame callback comes
+          setTimeout(() => { if (!v.seeking && v.readyState >= 2) finish(true); }, 250);
+        }, { once: true });
+        v.currentTime = t;
+        setTimeout(() => finish(false), 8000);
+      });
     })()`);
 
-    const fps = info.fps || 30;
+    // Layout must be settled: the same rectangle five times in a row
+    const sameRect = (a, b) => a && b && ['x', 'y', 'width', 'height'].every((k) => Math.abs(a[k] - b[k]) < 0.5);
+    const getRect = () => evalJs(cdp, sid, 'window.__m6Rect()');
+    let rect = null;
+    for (let same = 0; same < 5; ) {
+      if (Date.now() > deadline) throw new Error('Video layout did not settle before the timeout.');
+      const r = await getRect();
+      same = sameRect(r, rect) ? same + 1 : 0;
+      rect = r;
+      await sleep(120);
+    }
+    const pinned = Math.abs(rect.width - PIN_W) < 1 && Math.abs(rect.height - PIN_H) < 1 && Math.abs(rect.x) < 1 && Math.abs(rect.y) < 1;
+    if (!pinned) console.error(`[browser_capture] Could not pin the player; using its own box ${JSON.stringify(rect)}`);
+    if (!(await evalJs(cdp, sid, 'window.__m6Clear()'))) throw new Error('Something on the page covers the video; no frames saved.');
+
+    const targetT = Math.min(opts.startSec, Math.max(0, readyState.duration - opts.durationSec - 2));
+    // Native frame spacing from the presented frames' own timestamps (the quality badge only says 50 / 60)
+    const probe = [];
+    for (let i = 0; i < 16; i++) {
+      const r = await evalJs(cdp, sid, `window.__m6Seek(${targetT + i / 100 + 1e-3})`);
+      if (r?.media != null) probe.push(r.media);
+    }
+    const { fps, measured } = nativeFps(probe);
+    if (!measured) console.error(`[browser_capture] Native frame rate not measurable here; stepping at ${fps} fps`);
     const stepSec = opts.stepFrames / fps;
     const totalShots = Math.max(2, Math.floor(opts.durationSec / stepSec));
     const manifestFrames = [];
+    let lastMedia = null;
+    let repeated = 0;
+    let retaken = 0;
+    // Aim at the middle of each frame: a seek to its exact start may show the frame before it
+    const t0 = probe.length ? probe[0] : targetT;
 
-    console.error(`[browser_capture] Capturing ${totalShots} frames @ ${fps} fps (step=${opts.stepFrames}) from t=${info.targetT.toFixed(2)}s`);
+    console.error(`[browser_capture] Capturing ${totalShots} frames @ ${fps} fps (step=${opts.stepFrames}) from t=${t0.toFixed(2)}s`);
 
     for (let i = 0; i < totalShots; i++) {
-      const t = info.targetT + i * stepSec;
-      const actualT = await evalJs(cdp, sid, `(async () => {
-        const v = document.querySelector('video.html5-main-video');
-        v.pause();
-        await new Promise((resolve) => {
-          let done = false;
-          const finish = () => { if (!done) { done = true; resolve(); } };
-          v.addEventListener('seeked', finish, { once: true });
-          v.currentTime = ${t};
-          setTimeout(finish, 600);
-        });
-        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        return v.currentTime;
-      })()`);
+      const t = t0 + (i * opts.stepFrames + 0.5) / fps;
+      let shot = null;
+      let seek = null;
+      for (let attempt = 0; attempt < 4 && !shot; attempt++) {
+        seek = await evalJs(cdp, sid, `window.__m6Seek(${t})`);
+        if (!seek?.ok) { retaken++; continue; } // still buffering: never save a stale picture
+        const before = await getRect();
+        const s = await cdp.send('Page.captureScreenshot', {
+          format: 'jpeg',
+          quality: 90,
+          clip: { x: before.x, y: before.y, width: before.width, height: before.height, scale: 1 },
+        }, sid);
+        const after = await getRect();
+        // all frames must show the same box: retake when the page moved around the screenshot
+        if (sameRect(before, after) && sameRect(before, rect)) shot = s;
+        else { retaken++; await sleep(200); }
+      }
+      if (!shot) throw new Error(`Frame at t=${t.toFixed(3)}s could not be captured cleanly (player moved or video did not load).`);
+      if (seek.media != null && lastMedia != null && Math.abs(seek.media - lastMedia) < 1e-3) { repeated++; continue; }
+      lastMedia = seek.media;
+      const timeS = seek.media != null ? seek.media : t - 0.5 / fps;
 
-      const shot = await cdp.send('Page.captureScreenshot', {
-        format: 'jpeg',
-        quality: 85,
-        clip: {
-          x: info.rect.x,
-          y: info.rect.y,
-          width: Math.max(320, info.rect.width),
-          height: Math.max(180, info.rect.height),
-          scale: 1,
-        },
-      }, sid);
-
-      const fileName = `frame_${String(i).padStart(5, '0')}.jpg`;
+      const fileName = `frame_${String(manifestFrames.length).padStart(5, '0')}.jpg`;
       fs.writeFileSync(path.join(outDir, fileName), Buffer.from(shot.data, 'base64'));
       manifestFrames.push({
-        frame_idx: Math.round(actualT * fps),
-        time_s: Number(actualT.toFixed(4)),
+        frame_idx: Math.round(timeS * fps),
+        time_s: Number(timeS.toFixed(4)),
         file: fileName,
       });
     }
+    if (repeated || retaken) console.error(`[browser_capture] skipped ${repeated} repeated frame(s), retook ${retaken} shot(s)`);
 
     const manifest = {
       url: opts.url,
-      title: opts.title || info.title,
+      title: opts.title || readyState.title,
       channel: opts.channel,
       near_player: opts.nearPlayer,
       far_player: opts.farPlayer,
       gender: opts.gender,
       fps,
+      capture_version: 2, // 2 = pinned full picture, one entry per presented video frame
+      width: Math.round(rect.width),
+      height: Math.round(rect.height),
       view: 'broadcast_rear',
       captured_at: new Date().toISOString(),
       frames: manifestFrames,
@@ -301,12 +374,16 @@ async function main() {
   } finally {
     cdp.close();
     try { proc.kill('SIGTERM'); } catch {}
+    // a Chrome helper process can outlive it and hold this pipe open, and node would wait for it for ever
+    proc.stderr.destroy();
+    proc.unref();
     await sleep(300);
     try { fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch {}
   }
 }
 
-main().catch((err) => {
+const isCli = process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isCli) main().catch((err) => {
   console.error(`[browser_capture] ERROR: ${err.message || err}`);
   process.exit(1);
 });
