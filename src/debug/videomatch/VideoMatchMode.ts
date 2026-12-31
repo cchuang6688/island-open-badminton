@@ -1494,6 +1494,8 @@ export function startVideoMatch(game: any): VideoMatchMode {
   };
   const w = window as unknown as { __island?: Record<string, unknown> };
   const island: Record<string, unknown> = (w.__island ??= { game });
-  island.videoMatch = api;
+  island.game ??= game;
+  // plugins attached in the constructor may already have added members (metrics, puppet): keep them
+  island.videoMatch = Object.assign((island.videoMatch as Record<string, unknown> | undefined) ?? {}, api);
   return m;
 }
