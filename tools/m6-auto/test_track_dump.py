@@ -98,6 +98,20 @@ class TestTrackFile(unittest.TestCase):
             {"name": "net_left_doubles", "u": 5.0, "v": 6.0},
         ])
 
+    def test_videomatch_calibration_file_as_court_px(self) -> None:
+        """A ?videomatch calibration (or track) file works as --court-px; the 3D net-post tops are skipped."""
+        calib = {"format": "island-video-calibration", "version": 1, "video": {"width": 1920, "height": 1080},
+                 "court_px": [{"name": n, "u": uv[0], "v": uv[1]} for n, uv in self.court.items()]
+                 + [{"name": "net_post_left_top", "u": 400.0, "v": 300.0}], "offset_ms": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "calib.json"
+            f.write_text(json.dumps(calib), encoding="utf-8")
+            hom = ch.homography_from_court_px(str(f))
+        self.assertEqual(hom.n_points, len(POINTS8))
+        self.assertLess(hom.rms_m, 1e-6)
+        names = [c["name"] for c in track_dump.court_px_list(calib)]
+        self.assertIn("net_post_left_top", names)  # kept in the track file for the camera solve
+
     def test_auto_homography_lists_projected_points_inside_frame(self) -> None:
         auto = ch.homography_from_pairs(list(court_corner_px(self.P, CORNERS4).values()),
                                         [ch.COURT_POINTS[n] for n in CORNERS4], source="auto_lines")

@@ -15,9 +15,10 @@ Point names accepted in `court_px` (full-frame pixels):
   net_{left|right}_{doubles|singles}                            (net posts' floor points)
   aliases: near_left / near_right / far_left / far_right = baseline x doubles sideline corners
 
-`court_px` may be a dict {name: [u, v]}, a list of {"name": .., "px": [u, v]} or
+`court_px` may be a dict {name: [u, v]}, a list of {"name": .., "px": [u, v]} / {"name": .., "u": .., "v": ..} or
 {"court": [x, z], "px": [u, v]}, or a list of [name, u, v]. A JSON string or a path to a JSON file
-holding any of these (or {"court_px": ...}) is accepted by `parse_court_px`.
+holding any of these (or {"court_px": ...}, e.g. a ?videomatch calibration or track file) is accepted by
+`parse_court_px`; "net_post_*_top" points (3D, off the floor) are skipped for the ground homography.
 
 No generative AI / LLM APIs are called anywhere in this module.
 """
@@ -237,6 +238,9 @@ def court_pairs(court_px: Any) -> Tuple[List[Tuple[float, float]], List[Tuple[fl
     img: List[Tuple[float, float]] = []
     crt: List[Tuple[float, float]] = []
     for it in items:
+        name = it.get("name") if isinstance(it, dict) else (it[0] if isinstance(it, (list, tuple)) and len(it) == 3 else None)
+        if isinstance(name, str) and name.strip().startswith("net_post_"):
+            continue  # 3D net-post tops (y = 1.55 m) from a ?videomatch calibration file: not on the floor plane
         p, c = _pair_from_item(it)
         img.append(p)
         crt.append(c)
