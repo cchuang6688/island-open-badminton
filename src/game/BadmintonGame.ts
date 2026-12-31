@@ -1425,10 +1425,8 @@ export class BadmintonGame {
     if (on) {
       this.shuttlePhysics.active = false;
       this.shuttlePhysics.pos.set(0, -5, 0);
-      for (const p of [...this.nearPlayers, ...this.farPlayers]) {
-        p.abortFootPattern();
-        p.vel.set(0, 0, 0);
-      }
+      // everyone stands where they are (no half-finished stroke / dive pose in the sandbox)
+      for (const p of [...this.nearPlayers, ...this.farPlayers]) p.resetPose(p.pos.x, p.pos.z);
     } else {
       this.videoMatchPuppets.clear();
       if (this.phase !== 'menu') {
