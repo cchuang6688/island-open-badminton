@@ -187,6 +187,9 @@ node tools/motion/gait-probe.mjs --url file://$PWD/dist/index.html --mode MS --s
 /path/to/python tools/motion/gait-analyze.py /tmp/gp-base /tmp/gp-r3 --label base --label r3 --plots /tmp
 # contact sheet from --shots renders ({t, pid, view: side|front|tv, name}): before / after rows
 /path/to/python tools/motion/gait-sheet.py /tmp/a/MS,/tmp/b/MS TAG side out.jpg --label base,r3
+# running cadence per landing (R3c): interval, swing, stance, flight, step length, knee at touch-down /
+# mid-stance / toe-off, hip height; per speed band and per step source (pattern / free / n4 / n4plan / slip ...)
+/path/to/python tools/motion/gait-cadence.py /tmp/gp-MS-s1,/tmp/gp-MS-s2 /tmp/gp2-MS-s1 --label base r3c [--json out.json]
 ```
 
 The probe disables the page's render loop and renders its own frames with an isolated random stream
