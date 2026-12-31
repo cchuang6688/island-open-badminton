@@ -1,0 +1,12 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head><meta charset="UTF-8" /><title>video-match track plugins harness</title>
+  <style>body{margin:0;background:#111;color:#eee;font:12px system-ui}#wrap{position:relative;width:1280px;height:720px}
+  #canvas-container{position:absolute;inset:0}#overlay{position:absolute;inset:0;pointer-events:none}
+  #panel{position:absolute;left:1290px;top:0;width:380px}</style></head>
+  <body>
+    <div id="wrap"><div id="canvas-container"></div><canvas id="overlay" width="1280" height="720"></canvas></div>
+    <div id="panel"></div><div id="hud-root" style="display:none"></div><div id="menu-root" style="display:none"></div>
+    <script type="module" src="./harness.ts"></script>
+  </body>
+</html>
