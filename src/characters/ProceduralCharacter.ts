@@ -189,6 +189,7 @@ const r3TmpA = new THREE.Vector3();
 const r3TmpB = new THREE.Vector3();
 const r3bTmp = new THREE.Vector3();
 const r3cPel = new THREE.Vector3();
+const r3cHip = new THREE.Vector3();
 /** R3b: rear-foot heel rise (world m per heightScale) at full push-off; ball of the foot this far ahead of the ankle */
 const R3B_HEEL_MAX = 0.075;
 const R3B_BALL = 0.13;
@@ -2648,9 +2649,22 @@ export class ProceduralCharacter {
     const v = Math.hypot(this.vel.x, this.vel.z);
     if (v < 0.3) return pel;
     const ahead = R3C_TD_SHARE * v * r3cStance(v);
-    const side = (isLeft ? 1 : -1) * R3C_HALF_WIDTH * this.heightScale;
-    pel.x += (this.vel.x / v) * ahead + Math.cos(this.facingYaw) * side;
-    pel.z += (this.vel.z / v) * ahead - Math.sin(this.facingYaw) * side;
+    // step width from where the hip joint really is (the running pelvis turns toward the travel direction:
+    // a side offset in the facing frame put the foot 0.25-0.3 m off its hip when moving sideways)
+    (isLeft ? this.leftHip : this.rightHip).getWorldPosition(r3cHip);
+    let sx = r3cHip.x - this.pos.x;
+    let sz = r3cHip.z - this.pos.z;
+    const sl = Math.hypot(sx, sz);
+    const want = R3C_HALF_WIDTH * this.heightScale;
+    if (sl > 1e-3) {
+      sx *= want / sl;
+      sz *= want / sl;
+    } else {
+      sx = Math.cos(this.facingYaw) * want * (isLeft ? 1 : -1);
+      sz = -Math.sin(this.facingYaw) * want * (isLeft ? 1 : -1);
+    }
+    pel.x += (this.vel.x / v) * ahead + sx;
+    pel.z += (this.vel.z / v) * ahead + sz;
     return pel;
   }
 
