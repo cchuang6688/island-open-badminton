@@ -270,8 +270,8 @@ const R3D_MIN_STANCE = 0.12;
 const R3D_MIN_SWING = 0.17;
 /** R3d: a pattern step taken early by the N4 re-plant swings at most this much longer than planned (R3c: 0.15 s) */
 const R3D_EARLY_EXTRA = 0.12;
-/** R3d: pattern running pelvis this much (x heightScale) above the R3c running height */
-const R3D_PELVIS_UP = 0.01;
+/** R3d: pattern running pelvis this much (x heightScale) above the R3c running height (sideways / backward: 0.01) */
+const R3D_PELVIS_UP = 0.03;
 
 /** M10: backhand-side contacts at least this x stature high are played round-the-head */
 const ROUND_HEAD_MIN_HEIGHT = 1.08;
@@ -4200,8 +4200,8 @@ export class ProceduralCharacter {
       const wB = r3d ? r.wB * this.r3c.endFade : r.wB;
       pose.bodyY = hs * (mix(
         THREE.MathUtils.lerp(0.805 - 0.035 * speedN, R3C_PELVIS_Y + (r3d ? R3D_PELVIS_UP : 0), w),
-        THREE.MathUtils.lerp(0.775, R3C_PELVIS_Y - (r3d ? 0.01 : 0.035), w),
-        THREE.MathUtils.lerp(0.79, R3C_PELVIS_Y - (r3d ? 0.01 : 0.03), w)
+        THREE.MathUtils.lerp(0.775, R3C_PELVIS_Y + (r3d ? 0.01 : -0.035), w),
+        THREE.MathUtils.lerp(0.79, R3C_PELVIS_Y + (r3d ? 0.01 : -0.03), w)
       ) - 0.06 * wB);
     } else {
       pose.bodyY = hs * (mix(0.805 - 0.035 * speedN, 0.775, 0.79) - 0.06 * r.wB);
