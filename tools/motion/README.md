@@ -170,3 +170,24 @@ node tools/motion/run-headless.mjs --chrome ... --url file://$PWD/dist/index.htm
 
 `--seed N` replaces `Math.random` with a seeded PRNG in the page, so main / compare runs see the
 same random stream (without it two runs of the same build already differ).
+
+## Running gait (r3)
+
+`?motion=-r3` reverts the run pose to the pre-r3 code exactly (verified: every pose channel of every
+frame of a 60 s MS seed-1 rally is byte-identical to the base build). r3 also adds two rate limiters
+that only run with the flag: the non-racket arm (24 rad/s, 2400 rad/s^2, after M5 pointing) and the
+pelvis yaw outside strokes (14 rad/s, 1400 rad/s^2; strokes only a 45 rad/s catch-up cap).
+
+```sh
+# per-frame target pose + final rig angles + run branch + joints (deterministic: no render loop)
+node tools/motion/gait-probe.mjs --url file://$PWD/dist/index.html --mode MS --seed 1 --seconds 60 \
+     --out /tmp/gp-MS [--motion -r3] [--char procedural] [--shots shots.json]
+# max single-frame change by joint in 'run', over-limit frames, gait-phase knee / hip / ankle ranges,
+# trunk lean, arm-vs-opposite-thigh correlation, pelvis bob, foot slide; --plots: angle vs gait phase
+/path/to/python tools/motion/gait-analyze.py /tmp/gp-base /tmp/gp-r3 --label base --label r3 --plots /tmp
+# contact sheet from --shots renders ({t, pid, view: side|front|tv, name}): before / after rows
+/path/to/python tools/motion/gait-sheet.py /tmp/a/MS,/tmp/b/MS TAG side out.jpg --label base,r3
+```
+
+The probe disables the page's render loop and renders its own frames with an isolated random stream
+and restored world matrices, so a run with contact-sheet shots is identical to one without.
