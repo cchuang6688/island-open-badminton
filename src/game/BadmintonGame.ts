@@ -224,6 +224,13 @@ export class BadmintonGame {
   public stickOverlay: StickFigureOverlay | null = null;
   /** Fixed simulation step rate used with simSpeed > 1 (`?simhz=240` for finer motion sampling); simSpeed 0 = manual stepping */
   public simStepHz = 60;
+  /**
+   * Video-match sandbox (src/debug/videomatch, ?videomatch only): rally logic, AI and shuttle are parked,
+   * the players stand idle, and players listed in videoMatchPuppets are not touched at all by the game
+   * (a plugin poses them). Off by default; normal play never enters updateVideoMatchSandbox().
+   */
+  public videoMatchSandbox = false;
+  public videoMatchPuppets = new Set<string>();
 
   private scheduledHits = new Map<string, ScheduledHit>();
 
@@ -1077,6 +1084,11 @@ export class BadmintonGame {
       return;
     }
 
+    if (this.videoMatchSandbox) {
+      this.updateVideoMatchSandbox(dt);
+      return;
+    }
+
     if (this.bannerTimer > 0) {
       this.bannerTimer = Math.max(0, this.bannerTimer - dt);
       if (this.bannerTimer === 0) {
@@ -1398,6 +1410,83 @@ export class BadmintonGame {
       this.uiEmitAccum = 0;
       this.emitUIState();
     }
+  }
+
+  // --- Video-match sandbox (src/debug/videomatch) ---
+
+  /** Enter / leave the video-match sandbox (parked shuttle, idle players, puppets left alone) */
+  public setVideoMatchSandbox(on: boolean): void {
+    if (on === this.videoMatchSandbox) return;
+    this.videoMatchSandbox = on;
+    this.replay.resetRally();
+    this.replayPendingDelay = 0;
+    this.scheduledHits.clear();
+    this.pendingServe = null;
+    if (on) {
+      this.shuttlePhysics.active = false;
+      this.shuttlePhysics.pos.set(0, -5, 0);
+      for (const p of [...this.nearPlayers, ...this.farPlayers]) {
+        p.abortFootPattern();
+        p.vel.set(0, 0, 0);
+      }
+    } else {
+      this.videoMatchPuppets.clear();
+      if (this.phase !== 'menu') {
+        this.phase = 'serve_ready';
+        this.prepareServe(false);
+      } else {
+        this.prepareServe(true);
+      }
+      this.emitUIState();
+    }
+  }
+
+  /** All players of the current match (near first), for debug tools */
+  public getPlayers(): ProceduralCharacter[] {
+    return [...this.nearPlayers, ...this.farPlayers];
+  }
+
+  /** The three.js scene (debug overlays add their own objects) */
+  public getScene(): THREE.Scene {
+    return this.scene;
+  }
+
+  private updateVideoMatchSandbox(dt: number): void {
+    for (const actor of [...this.nearPlayers, ...this.farPlayers]) {
+      if (this.videoMatchPuppets.has(actor.id)) continue;
+      actor.vel.multiplyScalar(Math.max(0, 1 - dt * 10));
+      actor.setApproachPrep('none');
+      actor.setLookTarget(null);
+      actor.update(dt, false);
+    }
+    this.venueManager.update(dt, this.elapsed, this.shuttlePhysics.pos);
+    const focusPlayer = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
+    this.dynamicCam.update({
+      dt,
+      phase: this.phase,
+      rallyCount: this.rules.rallyCount,
+      shuttlePos: this.shuttlePhysics.pos,
+      focusPlayerPos: focusPlayer.pos,
+      elapsed: this.elapsed,
+      isPortrait45: this.config.showcase45,
+    });
+    this.shuttleVisuals.update({
+      dt,
+      pos: this.shuttlePhysics.pos,
+      vel: this.shuttlePhysics.vel,
+      trail: this.shuttlePhysics.trail,
+      active: false,
+      isTumbling: false,
+      lastShotType: this.shuttlePhysics.lastShotType,
+      showLandingRing: false,
+      landX: 0,
+      landZ: 0,
+      timeToLand: 0.5,
+      showAimReticle: false,
+      aimX: 0,
+      aimZ: 0,
+      cameraPos: this.dynamicCam.camera.position,
+    });
   }
 
   // --- M7 motion debug (src/debug/MotionRecorder.ts, StickFigureOverlay.ts) ---
