@@ -1423,10 +1423,12 @@ export class ProceduralCharacter {
       if (m3 && foot.stepping && foot.progress < 0.9 && this.patternClock - st.start < 0.12) break;
       // R3d: a foot that has just landed keeps a minimum stance before the pattern launches it again (planned
       // stances of 0.04-0.09 s read as a hop); the step keeps its planned landing time with a shorter swing
+      // (not the pattern's first step: that one is the split-step / re-plan start and keeps its timing)
       if (
         r3dOn() &&
         !foot.stepping &&
         st.kind !== 'lunge' &&
+        st !== pat.steps[0] &&
         this.r3cSinceLand(foot) < R3D_MIN_STANCE &&
         st.start + st.duration - this.patternClock > R3D_MIN_SWING
       ) {
