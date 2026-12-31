@@ -3225,7 +3225,11 @@ export class ProceduralCharacter {
       this.leftFoot.worldPos.z - this.rightFoot.worldPos.z
     );
     const maxLegReach = 0.80 * this.heightScale;
-    const halfSpan = Math.min(maxLegReach * 0.90, footSpan * 0.5);
+    // (R3d: no span clamp while running: a swing foot far from the stance foot lowered the pelvis ~4 cm below
+    // its running height every step, and a double support of a long stride dropped it 5 cm for a frame or two;
+    // the per-foot reach drop below keeps each planted foot in reach)
+    const spanOff = r3dOn() && this.animState === 'run';
+    const halfSpan = spanOff ? 0 : Math.min(maxLegReach * 0.90, footSpan * 0.5);
     const maxPelvisY = Math.sqrt(Math.max(0.14, maxLegReach * maxLegReach - halfSpan * halfSpan)) + 0.055;
     if (!this.rightFoot.stepping) this.scissorInFlight = false; // the racket-leg swap step landed
     // M3: the swap stays airborne until both feet land, even when the stroke state ends mid-swap
