@@ -288,6 +288,9 @@ export class VideoMatchMode {
     };
     window.addEventListener('resize', () => this.layout());
     window.addEventListener('keydown', this.onKey, true);
+    setInterval(() => {
+      if (this.video) this.checkLoop();
+    }, 20);
 
     for (const make of VIDEO_MATCH_PLUGINS) {
       try {
@@ -401,6 +404,7 @@ export class VideoMatchMode {
       this.blank.style.display = 'none';
       this.setMediaSize(v.videoWidth, v.videoHeight);
       this.log(`影片 ${file.name}：${v.videoWidth}×${v.videoHeight}，${v.duration.toFixed(1)} 秒`);
+      this.checkTrackSize();
       this.refreshUI();
     });
     v.addEventListener('error', () => this.log('影片無法播放（格式不支援？）'));
@@ -601,8 +605,18 @@ export class VideoMatchMode {
     } else if (t.video?.width && t.video?.height && !this.video && !this.image) {
       this.setMediaSize(t.video.width, t.video.height);
     }
+    this.checkTrackSize();
     this.notifyTrack();
     this.refreshUI();
+  }
+
+  /** Track landmarks are in the track's own video px; warn when the loaded media has another size. */
+  private checkTrackSize(): void {
+    const tv = this.track?.video;
+    if (!tv || (!this.video && !this.image)) return;
+    if (tv.width !== this.mediaW || tv.height !== this.mediaH) {
+      this.log(`注意：軌跡檔是 ${tv.width}×${tv.height}，載入的影片是 ${this.mediaW}×${this.mediaH}；骨架座標不會自動縮放`);
+    }
   }
 
   private notifyTrack(): void {
@@ -703,9 +717,11 @@ export class VideoMatchMode {
     return this.video ? !this.video.paused : this.playing;
   }
 
+  /** Step whole frames (snapped to the frame grid; +0.1 ms so the browser shows that frame, not the one before). */
   stepFrames(n: number): void {
     this.pause();
-    this.setVideoTime(this.mediaTime() + n / this.fps);
+    const k = Math.max(0, Math.round(this.mediaTime() * this.fps) + n);
+    this.setVideoTime(k / this.fps + (this.video ? 1e-4 : 0));
   }
 
   setRate(r: number): void {
@@ -726,6 +742,13 @@ export class VideoMatchMode {
     this.refreshTime();
   }
 
+  /** Loop A-B: also polled every 20 ms so a slow render frame does not overshoot B by much. */
+  private checkLoop(): void {
+    if (!this.loopOn || this.loopA == null || this.loopB == null || !this.isPlaying()) return;
+    const t = this.mediaTime();
+    if (t >= this.loopB || t < this.loopA - 0.5) this.setVideoTime(this.loopA);
+  }
+
   setSimMode(m: SimMode): void {
     this.simMode = m;
     this.game.simSpeed = m === 'run' ? this.savedSimSpeed || 1 : 0;
@@ -744,10 +767,7 @@ export class VideoMatchMode {
         if (!this.loopOn) this.playing = false;
       }
     }
-    if (this.loopOn && this.loopA != null && this.loopB != null && this.isPlaying()) {
-      const t = this.mediaTime();
-      if (t >= this.loopB || t < this.loopA - 0.5) this.setVideoTime(this.loopA);
-    }
+    this.checkLoop();
     // game simulation follows the video clock
     const t = this.mediaTime();
     if (this.simMode === 'video') {

@@ -213,6 +213,8 @@ try {
     posErrM: Math.hypot(s.position[0] - CAM.eye[0], s.position[1] - CAM.eye[1], s.position[2] - CAM.eye[2]),
     angErrDeg: quatAngleDeg(s.quaternion, truthSol.quaternion),
     residuals: solved.residuals.map((r: any) => ({ name: r.name, errPx: r.errPx })),
+    truthPoints: truePx.points.map((p: any) => ({ name: p.name, u: p.px.u, v: p.px.v })),
+    clicked,
     reprojection: reproj,
     canvas: truePx.canvas,
     layout: { videoRect: truePx.state.videoRect, gameRect: truePx.state.gameRect },
