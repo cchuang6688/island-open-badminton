@@ -12,3 +12,4 @@ tools/m6-auto/.models/
 tools/m6-auto/__pycache__/
 docs/timing/.m6-auto-state.json
 logs/
+tools/videomatch/__pycache__/

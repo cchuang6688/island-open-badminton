@@ -210,6 +210,74 @@ class TestKeypointsFullFrame(unittest.TestCase):
         self.assertEqual(track_dump.validate_track_file(d), [])
 
 
+class MarkerPose:
+    """Pose model stub for --follow-roi: the 'person' is the white rectangle in the crop; like a real detector
+    it only finds it when it covers a reasonable part of the crop (here >= 4 % of the area)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def detect(self, crop):
+        self.calls += 1
+        m = crop[:, :, 0] > 200
+        if m.mean() < 0.04:
+            return None
+        ys, xs = np.nonzero(m)
+        h, w = m.shape
+        x0, x1, y0, y1 = xs.min() / w, (xs.max() + 1) / w, ys.min() / h, (ys.max() + 1) / h
+        lm = []
+        for i in range(33):
+            fy = 0.02 + 0.96 * (i / 32.0)  # head at the top, feet (27..32) at the bottom
+            fx = 0.3 + 0.4 * ((i % 2) == 0)
+            lm.append(SimpleNamespace(x=x0 + fx * (x1 - x0), y=y0 + fy * (y1 - y0), visibility=0.9))
+        return lm
+
+
+class TestFollowRoi(unittest.TestCase):
+    def test_small_far_player_found_by_tiles_then_followed(self) -> None:
+        P = make_camera()
+        hom = ch.homography_from_court_px(court_corner_px(P, POINTS8))
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        # far player standing at court (0.5, -4.0), ~95 px tall
+        u, v = project(P, (0.5, 0.0, -4.0))
+        bx0, by0, bx1, by1 = int(u - 18), int(v - 95), int(u + 18), int(v)
+        frame[by0:by1, bx0:bx1] = 255
+        model = MarkerPose()
+        # the fixed far ROI is too wide for this small figure
+        fx = extract_timing._fixed_box("far", 1920, 1080)
+        self.assertIsNone(extract_timing._pose_from_roi(model, frame, *fx, 0, 30.0, "far", hom))
+        fol = extract_timing._RoiFollower("far")
+        pf = fol.detect(model, frame, 0, 30.0, hom)
+        self.assertIsNotNone(pf)
+        self.assertIsNotNone(fol.box)
+        # landmarks are in full-frame px on the marker; the feet map near the true court spot
+        self.assertLess(abs(pf.kp_px[0][1] - (by0 + 0.02 * (by1 - by0))), 2.0)
+        self.assertLess(abs(0.5 * (pf.l_contact_z + pf.r_contact_z) + 4.0), 0.3)
+        # next frame: the player moved 20 px; found again in the follow box with one detector call
+        frame2 = np.zeros_like(frame)
+        frame2[by0:by1, bx0 + 20:bx1 + 20] = 255
+        model.calls = 0
+        pf2 = fol.detect(model, frame2, 1, 30.0, hom)
+        self.assertIsNotNone(pf2)
+        self.assertEqual(model.calls, 1)
+        self.assertAlmostEqual(pf2.kp_px[1][0] - pf.kp_px[1][0], 20.0, delta=1.0)
+        # old ROI-normalised fields still refer to the fixed ROI (same meaning as without --follow-roi)
+        self.assertAlmostEqual(pf.pelvis_x, ((0.5 * (pf.kp_px[23][0] + pf.kp_px[24][0]) - fx[0]) / (fx[2] - fx[0]) - 0.5) * 6.1, places=6)
+
+    def test_pose_on_the_wrong_half_is_rejected(self) -> None:
+        P = make_camera()
+        hom = ch.homography_from_court_px(court_corner_px(P, POINTS8))
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        u, v = project(P, (0.0, 0.0, 1.0))  # someone standing on the NEAR half, inside the far ROI's rows
+        frame[int(v - 150):int(v), int(u - 30):int(u + 30)] = 255
+        model = MarkerPose()
+        self.assertIsNotNone(extract_timing._pose_from_roi(model, frame, 864, 400, 1056, 592, 0, 30.0, "far", hom))  # a far tile sees it
+        fol = extract_timing._RoiFollower("far")
+        self.assertIsNone(fol.detect(model, frame, 0, 30.0, hom))  # ... but its feet are on the near half
+        self.assertIsNone(fol.box)
+        self.assertIsNotNone(extract_timing._RoiFollower("near").detect(model, frame, 0, 30.0, hom))
+
+
 class TestDumpTrackCli(unittest.TestCase):
     def run_main(self, argv, fake):
         with mock.patch.object(extract_timing, "extract_from_video_full", return_value=fake) as m:

@@ -734,6 +734,95 @@ def court_feet_from_landmarks(
     return out
 
 
+@dataclass
+class _NormLm:
+    x: float
+    y: float
+    visibility: float
+
+
+# Fixed player ROIs (fractions of the frame) for the broadcast_rear view: x0, y0, x1, y1
+FIXED_ROI = {"near": (0.15, 0.42, 0.85, 0.98), "far": (0.22, 0.14, 0.78, 0.62)}
+
+
+def _fixed_box(side: str, w: int, h: int) -> Tuple[int, int, int, int]:
+    f = FIXED_ROI[side]
+    return int(w * f[0]), int(h * f[1]), int(w * f[2]), int(h * f[3])
+
+
+class _RoiFollower:
+    """
+    --follow-roi: per player, a square crop around the last pose found (1.7 x its landmark extent), so the
+    pose model sees the player large instead of a small figure in the wide fixed ROI. When there is no
+    previous pose, the fixed ROI is tried, then square tiles across it. With a court homography a pose only
+    counts when its feet are on that player's half (+-1.5 m), which rejects umpires, line judges and the
+    other player. The old ROI-normalised fields are still computed relative to the fixed ROI.
+    """
+
+    def __init__(self, side: str) -> None:
+        self.side = side
+        self.box: Optional[Tuple[int, int, int, int]] = None
+
+    def _plausible(self, pf: PoseFrame, margin: float = 1.5) -> bool:
+        if pf.view_quality != "homography" or pf.l_contact_z is None or pf.r_contact_z is None:
+            return True
+        for x, z in ((pf.l_contact_x, pf.l_contact_z), (pf.r_contact_x, pf.r_contact_z)):
+            if x is None or abs(x) > 3.05 + margin:
+                return False
+            if self.side == "near" and not (-0.3 <= z <= 6.7 + margin):
+                return False
+            if self.side == "far" and not (-6.7 - margin <= z <= 0.3):
+                return False
+        return True
+
+    @staticmethod
+    def _square(cx: float, cy: float, size: float, w: int, h: int) -> Tuple[int, int, int, int]:
+        size = min(max(96.0, size), float(min(w, h)))
+        x0 = int(round(min(max(0.0, cx - size / 2), w - size)))
+        y0 = int(round(min(max(0.0, cy - size / 2), h - size)))
+        return x0, y0, x0 + int(size), y0 + int(size)
+
+    @classmethod
+    def _box_from(cls, pf: PoseFrame, w: int, h: int) -> Optional[Tuple[int, int, int, int]]:
+        if not pf.kp_px:
+            return None
+        us = [p[0] for p in pf.kp_px]
+        vs = [p[1] for p in pf.kp_px]
+        size = 1.7 * max(max(us) - min(us), max(vs) - min(vs))
+        return cls._square(0.5 * (min(us) + max(us)), 0.5 * (min(vs) + max(vs)), size, w, h)
+
+    @staticmethod
+    def _tiles(box: Tuple[int, int, int, int], s: Optional[int] = None) -> List[Tuple[int, int, int, int]]:
+        """Square tiles of side s (default: the box height) covering the box, half-overlapping."""
+        x0, y0, x1, y1 = box
+        s = int(s or (y1 - y0))
+        if s <= 0 or (x1 - x0 <= s and y1 - y0 <= s):
+            return []
+        step = max(1, s // 2)
+        xs = sorted(set(list(range(x0, max(x0, x1 - s), step)) + [max(x0, x1 - s)]))
+        ys = sorted(set(list(range(y0, max(y0, y1 - s), step)) + [max(y0, y1 - s)]))
+        return [(x, y, x + s, y + s) for y in ys for x in xs]
+
+    def detect(self, model: Any, rgb: Any, frame_idx: int, fps: float, hom: Any) -> Optional[PoseFrame]:
+        h, w = rgb.shape[:2]
+        fixed = _fixed_box(self.side, w, h)
+        cands: List[Tuple[Tuple[int, int, int, int], float]] = []
+        if self.box:
+            # follow: the last box, then a 1.6x larger one (fast move / jump); loose court check (a lifted
+            # foot projects beyond the baseline through the ground homography)
+            x0, y0, x1, y1 = self.box
+            cands += [(self.box, 4.0), (self._square(0.5 * (x0 + x1), 0.5 * (y0 + y1), 1.6 * (x1 - x0), w, h), 4.0)]
+        # acquisition: fixed ROI, then square tiles of its height and of half its height (the far player is small)
+        cands += [(fixed, 1.5)] + [(t, 1.5) for t in self._tiles(fixed)] + [(t, 1.5) for t in self._tiles(fixed, (fixed[3] - fixed[1]) // 2)]
+        for b, margin in cands:
+            pf = _pose_from_roi(model, rgb, *b, frame_idx, fps, self.side, hom, approx_box=fixed)
+            if pf is not None and self._plausible(pf, margin):
+                self.box = self._box_from(pf, w, h)
+                return pf
+        self.box = None
+        return None
+
+
 def _pose_from_roi(
     pose_model: _PoseWrapper,
     frame_rgb: Any,
@@ -745,13 +834,26 @@ def _pose_from_roi(
     fps: float,
     side: str,
     hom: Any = None,
+    approx_box: Optional[Tuple[int, int, int, int]] = None,
 ) -> Optional[PoseFrame]:
+    """Pose in the crop (x0, y0)-(x1, y1). `approx_box` (--follow-roi): the old ROI-normalised fields
+    (pelvis_x/z, lead_ankle_*, heights, angles) are computed relative to this box instead of the crop, so
+    they keep the meaning they have with the fixed ROIs; full-frame fields are unaffected."""
     crop = frame_rgb[y0:y1, x0:x1]
     if crop.size == 0:
         return None
     lm = pose_model.detect(crop)
     if not lm or len(lm) < 29:
         return None
+    if approx_box is not None and tuple(approx_box) != (x0, y0, x1, y1):
+        cw0, ch0 = float(x1 - x0), float(y1 - y0)
+        ax0, ay0, ax1, ay1 = approx_box
+        aw, ah = float(ax1 - ax0), float(ay1 - ay0)
+        lm = [
+            _NormLm((x0 + p.x * cw0 - ax0) / aw, (y0 + p.y * ch0 - ay0) / ah, float(getattr(p, "visibility", 0.85)))
+            for p in lm
+        ]
+        x0, y0, x1, y1 = ax0, ay0, ax1, ay1
     # MediaPipe Pose indices: 11/12 shoulders, 13/14 elbows, 15/16 wrists, 23/24 hips, 25/26 knees, 27/28 ankles
     key_ids = [11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
     conf = sum(getattr(lm[i], "visibility", 0.85) for i in key_ids) / len(key_ids)
@@ -848,6 +950,7 @@ def extract_from_video_full(
     max_seconds: Optional[float] = None,
     court_px: Any = None,
     footwork: bool = True,
+    follow_roi: bool = False,
 ) -> Dict[str, Any]:
     """{"timing": rows, "footwork": rows, "view_quality": "homography"|"approx", "homography_rms_m": float|None}"""
     if cv2 is None or np is None or mp is None:
@@ -871,6 +974,7 @@ def extract_from_video_full(
 
     pose_near = _PoseWrapper()
     pose_far = _PoseWrapper()
+    follow = {"near": _RoiFollower("near"), "far": _RoiFollower("far")} if follow_roi else None
 
     near_track: List[PoseFrame] = []
     far_track: List[PoseFrame] = []
@@ -941,8 +1045,12 @@ def extract_from_video_full(
                     hom = _resolve_homography(None, frame)  # one auto attempt on the first rear-view frame
                     hom_tried = True
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), idx, fps, "near", hom)
-                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), idx, fps, "far", hom)
+                if follow is not None:
+                    pf_near = follow["near"].detect(pose_near, rgb, idx, fps, hom)
+                    pf_far = follow["far"].detect(pose_far, rgb, idx, fps, hom)
+                else:
+                    pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), idx, fps, "near", hom)
+                    pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), idx, fps, "far", hom)
                 if pf_near:
                     near_track.append(pf_near)
                 if pf_far:
@@ -987,6 +1095,7 @@ def extract_from_frames_manifest_full(
     *,
     court_px: Any = None,
     footwork: bool = True,
+    follow_roi: bool = False,
 ) -> Dict[str, Any]:
     """
     Deterministic CV extraction from a browser_capture.mjs `manifest.json` frame sequence.
@@ -1038,6 +1147,7 @@ def extract_from_frames_manifest_full(
 
     pose_near = _PoseWrapper()
     pose_far = _PoseWrapper()
+    follow = {"near": _RoiFollower("near"), "far": _RoiFollower("far")} if follow_roi else None
 
     near_track: List[PoseFrame] = []
     far_track: List[PoseFrame] = []
@@ -1086,8 +1196,12 @@ def extract_from_frames_manifest_full(
                     hom = _resolve_homography(None, frame)
                     hom_tried = True
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), f_idx, fps, "near", hom)
-                pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), f_idx, fps, "far", hom)
+                if follow is not None:
+                    pf_near = follow["near"].detect(pose_near, rgb, f_idx, fps, hom)
+                    pf_far = follow["far"].detect(pose_far, rgb, f_idx, fps, hom)
+                else:
+                    pf_near = _pose_from_roi(pose_near, rgb, int(w * 0.15), int(h * 0.42), int(w * 0.85), int(h * 0.98), f_idx, fps, "near", hom)
+                    pf_far = _pose_from_roi(pose_far, rgb, int(w * 0.22), int(h * 0.14), int(w * 0.78), int(h * 0.62), f_idx, fps, "far", hom)
                 if pf_near:
                     near_track.append(pf_near)
                 if pf_far:
@@ -1175,6 +1289,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--write", action="store_true", help="Write QC-accepted rows into --merge-csv (and --footwork-csv)")
     parser.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON summary")
     parser.add_argument(
+        "--follow-roi",
+        action="store_true",
+        help="Crop each player around their last pose (square, 1.7x the body) instead of the fixed wide ROIs; "
+        "with --court-px a pose only counts when its feet are on that player's half. Off by default (old behaviour).",
+    )
+    parser.add_argument(
         "--dump-track",
         default="",
         help="Also write the per-frame video-match track (TrackFile v1, src/debug/videomatch/types.ts) to this JSON path: "
@@ -1215,7 +1335,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             near_hand=args.near_hand.upper(),
             far_hand=args.far_hand.upper(),
         ) if args.title or args.url else None
-        result = extract_from_frames_manifest_full(m_path, meta_ov, court_px=court_px, footwork=want_footwork)
+        kw: Dict[str, Any] = {"follow_roi": True} if args.follow_roi else {}
+        result = extract_from_frames_manifest_full(m_path, meta_ov, court_px=court_px, footwork=want_footwork, **kw)
         src_label = m_path.name
     else:
         video_path = Path(args.video)
@@ -1233,7 +1354,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             near_hand=args.near_hand.upper(),
             far_hand=args.far_hand.upper(),
         )
-        result = extract_from_video_full(video_path, meta, max_seconds=args.max_seconds, court_px=court_px, footwork=want_footwork)
+        kw = {"follow_roi": True} if args.follow_roi else {}
+        result = extract_from_video_full(video_path, meta, max_seconds=args.max_seconds, court_px=court_px, footwork=want_footwork, **kw)
         src_label = video_path.name
     raw_rows = result["timing"]
     fw_rows = result["footwork"]
