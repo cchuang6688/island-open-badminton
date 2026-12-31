@@ -10,6 +10,9 @@ import { CameraMode, MatchPhase } from '../types';
 export class DynamicCamera {
   public readonly camera: THREE.PerspectiveCamera;
   public mode: CameraMode = 'dynamic';
+  /** Video-match mode (?videomatch): when true, update()/updateReplay() leave the camera untouched so an
+   *  external owner can pose it (fov, aspect, view offset). Off by default; normal play never sets it. */
+  public frozen = false;
 
   private currentPos = new THREE.Vector3(-4.45, 7.15, 11.65);
   private currentLook = new THREE.Vector3(0.18, 0.85, -0.35);
@@ -25,6 +28,7 @@ export class DynamicCamera {
   }
 
   public resize(aspect: number): void {
+    if (this.frozen) return;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
   }
@@ -48,6 +52,7 @@ export class DynamicCamera {
     elapsed: number;
     isPortrait45?: boolean;
   }): void {
+    if (this.frozen) return;
     const { dt, phase, rallyCount, shuttlePos, focusPlayerPos, elapsed, isPortrait45 } = params;
 
     // Frame full court + near baseline + sidelines + overhead apex comfortably
@@ -163,6 +168,7 @@ export class DynamicCamera {
     sideSign: number;
     isPortrait45?: boolean;
   }): void {
+    if (this.frozen) return;
     const { dt, focusPos, progress, sideSign, isPortrait45 } = params;
     const sweepAngle = (progress - 0.5) * 0.44;
     const radius = isPortrait45 ? 7.4 : 6.3;

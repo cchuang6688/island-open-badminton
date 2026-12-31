@@ -5,6 +5,7 @@ import { RealismStats } from './debug/RealismStats';
 import { MotionRecorder } from './debug/MotionRecorder';
 import { StickFigureOverlay } from './debug/StickFigureOverlay';
 import { getMotionFlags } from './characters/MotionConfig';
+import { startVideoMatch } from './debug/videomatch/VideoMatchMode';
 
 const canvasContainer = document.getElementById('canvas-container')!;
 const hudRoot = document.getElementById('hud-root')!;
@@ -76,3 +77,6 @@ if (params.has('stats') || params.has('motionlog')) {
     setInterval(() => (hud.textContent = rec.compact()), 1000);
   }
 }
+
+// Video-match mode (?videomatch, key V): line the game camera up with a real match video (src/debug/videomatch)
+if (params.has('videomatch')) startVideoMatch(game);

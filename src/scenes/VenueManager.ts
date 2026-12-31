@@ -165,6 +165,22 @@ export class VenueManager {
       this.lastScoreState.nearSets,
       this.lastScoreState.farSets
     );
+    if (this.courtOnly) this.setCourtOnly(true);
+  }
+
+  /** Video-match mode: show only the court lines, net and posts (venue, crowd, officials, ad boards hidden). */
+  public courtOnly = false;
+  public setCourtOnly(on: boolean): void {
+    this.courtOnly = on;
+    for (const child of this.venueGroup.children) {
+      if (on) {
+        if (child.userData.vmPrevVisible === undefined) child.userData.vmPrevVisible = child.visible;
+        child.visible = child.userData.vmCourt === true;
+      } else if (child.userData.vmPrevVisible !== undefined) {
+        child.visible = child.userData.vmPrevVisible;
+        delete child.userData.vmPrevVisible;
+      }
+    }
   }
 
   private clearGroup(grp: THREE.Group): void {
@@ -265,6 +281,7 @@ export class VenueManager {
       const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), lineMat);
       m.rotation.x = -Math.PI / 2;
       m.position.set(x, 0.005, z);
+      m.userData.vmCourt = true;
       this.venueGroup.add(m);
     };
 
@@ -368,11 +385,13 @@ export class VenueManager {
       );
       post.position.set(sx * COURT.POST_X, COURT.NET_HEIGHT_POST * 0.5, 0);
       post.castShadow = true;
+      post.userData.vmCourt = true;
       this.venueGroup.add(post);
 
       const foot = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.055, 0.38), baseMat);
       foot.position.set(sx * (COURT.POST_X + 0.06), 0.028, 0);
       foot.castShadow = true;
+      foot.userData.vmCourt = true;
       this.venueGroup.add(foot);
     }
 
@@ -401,6 +420,7 @@ export class VenueManager {
     );
     netPlane.position.set(0, COURT.NET_HEIGHT_CENTER - COURT.NET_DEPTH * 0.5, 0);
     this.netMesh = netPlane;
+    netPlane.userData.vmCourt = true;
     this.venueGroup.add(netPlane);
 
     // Crisp white top net tape + doubles side vertical white markers
@@ -418,6 +438,7 @@ export class VenueManager {
     tape.position.set(0, COURT.NET_HEIGHT_CENTER - 0.031, 0);
     tape.castShadow = true;
     this.netTapeMesh = tape;
+    tape.userData.vmCourt = true;
     this.venueGroup.add(tape);
 
     for (const sx of [-1, 1]) {
@@ -430,6 +451,7 @@ export class VenueManager {
         COURT.NET_HEIGHT_POST - COURT.NET_DEPTH * 0.5,
         0
       );
+      sideMarker.userData.vmCourt = true;
       this.venueGroup.add(sideMarker);
     }
   }
