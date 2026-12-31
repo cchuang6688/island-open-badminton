@@ -23,6 +23,9 @@ Usage:
   tried, then a crude approximation whose rows carry conf x 0.5 and mostly fail QC):
     --court-px '{"near_left":[212,1010],"near_right":[1710,1012],"far_left":[655,322],"far_right":[1268,322]}'
     --footwork-csv docs/timing/footwork-kinematics-data.csv   (default)   --no-footwork to skip
+
+  Video-match mode (?videomatch in the game): `--dump-track OUT.json` also writes the per-frame track
+  (TrackFile v1, src/debug/videomatch/types.ts; see track_dump.py). Other outputs are unchanged.
 """
 from __future__ import annotations
 
@@ -128,6 +131,8 @@ class PoseFrame:
     stature_px: Optional[float] = None   # (lowest foot point - nose) / 0.92, full-frame pixels
     hom_quality: Optional[float] = None  # homography quality 0..1 (0.5 = approximated court mapping)
     view_quality: str = "none"           # "homography" | "approx" | "none"
+    # All 33 BlazePose landmarks in FULL-FRAME pixels (u, v, visibility); only for --dump-track
+    kp_px: Optional[List[Tuple[float, float, float]]] = None
 
 
 @dataclass
@@ -788,6 +793,11 @@ def _pose_from_roi(
         return (nx - 0.5) * 6.1, court_z + (ny - pelvis_ny) * scale_m
 
     feet = court_feet_from_landmarks(full_px, hom, approx_map) if len(lm) >= 33 else {}
+    kp_px = (
+        [(x0 + p.x * cw, y0 + p.y * ch, float(getattr(p, "visibility", 0.85))) for p in lm[:33]]
+        if len(lm) >= 33
+        else None
+    )
 
     return PoseFrame(
         frame_idx=frame_idx,
@@ -804,6 +814,7 @@ def _pose_from_roi(
         racket_wrist_y=r_wrist_h,
         racket_elbow_y=r_elbow_h,
         racket_arm_angle_deg=arm_deg,
+        kp_px=kp_px,
         **feet,
     )
 
@@ -870,29 +881,36 @@ def extract_from_video_full(
 
     hom = _resolve_homography(court_px) if footwork else None
     hom_tried = bool(court_px) or not footwork
-    all_items = manifest.get("frames", [])
-    if footwork and hom is None and all_items:
-        step = max(1, len(all_items) // 12)
+    n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if max_frames is not None and n_total > 0:
+        n_total = min(n_total, max_frames)
+    if footwork and hom is None and n_total > 0:
+        # best automatic court fit over ~12 frames spread over the clip (as for frame manifests)
+        step = max(1, n_total // 12)
         best_hom = None
-        for sample_item in all_items[::step]:
-            s_img = cv2.imread(str(base_dir / sample_item["file"]))
-            if s_img is None or not is_broadcast_rear_frame(s_img):
+        for f_s in range(0, n_total, step):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_s)
+            ok_s, s_img = cap.read()
+            if not ok_s or s_img is None or not is_broadcast_rear_frame(s_img):
                 continue
             cand_hom = _resolve_homography(None, s_img)
             if cand_hom is not None and (best_hom is None or cand_hom.quality > best_hom.quality):
                 best_hom = cand_hom
                 if best_hom.quality >= 0.84:
                     break
+        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         if best_hom is not None:
             hom = best_hom
             hom_tried = True
     idx = 0
+    frame_w = frame_h = 0
     try:
         while True:
             ok, frame = cap.read()
             if not ok or (max_frames is not None and idx >= max_frames):
                 break
             h, w = frame.shape[:2]
+            frame_w, frame_h = w, h
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
             # Camera & optical-flow motion check
@@ -949,6 +967,12 @@ def extract_from_video_full(
         "footwork": _footwork_rows(live_near, live_far, live_hits, meta) if footwork else [],
         "view_quality": "homography" if hom is not None else "approx",
         "homography_rms_m": (round(float(hom.rms_m), 4) if hom is not None else None),
+        # per-frame data for --dump-track (main() ignores these otherwise)
+        "_dump": {
+            "meta": meta, "width": frame_w, "height": frame_h, "hom": hom, "court_px": court_px,
+            "near_track": near_track, "far_track": far_track, "live_near": live_near, "live_far": live_far,
+            "frame_indices": list(range(idx)), "hits": live_hits, "video_file": str(video_path),
+        },
     }
 
 
@@ -1022,6 +1046,7 @@ def extract_from_frames_manifest_full(
     valid_cam_mask: List[bool] = []
     frame_indices: List[int] = []
     prev_gray = None
+    frame_w = frame_h = 0
 
     try:
         for item in manifest.get("frames", []):
@@ -1030,6 +1055,7 @@ def extract_from_frames_manifest_full(
             if frame is None:
                 continue
             h, w = frame.shape[:2]
+            frame_w, frame_h = w, h
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             f_idx = int(item.get("frame_idx", len(frame_indices)))
             frame_indices.append(f_idx)
@@ -1087,7 +1113,36 @@ def extract_from_frames_manifest_full(
         "footwork": _footwork_rows(live_near, live_far, hits, meta) if footwork else [],
         "view_quality": "homography" if hom is not None else "approx",
         "homography_rms_m": (round(float(hom.rms_m), 4) if hom is not None else None),
+        "_dump": {
+            "meta": meta, "width": frame_w, "height": frame_h, "hom": hom, "court_px": court_px,
+            "near_track": near_track, "far_track": far_track, "live_near": live_near, "live_far": live_far,
+            "frame_indices": frame_indices, "hits": hits, "video_file": manifest.get("video_file") or manifest.get("file") or "",
+        },
     }
+
+
+def dump_track_from_result(result: Dict[str, Any], out_path: Path) -> Optional[int]:
+    """Write the TrackFile v1 JSON for an extract_*_full result; returns the frame count (None = no data)."""
+    d = result.get("_dump")
+    if not d:
+        return None
+    import track_dump  # numpy only
+
+    track = track_dump.build_track_file(
+        d["meta"],
+        width=d["width"],
+        height=d["height"],
+        near_track=d["near_track"],
+        far_track=d["far_track"],
+        frame_indices=d["frame_indices"],
+        hits=d["hits"],
+        event_tracks={"near": d["live_near"], "far": d["live_far"]},
+        hom=d["hom"],
+        court_px=d["court_px"],
+        video_file=d.get("video_file") or None,
+    )
+    track_dump.write_track_file(out_path, track)
+    return len(d["frame_indices"])
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1119,6 +1174,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-footwork", action="store_true", help="Skip footwork kinematics extraction")
     parser.add_argument("--write", action="store_true", help="Write QC-accepted rows into --merge-csv (and --footwork-csv)")
     parser.add_argument("--json", dest="json_out", action="store_true", help="Emit JSON summary")
+    parser.add_argument(
+        "--dump-track",
+        default="",
+        help="Also write the per-frame video-match track (TrackFile v1, src/debug/videomatch/types.ts) to this JSON path: "
+        "33 BlazePose landmarks per player and frame in full-frame px, court-plane pelvis / ankles, footwork events",
+    )
     return parser
 
 
@@ -1176,6 +1237,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         src_label = video_path.name
     raw_rows = result["timing"]
     fw_rows = result["footwork"]
+    if args.dump_track:
+        n_dump = dump_track_from_result(result, Path(args.dump_track))
+        if n_dump is None:
+            print("[extract_timing] --dump-track: this extraction returned no per-frame data", file=sys.stderr)
+            return 1
+        print(f"[extract_timing] track file: {args.dump_track} ({n_dump} frames)", file=sys.stderr)
     if args.out_raw:
         Path(args.out_raw).write_text(json.dumps({"timing": raw_rows, "footwork": fw_rows}, ensure_ascii=False, indent=2), encoding="utf-8")
 

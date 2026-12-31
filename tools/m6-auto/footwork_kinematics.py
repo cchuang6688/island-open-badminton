@@ -853,3 +853,99 @@ def _recovery_row(tr, meta, player, zone, i_hit, i1, th, to, d, lead_foot, base_
 def segment_footwork_from_tracks(near_track: Sequence[Any], far_track: Sequence[Any], hits: Sequence[Any], meta: Any) -> List[Dict[str, Any]]:
     rows = segment_footwork(near_track, hits, meta, "near") + segment_footwork(far_track, hits, meta, "far")
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Per-event list for the video-match track file (extract_timing.py --dump-track)
+# ---------------------------------------------------------------------------
+
+def track_events(track: Sequence[Any], hits: Sequence[Any], meta: Any, side: str, *, player_id: Optional[str] = None,
+                 hand: Optional[str] = None) -> List[Dict[str, Any]]:
+    """
+    Timed events of one player's footwork in the TrackEvent shape of src/debug/videomatch/types.ts:
+      step_land / step_off  every foot stance found by detect_stances (touchdown / lift-off edge, with the
+                            stance's landing point x, z); a stance that starts at the first track frame has
+                            no step_land and one that runs to the last frame no step_off (not observed)
+      split_land            detect_split around each opponent hit (t = later foot touchdown, x/z = midpoint
+                            of the two landing points)
+      lunge_land            for each own hit in the front court whose approach classifies as *_NET (same
+                            start / zone rules as segment_footwork), the last racket-foot touchdown up to
+                            APPROACH_TD_TOL_S after the hit
+    Times are seconds (track time = frame_idx / fps), sorted. Nothing here changes the CSV rows.
+    """
+    fps = float(meta.fps)
+    tr = build_track(track, fps, side)
+    if tr is None:
+        return []
+    pid = player_id or side
+    if hand is None:
+        hand = getattr(meta, "near_hand" if side == "near" else "far_hand", "R") or "R"
+    fwd, racket = player_frame(side, hand)
+    lead_foot = "R" if str(hand).upper() != "L" else "L"
+    n = tr.t.shape[0]
+    out: List[Dict[str, Any]] = []
+
+    def ev(t: float, typ: str, foot: Optional[str] = None, xz: Optional[np.ndarray] = None) -> None:
+        e: Dict[str, Any] = {"t": round(float(t), 4), "player": pid, "type": typ}
+        if foot is not None:
+            e["foot"] = foot
+        if xz is not None and np.all(np.isfinite(xz)):
+            e["x"] = round(float(xz[0]), 3)
+            e["z"] = round(float(xz[1]), 3)
+        out.append(e)
+
+    for foot in ("L", "R"):
+        for s in tr.stances[foot]:
+            if s.i0 > 0:
+                ev(s.t_td, "step_land", foot, s.land)
+            if s.i1 < n - 1:
+                ev(s.t_lo, "step_off", foot, s.land)
+
+    other = "far" if side == "near" else "near"
+    own = sorted(h.time_s for h in hits if h.hitter == side)
+    opp = sorted(h.time_s for h in hits if h.hitter == other)
+    t_lo_track, t_hi_track = float(tr.t[0]), float(tr.t[-1])
+    splits: Dict[float, SplitInfo] = {}
+    for to in opp:
+        if not (t_lo_track + 0.35 <= to <= t_hi_track - 0.4):
+            continue
+        sp = detect_split(tr, to, near_player=(side == "near"))
+        if sp is None:
+            continue
+        splits[to] = sp
+        sl = _stance_at(tr.stances["L"], sp.i_land) or next((s for s in tr.stances["L"] if s.i0 >= sp.i_land - 3), None)
+        sr = _stance_at(tr.stances["R"], sp.i_land) or next((s for s in tr.stances["R"] if s.i0 >= sp.i_land - 3), None)
+        mid = 0.5 * (sl.land + sr.land) if sl is not None and sr is not None else tr.pelvis.pos[sp.i_land]
+        ev(sp.t_land, "split_land", None, mid)
+
+    all_st = tr.all_stances()
+    for th in own:
+        if not (t_lo_track <= th <= t_hi_track):
+            continue
+        i_hit = tr.idx_at(th)
+        if not np.all(np.isfinite(tr.pelvis.pos[i_hit])):
+            continue
+        hit_depth = abs(float(tr.pelvis.pos[i_hit][1]))
+        prev = [to for to in opp if to < th and th - to <= 2.5]
+        if not prev or hit_depth >= FRONT_COURT_Z:
+            continue
+        to = prev[-1]
+        t_from = splits[to].t_land if to in splits else to - 0.05
+        los = [s.t_lo for s in all_st if t_from - 1e-6 <= s.t_lo < th - 0.05]
+        if not los:
+            continue
+        t_start = min(los)
+        i0 = tr.idx_at(t_start)
+        d = pelvis_endpoint(tr, i_hit) - pelvis_endpoint(tr, i0)
+        if not np.all(np.isfinite(d)):
+            continue
+        zone = classify_approach(d, fwd, racket, True)
+        if zone is None or not zone.endswith("_NET"):
+            continue
+        lead_steps = [s for s in _steps_between(tr, t_start, th + APPROACH_TD_TOL_S) if s.foot == lead_foot]
+        if lead_steps:
+            s = lead_steps[-1]
+            ev(s.t_td, "lunge_land", s.foot, s.land)
+
+    out.sort(key=lambda e: (e["t"], e["type"]))
+    return out

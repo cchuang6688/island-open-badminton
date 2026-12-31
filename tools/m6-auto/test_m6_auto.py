@@ -285,6 +285,9 @@ def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: 
             print(f"[test_m6_auto] footwork tests skipped: {exc}", file=sys.stderr)
         else:
             tests.addTests(loader.loadTestsFromModule(test_footwork))
+            import test_track_dump  # noqa: E402  (video-match --dump-track, numpy only)
+
+            tests.addTests(loader.loadTestsFromModule(test_track_dump))
     return tests
 
 
