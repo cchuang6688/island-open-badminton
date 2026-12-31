@@ -42,6 +42,12 @@ export interface PuppetRecording {
   /** Wall time to build (ms) */
   buildMs: number;
   version: number;
+  /** Half window (s) of the pelvis path fit the puppet followed */
+  pathSmooth?: number;
+  /** Body that was simulated (preset short name, gender) */
+  palette?: { name: string; gender: string };
+  /** Track hit events: how many, whether they looked reliable, whether the puppet swung, the times used */
+  hits?: { raw: number; used: number; reliable: boolean; on: boolean; times: number[] };
 }
 
 export const vmShared: {

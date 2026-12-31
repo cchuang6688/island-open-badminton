@@ -24,16 +24,18 @@ import { ProceduralCharacter } from '../../characters/ProceduralCharacter';
 import { planFootwork } from '../../characters/FootworkPlanner';
 import { approachSpeed, getMoveLimits, stepVelocity } from '../../engine/MovementModel';
 import { DEFAULT_REALISM } from '../../engine/RealismProfile';
+import { getRosterForDiscipline } from '../../characters/RosterPresets';
 import type { RealismMode, ShotType } from '../../types';
 import type { StepLike } from './MetricsMath';
 import { BP } from './MetricsMath';
+import { strokeHits, videoTouchdowns } from './GaitCycles';
 import {
   findPlayer,
-  hitEvents,
   normaliseTrack,
+  pelvisNoise,
+  resmoothPelvis,
   samplePelvisHermite,
   samplePlayer,
-  stepEvents,
   type NormPlayer,
   type NormTrack,
   type NormaliseOptions,
@@ -47,8 +49,15 @@ export interface PuppetOptions {
   mode: FollowMode;
   /** steer mode: let the game's FootworkPlanner plan step patterns to the video path's stops */
   footwork: boolean;
-  /** schedule swings at the track's hit events */
-  strokes: boolean;
+  /** swing at the track's hit events: 'auto' = only when the hits look reliable (see plausibleHits) */
+  strokes: boolean | 'auto';
+  /**
+   * Pelvis path smoothing for the puppet: half window (s) of the local quadratic fit the puppet follows, or
+   * 'auto' (wider for a noisy path: pose jitter on the pelvis otherwise turns into extra game steps)
+   */
+  pathSmooth: number | 'auto';
+  /** Simulate a body of the track player's gender (track players[].gender) when the game player differs */
+  matchGender: boolean;
   /** simulation rate (Hz) */
   hz: number;
   /** recorded pose rate (Hz); must divide hz */
@@ -66,7 +75,9 @@ export interface PuppetOptions {
 export const DEFAULT_PUPPET_OPTIONS: PuppetOptions = {
   mode: 'path',
   footwork: true,
-  strokes: true,
+  strokes: 'auto',
+  pathSmooth: 'auto',
+  matchGender: true,
   hz: 240,
   recordHz: 120,
   warmup: 0.5,
@@ -75,6 +86,23 @@ export const DEFAULT_PUPPET_OPTIONS: PuppetOptions = {
 };
 
 let recVersion = 0;
+
+/**
+ * Path smoothing half window for 'auto': the track's own fit (0.1 s) for a clean path, growing with the
+ * pelvis noise (RMS of the raw points around a 0.1 s fit) up to 0.3 s. Tuned so the MediaPipe track of the
+ * game-rendered rally gives about as many puppet steps as the perfect track (tools/videomatch/README.md).
+ */
+export function autoPathSmooth(p: NormPlayer, base = 0.1): number {
+  const noise = pelvisNoise(p, 0.1);
+  if (!Number.isFinite(noise)) return base;
+  return Math.max(base, Math.min(0.3, base + AUTO_SMOOTH_PER_M * Math.max(0, noise - 0.005)));
+}
+export let AUTO_SMOOTH_PER_M = 6.5;
+export function setAutoSmoothGain(g: number): void {
+  AUTO_SMOOTH_PER_M = g;
+}
+
+
 
 interface Target {
   x: number;
@@ -166,6 +194,20 @@ function nextStop(p: NormPlayer, t: number, maxAhead = 1.6, vStop = 0.45, minAhe
   return null;
 }
 
+/** Palette of the simulated body: the game player's, or a preset of the track player's gender when it differs */
+export function puppetPalette(player: NormPlayer, template: ProceduralCharacter, matchGender: boolean): ProceduralCharacter['palette'] {
+  const want = player.gender === 'M' ? 'M' : player.gender === 'W' ? 'F' : null;
+  if (!matchGender || !want || template.palette.gender === want) return template.palette;
+  const roster = getRosterForDiscipline(want === 'M' ? 'MS' : 'WS');
+  return (player.side === 'near' ? roster.near[0] : roster.far[0]) ?? template.palette;
+}
+
+/** Singles discipline for a track (from the players' genders; MS when unknown) */
+export function disciplineForTrack(track: NormTrack, player: NormPlayer | null): 'MS' | 'WS' {
+  const g = player?.gender ?? track.players.find((p) => p.gender)?.gender;
+  return g === 'W' ? 'WS' : 'MS';
+}
+
 /**
  * Simulate the puppet over the track window and record poses. `template` gives palette / gender
  * (the visible game player); the simulation runs on a fresh off-screen character, so the game is untouched.
@@ -180,18 +222,20 @@ export function recordPuppet(track: NormTrack, player: NormPlayer, template: Pro
   const t1 = Math.min(o.t1 ?? player.t[player.t.length - 1], player.t[player.t.length - 1]);
   const sWarm = Math.round(o.warmup * hz);
   const nSteps = sWarm + Math.floor((t1 - t0) * hz + 1e-6);
-  const target = makeTargetSampler(player);
+  const smoothH = o.pathSmooth === 'auto' ? autoPathSmooth(player, track.options.smoothHalfWindow) : o.pathSmooth;
+  const pathPlayer = smoothH > track.options.smoothHalfWindow + 1e-9 ? resmoothPelvis(player, smoothH) : player;
+  const target = makeTargetSampler(pathPlayer);
 
-  const pup = new ProceduralCharacter(`vm-puppet-${player.side}`, player.side, 0, template.palette);
+  const palette = puppetPalette(player, template, o.matchGender);
+  const pup = new ProceduralCharacter(`vm-puppet-${player.side}`, player.side, 0, palette);
   const start = target(t0);
   pup.resetPose(start.x, start.z);
   const stature = pup.getStature();
 
-  const strokes: PlannedStroke[] = o.strokes
-    ? hitEvents(track, player)
-        .filter((e) => e.t >= t0 && e.t <= t1)
-        .map((e) => ({ ...guessStroke(player, e.t, stature), began: false, fired: false }))
-    : [];
+  const sh = strokeHits(track, player, o.strokes);
+  const strokes: PlannedStroke[] = sh.times
+    .filter((th) => th >= t0 && th <= t1)
+    .map((th) => ({ ...guessStroke(player, th, stature), began: false, fired: false }));
   const strokeLog: PuppetRecording['strokes'] = [];
 
   const frames: GameFrame[] = [];
@@ -219,7 +263,7 @@ export function recordPuppet(track: NormTrack, player: NormPlayer, template: Pro
     } else {
       const limits = getMoveLimits(pup, o.realism, 1);
       if (o.footwork) {
-        const stop = nextStop(player, tq);
+        const stop = nextStop(pathPlayer, tq);
         if (pup.hasFootPattern() && patternGoal && stop && Math.hypot(stop.x - patternGoal.x, stop.z - patternGoal.z) > 0.45) {
           pup.abortFootPattern();
           patternGoal = null;
@@ -354,6 +398,9 @@ export function recordPuppet(track: NormTrack, player: NormPlayer, template: Pro
     strokes: strokeLog,
     buildMs: wall1 - wall0,
     version: ++recVersion,
+    pathSmooth: smoothH,
+    palette: { name: palette.shortName ?? '', gender: palette.gender },
+    hits: { raw: sh.raw, used: strokes.length, reliable: sh.reliable, on: sh.on, times: sh.times },
   };
 }
 
@@ -408,7 +455,7 @@ class GhostMarkers {
       this.path.frustumCulled = false;
       this.root.add(this.path);
     }
-    for (const e of stepEvents(track, p)) {
+    for (const e of videoTouchdowns(track, p).steps) {
       const m = new THREE.Mesh(this.printGeo, e.foot === 'L' ? this.mats.L : this.mats.R);
       m.rotation.x = -Math.PI / 2;
       m.position.set(e.x, 0.02, e.z);
@@ -465,6 +512,9 @@ const L = {
   steer: '遊戲移動模型追影片',
   footwork: '用遊戲步法規劃',
   strokes: '擊球點揮拍',
+  strokesAuto: '自動（擊球點可靠才揮）',
+  strokesOn: '開（只用合理的擊球點）',
+  strokesOff: '關',
   rebuild: '重新模擬',
 };
 
@@ -479,9 +529,13 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
   private status: HTMLElement | null = null;
   private selTrack: HTMLSelectElement | null = null;
   private selGame: HTMLSelectElement | null = null;
+  private selStrokes: HTMLSelectElement | null = null;
   private gameActorId: string | null = null;
   private markers: GhostMarkers | null = null;
   private puppetActor: ProceduralCharacter | null = null;
+  private autoStartPending = false;
+  /** Start a match automatically when a track is loaded and the game has no match (menu / no players) */
+  public autoStartMatch = true;
 
   public attach(ctx: VideoMatchContext): void {
     this.ctx = ctx;
@@ -520,6 +574,9 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
     const players = vmShared.track.players;
     vmShared.player = players.find((p) => p.side === 'near') ?? players[0] ?? null;
     this.gameActorId = null;
+    // the game still shows its menu (or has no players): start an AI match of the track's discipline and
+    // enter the sandbox, so loading a track is enough
+    this.autoStartPending = this.ctx?.game?.phase === 'menu';
     this.refreshSelects();
     this.rebuild();
   }
@@ -583,7 +640,11 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
     const track = vmShared.track;
     const player = vmShared.player;
     if (!ctx || !track || !player) return null;
-    const actor = this.getGameActor();
+    let actor = this.getGameActor();
+    if (!actor || this.autoStartPending) {
+      this.autoStartPending = false;
+      actor = this.autoStart(track, player) ?? actor;
+    }
     if (!actor) {
       ctx.log('puppet: no game player (start a match first)');
       return null;
@@ -598,6 +659,9 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
     bumpShared();
     if (this.markers && vmShared.track && vmShared.player) this.markers.build(vmShared.track, vmShared.player);
     const r = vmShared.rec;
+    if (r?.palette && r.palette.gender !== actor.palette.gender) {
+      ctx.log(`puppet: 影片球員性別和遊戲球員不同，模擬改用 ${r.palette.name}（${r.palette.gender === 'M' ? '男' : '女'}）的體型；畫面上的遊戲球員仍是原本那位`);
+    }
     if (r) {
       ctx.log(
         `puppet: ${player.id} -> ${actor.id}, ${r.mode}, ${(r.t1 - r.t0).toFixed(2)} s in ${r.buildMs.toFixed(0)} ms, ` +
@@ -606,6 +670,24 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
     }
     this.setStatus();
     return r;
+  }
+
+  /** Start an AI-vs-AI singles match of the track's discipline and enter the sandbox; returns the actor */
+  private autoStart(track: NormTrack, player: NormPlayer): ProceduralCharacter | null {
+    const game = this.ctx?.game;
+    if (!this.autoStartMatch || typeof game?.startMatch !== 'function') return null;
+    const discipline = disciplineForTrack(track, player);
+    try {
+      game.startMatch({ controlMode: 'ai_vs_ai', discipline });
+      if (typeof game.setVideoMatchSandbox === 'function') game.setVideoMatchSandbox(true);
+      this.ctx?.log(`puppet: 自動開始 ${discipline} 對打（沙盒），因為載入軌跡時遊戲還沒有比賽`);
+    } catch (e) {
+      this.ctx?.log(`puppet: 無法自動開始比賽：${(e as Error).message}`);
+      return null;
+    }
+    this.gameActorId = null;
+    this.refreshSelects();
+    return this.getGameActor();
   }
 
   public summary(): Record<string, unknown> {
@@ -617,7 +699,10 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
       ghost: this.ghost,
       options: { ...this.options },
       recording: r
-        ? { mode: r.mode, t0: r.t0, t1: r.t1, frames: r.frames.length, steps: r.steps.length, strokes: r.strokes, buildMs: r.buildMs }
+        ? {
+            mode: r.mode, t0: r.t0, t1: r.t1, frames: r.frames.length, steps: r.steps.length, strokes: r.strokes, buildMs: r.buildMs,
+            pathSmooth: r.pathSmooth, palette: r.palette, hits: r.hits,
+          }
         : null,
     };
   }
@@ -688,7 +773,16 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
     mode.value = this.options.mode;
     mode.onchange = () => this.configure({ mode: mode.value as FollowMode });
     cb(L.footwork, () => this.options.footwork, (v) => (this.options.footwork = v), true);
-    cb(L.strokes, () => this.options.strokes, (v) => (this.options.strokes = v), true);
+    const st = row(L.strokes, document.createElement('select')) as HTMLSelectElement;
+    for (const [v, t] of [['auto', L.strokesAuto], ['on', L.strokesOn], ['off', L.strokesOff]]) {
+      const op = document.createElement('option');
+      op.value = v;
+      op.textContent = t;
+      st.appendChild(op);
+    }
+    st.value = this.options.strokes === 'auto' ? 'auto' : this.options.strokes ? 'on' : 'off';
+    st.onchange = () => this.configure({ strokes: st.value === 'auto' ? 'auto' : st.value === 'on' });
+    this.selStrokes = st;
     const btn = document.createElement('button');
     btn.textContent = L.rebuild;
     btn.onclick = () => this.rebuild();
@@ -731,7 +825,9 @@ export class PuppetDriverPlugin implements VideoMatchPlugin {
     if (!this.status) return;
     const r = vmShared.rec;
     this.status.textContent = r
-      ? `${r.mode} · ${(r.t1 - r.t0).toFixed(1)} s · ${r.frames.length} 姿勢 · 遊戲落步 ${r.steps.length} · 揮拍 ${r.strokes.length} · ${r.buildMs.toFixed(0)} ms`
+      ? `${r.mode} · ${(r.t1 - r.t0).toFixed(1)} s · ${r.frames.length} 姿勢 · 遊戲落步 ${r.steps.length} · 揮拍 ${r.strokes.length}` +
+        (r.hits && r.hits.raw ? `（擊球點 ${r.hits.raw} 個${r.hits.reliable ? `，合理 ${r.hits.times.length}` : '，看起來不可靠'}）` : '') +
+        ` · 路徑平滑 ±${(r.pathSmooth ?? 0.1).toFixed(2)} 秒 · ${r.buildMs.toFixed(0)} ms`
       : '';
   }
 }
