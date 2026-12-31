@@ -647,7 +647,13 @@ export class MatchMetricsPlugin implements VideoMatchPlugin {
       const base = `videomatch-report-${(json.track.title ?? json.track.file ?? 'track').replace(/[^\w.-]+/g, '_')}-${stamp}`;
       download(`${base}.json`, JSON.stringify(json), 'application/json');
       download(`${base}.csv`, csv, 'text/csv');
-      if (cv) cv.toBlob((b) => b && download(`${base}.png`, b, 'image/png'), 'image/png');
+      if (png) {
+        // synchronous (a toBlob callback lands outside the click and can be blocked as an extra download)
+        const bin = atob(png.split(',')[1]);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        download(`${base}.png`, new Blob([bytes], { type: 'image/png' }), 'image/png');
+      }
     }
     return { json, csv, png };
   }
