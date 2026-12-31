@@ -392,6 +392,9 @@ export class ProceduralCharacter {
   private legIkPrev = new Map<THREE.Object3D, { frame: number; v: number[]; w?: number[] }>();
   /** R3 running gait state: low-passed run-mode weights (chasse, retreat, brake), swing signal, post-strike roll timers */
   private r3 = { wC: 0, wR: 0, wB: 0, swing: 0, init: false, landL: 0, landR: 0, runW: 0 };
+  /** R3: non-racket arm rate limiter state */
+  private r3ArmPrev: { frame: number; v: number[]; w: number[] } | null = null;
+  private r3ArmFrame = 0;
   /** R3: eased weight of each upper-body approach prep kind while running */
   private r3Up = { overhead: 0, backhand: 0, lunge: 0, side: 1, overheadV: 0, backhandV: 0, lungeV: 0, sideV: 0 };
   /** debug: which leg IK clamps bound on the last solve (bit mask per ankle) */
@@ -1926,6 +1929,10 @@ export class ProceduralCharacter {
     this.swingTrailActive = false;
     this.swingTrailMesh.visible = false;
     this.currentPose = createNeutralPose(this.heightScale);
+    this.r3ArmPrev = null;
+    this.r3Up.overhead = this.r3Up.backhand = this.r3Up.lunge = 0;
+    this.r3Up.overheadV = this.r3Up.backhandV = this.r3Up.lungeV = this.r3Up.sideV = 0;
+    this.r3.init = false;
     this.applyPoseToJoints(this.currentPose);
     this.syncTransform();
     this.snapFeetToIdeal();
@@ -2269,6 +2276,8 @@ export class ProceduralCharacter {
 
     if (motionOn('m5')) this.applyLookAtM5(dt);
     else this.lookInit = false;
+    if (motionOn('r3')) this.r3LimitFreeArm(dt);
+    else this.r3ArmPrev = null;
     this.updateGripM10(dt);
 
     // Apply Dual-Leg Analytical 2-Bone Leg IK + World-Space Foot-Lock (ZERO ice-skating!)
@@ -2451,8 +2460,11 @@ export class ProceduralCharacter {
       foot.worldPos.lerpVectors(foot.startPos, foot.targetPos, smoothT);
       // R3 (running): the foot clears the ground early in the swing (heel recovery), then comes down
       // flatter for the strike: lift peak at ~40 % of the swing instead of 50 %
+      // and higher with speed, so the knee folds in the swing (human running swing knee ~90-100 deg; the
+      // low arc kept it at 35-60 deg: a shuffle)
       const liftShape = Math.sin(foot.progress * Math.PI) + 0.25 * r3W * Math.sin(foot.progress * 2 * Math.PI);
-      foot.worldPos.y = liftShape * foot.liftHeight + foot.startY * (1 - smoothT);
+      const liftGain = 1 + r3W * 0.9 * THREE.MathUtils.smoothstep(horizSpeed, 1.2, 4.2);
+      foot.worldPos.y = liftShape * foot.liftHeight * liftGain + foot.startY * (1 - smoothT);
       if (foot.progress >= 1) {
         foot.worldPos.copy(foot.targetPos);
         foot.worldPos.y = 0;
@@ -3381,6 +3393,39 @@ export class ProceduralCharacter {
     const target = (active === lf ? 0 : Math.PI) + Math.PI * active.progress;
     const d = target - this.runCycle;
     return Math.atan2(Math.sin(d), Math.cos(d));
+  }
+
+  /**
+   * R3: angular velocity / acceleration limit on the non-racket arm (shoulder x/y/z, elbow), the N4 leg
+   * limits (24 rad/s, 2400 rad/s^2) applied to the arm's final joint angles (after M5 pointing). Run ->
+   * stroke hand-overs (the lunge stroke throws the arm back 1-1.7 rad at blend rate 50/s) and the pointing
+   * fade swung it at 30-80 rad/s for a frame or two; the strokes' kinetic-chain channels are untouched.
+   */
+  private r3LimitFreeArm(dt: number): void {
+    const ls = this.leftShoulder.rotation;
+    const le = this.leftElbow.rotation;
+    const cur = [ls.x, ls.y, ls.z, le.x];
+    this.r3ArmFrame += 1;
+    const prev = this.r3ArmPrev;
+    const special = this.animState === 'dive' || this.animState === 'celebrate' || this.animState === 'dejected';
+    if (prev && prev.frame === this.r3ArmFrame - 1 && !special && dt > 0) {
+      const acc = N4_LEG_ACC * dt;
+      for (let i = 0; i < 4; i++) {
+        const want = (cur[i] - prev.v[i]) / dt;
+        let v = THREE.MathUtils.clamp(want, prev.w[i] - acc, prev.w[i] + acc);
+        v = THREE.MathUtils.clamp(v, -N4_LEG_VEL, N4_LEG_VEL);
+        prev.w[i] = v;
+        cur[i] = prev.v[i] + v * dt;
+      }
+      ls.x = cur[0];
+      ls.y = cur[1];
+      ls.z = cur[2];
+      le.x = cur[3];
+      prev.v = cur;
+      prev.frame = this.r3ArmFrame;
+    } else {
+      this.r3ArmPrev = { frame: this.r3ArmFrame, v: cur, w: [0, 0, 0, 0] };
+    }
   }
 
   /**
