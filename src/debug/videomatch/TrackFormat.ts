@@ -460,6 +460,33 @@ export function samplePelvisHermite(p: NormPlayer, tq: number): { x: number; z: 
   };
 }
 
+/**
+ * Copy of a player whose pelvis channel is re-smoothed with a wider local quadratic fit (half window h, s);
+ * other channels and the frames are shared. Used to drive the puppet along a less noisy path.
+ */
+export function resmoothPelvis(p: NormPlayer, h: number): NormPlayer {
+  const fx = localPolyFit(p.t, p.pelvis.rawX, h, 2);
+  const fz = localPolyFit(p.t, p.pelvis.rawZ, h, 2);
+  return { ...p, pelvis: { ...p.pelvis, x: fx.y, z: fz.y, vx: fx.dy, vz: fz.dy } };
+}
+
+/** RMS distance (m) between the raw pelvis points and a local quadratic fit over +-h s (path noise level) */
+export function pelvisNoise(p: NormPlayer, h = 0.1): number {
+  const fx = localPolyFit(p.t, p.pelvis.rawX, h, 2);
+  const fz = localPolyFit(p.t, p.pelvis.rawZ, h, 2);
+  let s = 0;
+  let c = 0;
+  for (let i = 0; i < p.t.length; i++) {
+    if (p.pelvis.q[i] !== 1) continue;
+    const d = (p.pelvis.rawX[i] - fx.y[i]) ** 2 + (p.pelvis.rawZ[i] - fz.y[i]) ** 2;
+    if (Number.isFinite(d)) {
+      s += d;
+      c++;
+    }
+  }
+  return c ? Math.sqrt(s / c) : NaN;
+}
+
 const dtCache = new WeakMap<NormPlayer, number>();
 export function medianDt(p: NormPlayer): number {
   const c = dtCache.get(p);

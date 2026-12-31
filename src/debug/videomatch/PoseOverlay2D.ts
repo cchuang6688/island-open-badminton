@@ -7,7 +7,8 @@
  * Expects the shell to clear the overlay canvas each frame before the plugins draw.
  */
 import { SKEL_BONES, emptySkel, skelFromLandmarks, trunkLean, kneeAngle, type Skel2D, type SkelKey } from './MetricsMath';
-import { samplePlayer, stepEvents, type StepEvent } from './TrackFormat';
+import { videoTouchdowns, type VideoStep } from './GaitCycles';
+import { samplePlayer } from './TrackFormat';
 import type { VideoMatchContext, VideoMatchPlugin } from './types';
 import { jointsAt, vmShared, type GameJoint, type XYZ } from './VmShared';
 
@@ -54,7 +55,7 @@ export class PoseOverlay2DPlugin implements VideoMatchPlugin {
   public readonly name = 'pose-overlay-2d';
   public show = { video: true, game: true, footprints: true, path: true, labels: true };
   private box: HTMLElement | null = null;
-  private stepsCache: { version: number; steps: StepEvent[] } = { version: -1, steps: [] };
+  private stepsCache: { version: number; steps: VideoStep[] } = { version: -1, steps: [] };
 
   public attach(ctx: VideoMatchContext): void {
     const box = document.createElement('div');
@@ -120,7 +121,7 @@ export class PoseOverlay2DPlugin implements VideoMatchPlugin {
     }
 
     if (this.show.footprints) {
-      if (this.stepsCache.version !== vmShared.version) this.stepsCache = { version: vmShared.version, steps: stepEvents(track, p) };
+      if (this.stepsCache.version !== vmShared.version) this.stepsCache = { version: vmShared.version, steps: videoTouchdowns(track, p).steps };
       for (const e of this.stepsCache.steps) this.drawPrint(ctx, e.x, e.z, t - e.t, VIDEO_COLOR, e.foot, 'circle', lw);
       for (const e of vmShared.rec?.steps ?? []) this.drawPrint(ctx, e.x, e.z, t - e.t, GAME_COLOR, e.foot, 'square', lw);
     }

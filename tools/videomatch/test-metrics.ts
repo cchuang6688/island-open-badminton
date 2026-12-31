@@ -8,6 +8,11 @@ import {
   validateTrack, normaliseTrack, samplePlayer, samplePelvisHermite, localPolyFit, fillGaps, frameIndexAt, stepEvents, deriveSteps,
 } from '../../src/debug/videomatch/TrackFormat';
 import type { TrackFile, Landmark2D } from '../../src/debug/videomatch/types';
+import {
+  detectFootEvents, mergeTouchdowns, scoreTouchdowns, filterHits, segmentCycles, compareGait, unwrapDeg, quantile,
+  type GaitSide,
+} from '../../src/debug/videomatch/GaitCycles';
+import { IMAGE_METRICS } from '../../src/debug/videomatch/MetricsMath';
 
 declare const process: { exit(code: number): never };
 
@@ -192,6 +197,77 @@ ok('kp low vis dropped', sk.lKnee === null);
   const hB = samplePelvisHermite(p, 0.512 + 1e-5)!;
   ok('hermite pos', near(hA.x, 0.512, 1e-6), String(hA.x));
   ok('hermite vel = d pos', near((hB.x - hA.x) / 1e-5, hA.vx, 1e-4) && near(hA.vx, 1, 1e-6));
+}
+
+// --- gait cycles (GaitCycles.ts)
+{
+  // one foot: plants of 0.3 s, swings of 0.25 s moving 0.6 m (smooth step), 30 fps, then 120 fps
+  for (const fps of [30, 120]) {
+    const T: number[] = [];
+    const X: number[] = [];
+    const truthTd: number[] = [];
+    let x = 0;
+    let t = 0;
+    const dt = 1 / fps;
+    for (let k = 0; k < 8; k++) {
+      for (let s = 0; s < 0.3; s += dt) { T.push(t); X.push(x); t += dt; }
+      const x0 = x;
+      for (let s = 0; s < 0.25; s += dt) { const u = s / 0.25; T.push(t); X.push(x0 + 0.6 * (u - Math.sin(2 * Math.PI * u) / (2 * Math.PI))); t += dt; }
+      x = x0 + 0.6;
+      truthTd.push(t);
+    }
+    const fe = detectFootEvents(T, X, X.map(() => 3));
+    const sc = scoreTouchdowns(truthTd.map((tt) => ({ t: tt, foot: 'L' as const, x: 0, z: 0 })), fe.touchdowns.map((d) => ({ ...d, foot: 'L' as const })), 0.08);
+    ok(`foot events ${fps} fps recall`, sc.recall === 1 && sc.precision === 1, JSON.stringify(sc));
+    ok(`foot events ${fps} fps timing`, sc.medianAbsDtMs < 40, String(sc.medianAbsDtMs));
+    ok(`lift-offs ${fps} fps`, fe.liftoffs.length >= 7, String(fe.liftoffs.length));
+    // jitter of 1 cm on a standing foot is not a step
+    const still = detectFootEvents(T, T.map((_, i) => 0.01 * Math.sin(i * 1.7)), T.map(() => 3));
+    ok(`standing jitter ${fps} fps -> no steps`, still.touchdowns.length === 0, String(still.touchdowns.length));
+  }
+  const ev = [{ t: 1, foot: 'L' as const, x: 0, z: 0 }];
+  const dd = [{ t: 1.05, foot: 'L' as const, x: 0, z: 0 }, { t: 1.05, foot: 'R' as const, x: 0, z: 0 }, { t: 2, foot: 'L' as const, x: 0, z: 0 }];
+  const mg = mergeTouchdowns(ev, dd);
+  ok('merge fills misses only', mg.length === 3 && mg.filter((m) => m.source === 'event').length === 1, JSON.stringify(mg));
+  const fh = filterHits([{ t: 0, conf: 0.9 }, { t: 0.3, conf: 0.95 }, { t: 0.5, conf: 0.5 }, { t: 1.5, conf: 0.2 }, { t: 2.5, conf: 0.6 }]);
+  ok('hits: < 0.6 s apart keep the best, low conf dropped', fh.kept.map((h) => h.t).join() === '0.3,2.5' && fh.dropped === 3, JSON.stringify(fh));
+  ok('unwrap', unwrapDeg([170, -175, -160, 175]).join() === '170,185,200,175');
+  ok('quantile', near(quantile([1, 2, 3, 4, 5], 0.5), 3, 1e-12) && near(quantile([0, 10], 0.1), 1, 1e-12));
+
+  // two sides with the same knee curve per cycle but different step timing (jitter): RMS ~ 0;
+  // with a +10 deg offset on the game: bias 10
+  const mkSide = (jit: number, off: number, seed: number): GaitSide => {
+    const n = 600;
+    const t = Float64Array.from({ length: n }, (_, i) => i / 60);
+    const td: Array<{ t: number; foot: 'L' | 'R'; x: number; z: number }> = [];
+    let rs = seed;
+    const rnd = () => ((rs = (rs * 16807) % 2147483647) / 2147483647 - 0.5) * 2;
+    for (let k = 0; k * 0.25 < 9.5; k++) td.push({ t: 0.2 + k * 0.25 + jit * rnd(), foot: k % 2 ? 'R' : 'L', x: 0, z: 3.5 - 0.3 * k });
+    const img = {} as GaitSide['img'];
+    for (const m of IMAGE_METRICS) img[m] = new Float64Array(n).fill(0);
+    for (const foot of ['L', 'R'] as const) {
+      const own = td.filter((e) => e.foot === foot);
+      const arr = foot === 'L' ? img.kneeL : img.kneeR;
+      for (let i = 0; i < n; i++) {
+        const k = own.findIndex((e, j) => e.t <= t[i] && (j + 1 >= own.length || own[j + 1].t > t[i]));
+        if (k < 0 || k + 1 >= own.length) { arr[i] = NaN; continue; }
+        const ph = (t[i] - own[k].t) / (own[k + 1].t - own[k].t);
+        arr[i] = 140 - 60 * Math.sin(Math.PI * ph) ** 2 + off;
+      }
+    }
+    // pelvis running toward the net at 1.2 m/s
+    return { t, img, pelvisX: t.map(() => 0), pelvisZ: t.map((v) => 6 - 1.2 * v), touchdowns: td, liftoffs: { L: [], R: [] } };
+  };
+  const g0 = compareGait(mkSide(0, 0, 7), mkSide(0.04, 0, 11), { side: 'near' });
+  const fwd = g0.classes.find((c) => c.cls === 'forward');
+  ok('gait: forward class found', !!fwd && fwd.nVideo >= 30 && fwd.nGame >= 30, JSON.stringify(g0.classes.map((c) => [c.cls, c.nVideo, c.nGame])));
+  ok('gait: same curve, jittered steps -> knee RMS < 2', (fwd?.curves.knee?.rms ?? 99) < 2, String(fwd?.curves.knee?.rms));
+  const g1 = compareGait(mkSide(0, 0, 7), mkSide(0.04, 10, 11), { side: 'near' });
+  const f1 = g1.classes.find((c) => c.cls === 'forward');
+  ok('gait: +10 deg offset -> bias 10', near(f1?.curves.knee?.bias ?? 0, 10, 1), String(f1?.curves.knee?.bias));
+  ok('gait: knee at touchdown + swing min', near(f1!.video.kneeAtTouchdown, 140, 2) && near(f1!.video.swingMinKnee, 80, 3), `${f1!.video.kneeAtTouchdown} ${f1!.video.swingMinKnee}`);
+  const cyc = segmentCycles(mkSide(0, 0, 7), { side: 'near', hits: [3] });
+  ok('gait: cycles around a hit are stroke', cyc.some((c) => c.cls === 'stroke') && cyc.filter((c) => c.cls === 'stroke').every((c) => c.t1 > 2.65 && c.t0 < 3.2));
 }
 
 console.log(`metrics unit tests: ${pass} passed, ${fail} failed`);
