@@ -222,6 +222,9 @@ export class BadmintonGame {
   /** M7 motion telemetry (`?stats` / `?motionlog`), stick-figure overlay (`?stick`, key B) */
   public motionRec: MotionRecorder | null = null;
   public stickOverlay: StickFigureOverlay | null = null;
+  /** Video-match mode (?videomatch): render hooks and an externally owned viewport (off / null in normal play) */
+  public videoMatchHooks: { beforeRender?: (dt: number) => void; afterRender?: () => void } | null = null;
+  public externalViewport = false;
   /** Fixed simulation step rate used with simSpeed > 1 (`?simhz=240` for finer motion sampling); simSpeed 0 = manual stepping */
   public simStepHz = 60;
 
@@ -285,7 +288,13 @@ export class BadmintonGame {
     this.uiCallback = onStateUpdate;
 
     // Renderer
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    // ?videomatch: transparent clear so the game can be laid over a match video (normal play unchanged)
+    const videoMatch = typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('videomatch');
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      ...(videoMatch ? { alpha: true } : {}),
+    });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
     this.renderer.shadowMap.enabled = true;
@@ -346,6 +355,7 @@ export class BadmintonGame {
   }
 
   private handleResize = (): void => {
+    if (this.externalViewport) return;
     const fullW = window.innerWidth;
     const fullH = Math.max(1, window.innerHeight);
     if (this.config.showcase45) {
@@ -372,6 +382,7 @@ export class BadmintonGame {
    * player stands, so shift the rendered view (asymmetric frustum, same framing/FOV) to lift the court up.
    */
   private applyTouchViewOffset(): void {
+    if (this.externalViewport) return;
     const cam = this.dynamicCam.camera;
     const size = this.renderer.getSize(new THREE.Vector2());
     const portrait = size.y > size.x * 1.2;
@@ -1001,9 +1012,26 @@ export class BadmintonGame {
       this.stepFrame(fixedStep ? 1 / this.simStepHz : dt);
     }
 
+    this.videoMatchHooks?.beforeRender?.(dt);
     this.updateStickOverlay();
     this.renderer.render(this.scene, this.dynamicCam.camera);
+    this.videoMatchHooks?.afterRender?.();
   };
+
+  /** Video-match mode: the objects it needs to pose the camera, size the canvas and hide the venue */
+  public getVideoMatchHandles() {
+    return {
+      THREE,
+      renderer: this.renderer,
+      scene: this.scene,
+      camera: this.dynamicCam.camera,
+      dynamicCam: this.dynamicCam,
+      venueManager: this.venueManager,
+      container: this.container,
+      playersGroup: this.playersGroup,
+      players: () => [...this.nearPlayers, ...this.farPlayers],
+    };
+  }
 
   public stepFrame(dt: number): void {
     if (this.debugFrozen) return;
