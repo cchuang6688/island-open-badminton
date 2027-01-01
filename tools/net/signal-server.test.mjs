@@ -140,7 +140,8 @@ test('fragmented text message with an interleaved ping is reassembled', async ()
   c.sendFrame(0x9, 'hi'); // control frames may sit between fragments
   c.sendFrame(0x0, text.slice(5, 12), { fin: false });
   c.sendFrame(0x0, text.slice(12), { fin: true });
-  const pong = await c.nextFrame();
+  let pong = await c.nextFrame();
+  while (pong.opcode === 0x9) pong = await c.nextFrame(); // skip the server's own keepalive pings
   assert.equal(pong.opcode, 0xa);
   assert.equal(pong.payload.toString(), 'hi');
   const msg = await c.nextJson();

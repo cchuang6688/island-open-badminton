@@ -46,9 +46,7 @@ export class OnlineLobby {
     this.params = new URLSearchParams(window.location.search);
     this.el = document.createElement('div');
     this.el.className = 'online-lobby';
-    this.el.style.cssText =
-      'position:fixed;right:14px;bottom:14px;z-index:60;width:min(320px,calc(100vw - 28px));padding:12px 14px;border-radius:12px;' +
-      'background:rgba(12,18,32,.92);color:#e8f0ff;font:14px/1.45 system-ui,"Noto Sans TC",sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.35)';
+    this.applyFloatingStyle();
     this.el.innerHTML = `
       <div style="font-weight:700;margin-bottom:6px">連線對戰（測試版，單打）</div>
       <div style="display:flex;gap:8px;margin-bottom:8px">
@@ -70,6 +68,7 @@ export class OnlineLobby {
     document.body.appendChild(this.el);
 
     this.badge = document.createElement('div');
+    this.badge.className = 'online-badge';
     this.badge.style.cssText =
       'position:fixed;left:14px;top:150px;z-index:40;padding:3px 8px;border-radius:6px;background:rgba(0,0,0,.55);' +
       'color:#cfe3ff;font:12px/1.4 system-ui,"Noto Sans TC",sans-serif;display:none;pointer-events:none';
@@ -84,7 +83,32 @@ export class OnlineLobby {
     this.lastPhase = state.phase;
     const inSession = !!(this.host || this.guest);
     const show = state.phase === 'menu' && (!inSession || this.host?.status.state === 'waiting');
-    this.el.style.display = show || (inSession && this.host?.status.state === 'waiting') ? 'block' : 'none';
+    const visible = show || (inSession && this.host?.status.state === 'waiting');
+    // Sit inside the title menu, under 開始比賽, in normal flow: a floating panel covered the menu's lower
+    // controls on phones. The menu re-renders its HTML, so move the (same) element back in after each render.
+    const slot = visible ? document.getElementById('online-lobby-slot') : null;
+    if (slot) {
+      if (this.el.parentElement !== slot) {
+        slot.appendChild(this.el);
+        this.applyDockedStyle();
+      }
+    } else if (this.el.parentElement !== document.body) {
+      document.body.appendChild(this.el);
+      this.applyFloatingStyle();
+    }
+    this.el.style.display = visible ? 'block' : 'none';
+  }
+
+  private applyDockedStyle(): void {
+    this.el.style.cssText =
+      'position:static;width:auto;margin-top:16px;padding:12px 0 0;border-top:1px solid rgba(255,255,255,.1);' +
+      'background:none;color:#e8f0ff;font:14px/1.45 system-ui,"Noto Sans TC",sans-serif';
+  }
+
+  private applyFloatingStyle(): void {
+    this.el.style.cssText =
+      'position:fixed;right:14px;bottom:14px;z-index:60;width:min(320px,calc(100vw - 28px));padding:12px 14px;border-radius:12px;' +
+      'background:rgba(12,18,32,.92);color:#e8f0ff;font:14px/1.45 system-ui,"Noto Sans TC",sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.35)';
   }
 
   private setStatus(text: string): void {
@@ -213,8 +237,8 @@ export class OnlineLobby {
   private onStatus(s: SessionStatus): void {
     if (s.state === 'playing') {
       const rtt = s.rttMs != null ? `${Math.round(s.rttMs)} ms` : '—';
-      const path = s.path === 'relay' ? '經中繼' : s.path === 'direct' ? '直連' : s.path;
-      this.badge.textContent = `連線對戰 · ${s.role === 'host' ? '主機' : '客端'} · 延遲 ${rtt} · ${path}`;
+      const path = s.path === 'relay' ? ' · 經中繼' : s.path === 'direct' ? ' · 直連' : '';
+      this.badge.textContent = `連線對戰 · ${s.role === 'host' ? '主機' : '客端'} · 延遲 ${rtt}${path}`;
       this.badge.style.display = 'block';
     } else if (s.state === 'closed') {
       this.badge.style.display = 'none';
@@ -223,7 +247,7 @@ export class OnlineLobby {
       this.signal?.close();
       this.signal = null;
       this.setStatus(explain(s.reason));
-      this.el.style.display = 'block';
+      this.update({ phase: this.lastPhase } as GameUIState);
     }
   }
 }

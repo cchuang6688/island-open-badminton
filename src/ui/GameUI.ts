@@ -713,6 +713,7 @@ export class GameUI {
                 : `<button id="btn-start-match" class="btn-primary">開始比賽</button>`
             }
           </div>
+          ${isPause ? '' : '<div id="online-lobby-slot" class="online-lobby-slot"></div>'}
         </div>
       </div>
     `;
