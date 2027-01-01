@@ -49,6 +49,7 @@ function parseArgs(argv) {
     chromeArgs: [],
     quiet: false,
     seed: 1,
+    control: 'ai_vs_ai',
   };
   const need = (i) => {
     if (i + 1 >= argv.length) throw new Error(`missing value for ${argv[i]}`);
@@ -78,6 +79,7 @@ function parseArgs(argv) {
       case '--extra': opts.extra = need(i); i++; break;
       case '--timeout': opts.timeout = Number(need(i)); i++; break;
       case '--seed': opts.seed = Number(need(i)); i++; break;
+      case '--control': opts.control = need(i); i++; break;
       case '--chrome-arg': opts.chromeArgs.push(need(i)); i++; break;
       case '--headful': opts.headful = true; break;
       case '--no-sandbox': opts.noSandbox = true; break;
@@ -111,6 +113,7 @@ const USAGE = `usage: node tools/motion/run-headless.mjs --chrome <path> --url <
   --json PATH          write the full JSON report
   --extra "a=1&b"      extra URL query parameters
   --timeout S          wall-clock limit per run (default 900)
+  --control MODE       controlMode for the match (default ai_vs_ai; hybrid/mouse with --extra bot to let the test bot play)
   --seed N             seed for a deterministic Math.random in the page (default 1; 0 = the browser's own)
   --no-sandbox, --headful, --chrome-arg ARG, --quiet`;
 
@@ -351,7 +354,7 @@ async function runOnce(label, url, opts) {
     const difficulty = JSON.stringify(opts.difficulty);
     await evaluate(`(() => {
       const I = window.__island;
-      I.game.startMatch({ discipline: ${discipline}, controlMode: 'ai_vs_ai', soundEnabled: false,
+      I.game.startMatch({ discipline: ${discipline}, controlMode: ${JSON.stringify(opts.control)}, soundEnabled: false,
         pointsToWin: 21, setsToWin: 2, difficulty: ${difficulty} });
       if (I.stats) I.stats.reset();
       I.motion.clear();

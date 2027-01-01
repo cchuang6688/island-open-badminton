@@ -49,6 +49,17 @@ export class InputManager {
   public mouseAimWorld = new THREE.Vector3(0, 0, -4.4);
   public mouseCourtRaw = new THREE.Vector3(0, 0, 3.0);
   public hasPointerMoved = false;
+  /**
+   * Clock for shot-buffer freshness, in seconds. The game points it at its simulation time (online Phase 0)
+   * so a buffered press expires after 0.22 s of game time, not wall time.
+   */
+  public clock: () => number = () => performance.now() * 0.001;
+  /**
+   * +1 when the local player stands on the near half (default), -1 on the far half. Pointer positions on the
+   * court are reported in the player's own frame (own half +z, opponent -z); the game maps them back to world.
+   * Keys and the joystick are screen-relative, which is already the player's frame.
+   */
+  public frameSign: 1 | -1 = 1;
 
   // Input buffer (~0.20s) for ultra-responsive badminton timing!
   public pendingShot: QueuedShotCommand | null = null;
@@ -255,7 +266,7 @@ export class InputManager {
 
   /** Queue a shot exactly like a click/key would, tagged as a touch press */
   public pressTouchShot(id: TouchButtonId): void {
-    const now = performance.now() * 0.001;
+    const now = this.clock();
     const shotType: QueuedShotCommand['shotType'] =
       id === 'hit' ? 'auto_attack' : id === 'lob' ? 'auto_lob' : id === 'drop' ? 'drop' : 'smash';
     const cmd: QueuedShotCommand = {
@@ -311,7 +322,7 @@ export class InputManager {
 
     if (e.repeat) return;
 
-    const now = performance.now() * 0.001;
+    const now = this.clock();
     switch (code) {
       case 'KeyJ':
         this.pendingShot = { shotType: 'clear', wantsJumpSmash: false, timestamp: now };
@@ -374,6 +385,10 @@ export class InputManager {
     this.raycaster.setFromCamera(this.mouseNdc, this.camera);
     if (this.raycaster.ray.intersectPlane(this.courtPlane, this.hitVec)) {
       this.hasPointerMoved = true;
+      if (this.frameSign < 0) {
+        this.hitVec.x = -this.hitVec.x;
+        this.hitVec.z = -this.hitVec.z;
+      }
       this.mouseCourtRaw.copy(this.hitVec);
 
       // Map cursor position onto opponent half (-Z) cleanly for aiming
@@ -402,7 +417,7 @@ export class InputManager {
       return;
     }
     this.handlePointerMove(e);
-    const now = performance.now() * 0.001;
+    const now = this.clock();
 
     if (e.button === 0) {
       // Left Click -> Attack / Clear / Smash (with Space/Shift = Jump Smash!)
@@ -450,7 +465,7 @@ export class InputManager {
   /** Consume buffered shot if still fresh (within 0.22s window) */
   public peekFreshShot(): QueuedShotCommand | null {
     if (!this.pendingShot) return null;
-    const now = performance.now() * 0.001;
+    const now = this.clock();
     if (now - this.pendingShot.timestamp > 0.22) {
       this.pendingShot = null;
       return null;

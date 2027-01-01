@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { simRandom } from '../engine/Rng';
 import { Difficulty, HitQuality, ShotType, TeamSide } from '../types';
 import { COURT } from '../engine/CourtConstants';
 import { ShuttlePhysics } from '../engine/ShuttlePhysics';
@@ -168,7 +169,7 @@ export class BadmintonAI {
     const rhythmScale = shotType === 'drive' || shotType === 'smash' ? 0.75 : 1.0;
     const readTime = DIFFICULTY_PROFILES[difficulty].reactionDelay * rhythmScale;
     for (const id of playerIds) {
-      this.reactionTimers.set(id, 0.15 + readTime * (0.72 + Math.random() * 0.45));
+      this.reactionTimers.set(id, 0.15 + readTime * (0.72 + simRandom() * 0.45));
     }
   }
 
@@ -435,13 +436,13 @@ export class BadmintonAI {
         if (roll && roll.seq === this.lastShotSeq) {
           wantsDive = roll.dive;
         } else if (!this.canReachNormally(actor, shuttle, moveLimits)) {
-          wantsDive = Math.random() < profile.diveChancePerBall;
+          wantsDive = simRandom() < profile.diveChancePerBall;
           this.diveRolls.set(actor.id, { seq: this.lastShotSeq, dive: wantsDive });
         }
       }
     } else {
       // Round 1: rolled every frame the window is open (~30% of strokes ended up as dives)
-      wantsDive = diveWindow && Math.random() < profile.diveChance * 0.42;
+      wantsDive = diveWindow && simRandom() < profile.diveChance * 0.42;
     }
 
     // Authentic Rhythm Timing Gate:
@@ -659,11 +660,11 @@ export class BadmintonAI {
 
     // Choose open side laterally (or sharp cross-court corner!)
     const openSideX =
-      Math.random() < profile.tacticalSmartness
+      simRandom() < profile.tacticalSmartness
         ? oppAvgX >= 0
-          ? -halfW * (0.58 + Math.random() * 0.36)
-          : halfW * (0.58 + Math.random() * 0.36)
-        : (Math.random() * 2 - 1) * halfW * 0.78;
+          ? -halfW * (0.58 + simRandom() * 0.36)
+          : halfW * (0.58 + simRandom() * 0.36)
+        : (simRandom() * 2 - 1) * halfW * 0.78;
 
     let shotType: ShotType = 'clear';
     let aimZ = oppSignZ * 5.75;
@@ -671,31 +672,31 @@ export class BadmintonAI {
 
     if (isDive || shuttleY < 0.78) {
       // Phase: Desperate low defensive save -> high breathing lift to reset or tight spinning net counter
-      if (myAbsZ < 2.95 && Math.random() < 0.42) {
+      if (myAbsZ < 2.95 && simRandom() < 0.42) {
         shotType = 'net';
-        aimZ = oppSignZ * (0.68 + Math.random() * 0.62);
+        aimZ = oppSignZ * (0.68 + simRandom() * 0.62);
       } else {
         shotType = 'lift';
-        aimZ = oppSignZ * (5.55 + Math.random() * 0.90);
+        aimZ = oppSignZ * (5.55 + simRandom() * 0.90);
       }
     } else if (myAbsZ < 2.98 && shuttleY < 1.82) {
       // Phase: Front-Court Net Duel (細膩網前搓放勾對角 2-3 拍後被迫起高球挑底線!)
-      const r = Math.random();
+      const r = simRandom();
       const continueNetChance = this.netStreak < 2 ? 0.60 : this.netStreak < 3 ? 0.32 : 0.12;
       if (r < continueNetChance) {
         shotType = 'net';
-        aimZ = oppSignZ * (0.58 + Math.random() * 0.72);
+        aimZ = oppSignZ * (0.58 + simRandom() * 0.72);
       } else if (r < continueNetChance + 0.30 || oppAvgZ < 2.8) {
         // High defensive lift to push opponent back into rear-court overhead coil!
         shotType = 'lift';
-        aimZ = oppSignZ * (5.65 + Math.random() * 0.80);
+        aimZ = oppSignZ * (5.65 + simRandom() * 0.80);
       } else {
         shotType = 'drive';
-        aimZ = oppSignZ * (4.35 + Math.random() * 1.05);
+        aimZ = oppSignZ * (4.35 + simRandom() * 1.05);
       }
     } else if (shuttleY >= 1.82 && myAbsZ < 5.35) {
       // Prime overhead height! Flow naturally from Construct (clear/drop) -> Attack Climax (jump smash)!
-      const roll = Math.random();
+      const roll = simRandom();
       const climaxSmashBoost = oppDisplacement > 1.45 ? 0.20 : 0;
       const effectiveSmashChance = isConstructPhase
         ? profile.smashChance * 0.38
@@ -704,20 +705,20 @@ export class BadmintonAI {
       if (roll < effectiveSmashChance && actor.stamina > 20) {
         shotType = 'smash';
         isJumpSmash =
-          shuttleY >= 2.02 && actor.stamina > 34 && Math.random() < (oppDisplacement > 1.3 ? 0.62 : 0.42);
-        aimZ = oppSignZ * (2.55 + Math.random() * 2.05);
+          shuttleY >= 2.02 && actor.stamina > 34 && simRandom() < (oppDisplacement > 1.3 ? 0.62 : 0.42);
+        aimZ = oppSignZ * (2.55 + simRandom() * 2.05);
       } else if (roll < effectiveSmashChance + 0.36 || oppAvgZ > 4.25) {
         // Sharp sliced drop to break tempo and drag opponent into a deep front-court lunge!
         shotType = 'drop';
-        aimZ = oppSignZ * (1.10 + Math.random() * 1.05);
+        aimZ = oppSignZ * (1.10 + simRandom() * 1.05);
       } else {
         // Deep high clear to create authentic aerodynamic hang-time breathing beat!
         shotType = 'clear';
-        aimZ = oppSignZ * (5.75 + Math.random() * 0.70);
+        aimZ = oppSignZ * (5.75 + simRandom() * 0.70);
       }
     } else {
       // Mid/back court neutral rally: Flat Drive bursts vs High Clear / Drop rhythm!
-      const roll = Math.random();
+      const roll = simRandom();
       const driveProb =
         shuttle.lastShotType === 'drive' && this.driveStreak < 3
           ? 0.64
@@ -726,13 +727,13 @@ export class BadmintonAI {
             : 0.22;
       if (roll < driveProb) {
         shotType = 'drive';
-        aimZ = oppSignZ * (3.9 + Math.random() * 1.35);
+        aimZ = oppSignZ * (3.9 + simRandom() * 1.35);
       } else if (roll < driveProb + 0.34) {
         shotType = 'drop';
-        aimZ = oppSignZ * (1.25 + Math.random() * 1.05);
+        aimZ = oppSignZ * (1.25 + simRandom() * 1.05);
       } else {
         shotType = 'clear';
-        aimZ = oppSignZ * (5.70 + Math.random() * 0.75);
+        aimZ = oppSignZ * (5.70 + simRandom() * 0.75);
       }
     }
 
@@ -740,12 +741,12 @@ export class BadmintonAI {
     const fatigueErr = actor.stamina < 30 ? 0.34 : 0;
     const err = profile.aimError + fatigueErr;
     const finalAimX = THREE.MathUtils.clamp(
-      openSideX + (Math.random() - 0.5) * err,
+      openSideX + (simRandom() - 0.5) * err,
       -halfW - 0.14,
       halfW + 0.14
     );
     const finalAimZ = oppSignZ * THREE.MathUtils.clamp(
-      Math.abs(aimZ) + (Math.random() - 0.5) * err * 0.8,
+      Math.abs(aimZ) + (simRandom() - 0.5) * err * 0.8,
       0.55,
       COURT.HALF_LENGTH - 0.16
     );

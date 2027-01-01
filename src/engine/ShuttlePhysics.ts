@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { simRandom } from './Rng';
 import { HitQuality, PredictionSample, RacketFaceContact, ShotType, ShuttlePrediction, TeamSide } from '../types';
 import { COURT, getNetHeightAtX } from './CourtConstants';
 import { isSpeedFirstShot } from './RealismProfile';
@@ -457,7 +458,7 @@ export function solveShotWithRacketFace(params: {
           quality,
           courtHalfWidth: params.courtHalfWidth ?? COURT.HALF_DOUBLES_WIDTH,
           riskyNet:
-            Boolean(params.allowRiskyNetCord) && shotType === 'drop' && Math.random() < 0.085,
+            Boolean(params.allowRiskyNetCord) && shotType === 'drop' && simRandom() < 0.085,
         })
       : null;
 
@@ -485,7 +486,7 @@ export function solveShotWithRacketFace(params: {
     bestSpeed = speedFirst.speed;
     chosenAngle = speedFirst.elevDeg;
   } else {
-    if (params.allowRiskyNetCord && (shotType === 'net' || shotType === 'drop') && Math.random() < 0.085) {
+    if (params.allowRiskyNetCord && (shotType === 'net' || shotType === 'drop') && simRandom() < 0.085) {
       chosenAngle -= 2.3;
     }
     if (quality === 'perfect' && shotType === 'smash') {
