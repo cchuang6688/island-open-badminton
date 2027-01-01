@@ -320,6 +320,8 @@ export class BadmintonGame {
   public netHooks: HostNetHooks | null = null;
   /** Online: highlight replays and pause are off (they would stop the host's clock) */
   public onlineMode: 'offline' | 'host' | 'guest' = 'offline';
+  /** Set by the online session: the player asked to leave (menu button) */
+  public onlineLeaveHandler: (() => void) | null = null;
   private guestView: GuestNetView | null = null;
   private guestRenderMs = 0;
   private guestShuttleTarget = 0;
@@ -557,6 +559,7 @@ export class BadmintonGame {
 
   /** Leave online play (either role) and go back to the title menu */
   public leaveOnline(): void {
+    this.onlineLeaveHandler = null;
     this.onlineMode = 'offline';
     this.guestView = null;
     this.netHooks = null;
@@ -569,6 +572,13 @@ export class BadmintonGame {
   }
 
   public returnToMenu(): void {
+    // Online: leaving the match ends the session (the session calls leaveOnline, which comes back here)
+    if (this.onlineMode !== 'offline' && this.onlineLeaveHandler) {
+      const h = this.onlineLeaveHandler;
+      this.onlineLeaveHandler = null;
+      h();
+      return;
+    }
     this.isPaused = false;
     this.replay.resetRally();
     this.replayPendingDelay = 0;

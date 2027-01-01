@@ -388,6 +388,11 @@ export class GameUI {
       this.elSndBtn?.blur();
     });
     this.hudRoot.querySelector('#hud-menu-btn')?.addEventListener('click', () => {
+      // Online play cannot pause (it would stop the host's clock): the button offers to leave instead
+      if (this.game.onlineMode !== 'offline') {
+        if (window.confirm('離開連線對戰？')) this.game.returnToMenu();
+        return;
+      }
       this.game.isPaused = !this.game.isPaused;
       this.render({
         ...this.getCurrentStateFallback(),

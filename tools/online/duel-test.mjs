@@ -127,6 +127,13 @@ try {
     const { data } = await guest.cdp.send('Page.captureScreenshot', { format: 'png' }, guest.sessionId);
     writeFileSync(args.shot, Buffer.from(data, 'base64'));
   }
+  // Leaving: the guest goes back to the menu; both sides should end the session and return to the title menu
+  await guest.evaluate('window.__online.game.returnToMenu()');
+  await sleep(3000);
+  out.afterLeave = {
+    host: await host.evaluate(`(() => ({ mode: window.__online.game.onlineMode, phase: window.__online.game.getPhase(), session: !!window.__online.lobby.host }))()`),
+    guest: await guest.evaluate(`(() => ({ mode: window.__online.game.onlineMode, phase: window.__online.game.getPhase(), session: !!window.__online.lobby.guest }))()`),
+  };
   if (args.json) writeFileSync(args.json, JSON.stringify(out, null, 2));
   console.log(JSON.stringify(out, null, 2));
 } finally {

@@ -22,6 +22,8 @@ const ERROR_TEXT: Record<string, string> = {
   channel_closed: '對方已離線。',
   peer_closed: '對方已離線。',
   ice_disconnected: '網路中斷，連線已結束。',
+  local_leave: '你已離開連線對戰。',
+  local_close: '對方已離開連線對戰。',
 };
 
 function explain(reason: string | undefined): string {

@@ -208,6 +208,7 @@ export class HostSession {
     }
     this.status = { ...this.status, state: 'playing' };
     this.onStatus?.(this.status);
+    g.onlineLeaveHandler = () => this.close('local_leave');
     const cfg = g.config.controlMode === 'ai_vs_ai' ? { controlMode: 'hybrid' as const } : {};
     g.startMatch(cfg);
   }
@@ -365,6 +366,7 @@ export class GuestSession implements GuestNetView {
     this.status = { ...this.status, state: 'playing' };
     this.onStatus?.(this.status);
     this.game.startGuestMatch(msg.cfg, msg.guestTeam, this);
+    this.game.onlineLeaveHandler = () => this.close('local_leave');
   }
 
   private onSnap(msg: SnapMsg): void {
