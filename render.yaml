@@ -1,0 +1,18 @@
+# Render Blueprint: the online-play signalling server as its own web service (the game stays on Cloud Run).
+# Only signal/ is used; it has no dependencies. Free instances sleep after 15 minutes without traffic and take
+# about a minute to wake; the game's lobby wakes it (GET /healthz) and waits.
+services:
+  - type: web
+    name: island-open-signal
+    runtime: node
+    rootDir: signal
+    buildCommand: "true"
+    startCommand: node server.mjs
+    plan: free
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      - key: ALLOWED_ORIGINS
+        value: https://island-open-badminton-15336101658.asia-east1.run.app,localhost
+      - key: NODE_VERSION
+        value: "22"

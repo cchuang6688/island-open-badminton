@@ -1,0 +1,9 @@
+{
+  "name": "island-open-signal",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Signalling server (matchmaking + WebRTC signalling) for ISLAND OPEN online play. No dependencies.",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": { "start": "node server.mjs" }
+}

@@ -34,8 +34,21 @@ async function freePort() {
 }
 
 const port = await freePort();
+// --split 1: the game server without signalling + the standalone signal/server.mjs on another port (cross-origin),
+// found by the page through /island-config.json (the Cloud Run + Render layout)
+let signalProc = null;
+let signalUrlEnv = {};
+if (args.split) {
+  const sport = await freePort();
+  signalProc = spawn(process.execPath, [join(root, 'signal', 'server.mjs')], {
+    env: { ...process.env, PORT: String(sport), WS_QUIET: '1', ALLOWED_ORIGINS: 'localhost' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await new Promise((res) => signalProc.stdout.on('data', (d) => /listening/.test(String(d)) && res()));
+  signalUrlEnv = { SIGNAL: 'off', SIGNAL_URL: `http://127.0.0.1:${sport}` };
+}
 const server = spawn(process.execPath, [join(root, 'server.mjs')], {
-  env: { ...process.env, PORT: String(port), WS_QUIET: '1' },
+  env: { ...process.env, PORT: String(port), WS_QUIET: '1', ...signalUrlEnv },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 await new Promise((res) => server.stdout.on('data', (d) => /listening/.test(String(d)) && res()));
@@ -46,6 +59,7 @@ const chromes = [];
 const cleanup = () => {
   for (const c of chromes) c.kill();
   server.kill();
+  signalProc?.kill();
 };
 process.on('exit', cleanup);
 
@@ -57,7 +71,7 @@ async function page(url) {
   return openPage(cdp, url);
 }
 
-const out = { netsim: netsim || '0,0,0', seconds, mode };
+const out = { netsim: netsim || '0,0,0', seconds, mode, split: !!args.split };
 try {
   const host = await page(`${base}?host&stats&bot=11&${common}`);
   let room = null;

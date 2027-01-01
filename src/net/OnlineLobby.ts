@@ -23,6 +23,7 @@ const ERROR_TEXT: Record<string, string> = {
   peer_closed: '對方已離線。',
   ice_disconnected: '網路中斷，連線已結束。',
   local_leave: '你已離開連線對戰。',
+  signal_unreachable: '連不上配對伺服器，請稍後再試。',
   local_close: '對方已離開連線對戰。',
 };
 
@@ -90,9 +91,58 @@ export class OnlineLobby {
     this.statusEl.textContent = text;
   }
 
-  private newSignal(): SignalClient {
-    const url = this.params.get('signal') || undefined;
-    return new SignalClient(url ? { url } : {});
+  /**
+   * Where the signalling server is: ?signal= > the game server's /island-config.json (SIGNAL_URL on Cloud Run)
+   * > build-time VITE_SIGNAL_URL > same origin /ws. Accepts https://host or wss://host/ws forms.
+   */
+  private async resolveSignalUrl(): Promise<string | undefined> {
+    let url: string | null | undefined = this.params.get('signal');
+    if (!url && location.protocol.startsWith('http')) {
+      try {
+        const r = await fetch('/island-config.json', { cache: 'no-store' });
+        if (r.ok) url = ((await r.json()) as { signalUrl?: string | null }).signalUrl ?? null;
+      } catch {
+        /* no config: same origin */
+      }
+    }
+    if (!url) url = (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_SIGNAL_URL;
+    if (!url) return undefined;
+    let u = url.trim().replace(/\/$/, '');
+    u = u.replace(/^http(s?):\/\//, 'ws$1://');
+    if (!/\/ws$/.test(u)) u += '/ws';
+    return u;
+  }
+
+  /**
+   * Connect to the signalling server. A free Render instance sleeps after 15 minutes idle and takes about a
+   * minute to wake, so wake it over HTTP first and keep retrying for up to ~100 s, showing the wait.
+   */
+  private async connectSignal(): Promise<SignalClient> {
+    const url = await this.resolveSignalUrl();
+    if (url) {
+      const httpBase = url.replace(/^ws(s?):\/\//, 'http$1://').replace(/\/ws$/, '');
+      fetch(`${httpBase}/healthz`, { cache: 'no-store' }).catch(() => undefined);
+    }
+    const t0 = performance.now();
+    const ticker = setInterval(() => {
+      const waited = Math.round((performance.now() - t0) / 1000);
+      if (waited >= 3) this.setStatus(`喚醒配對伺服器中…已等 ${waited} 秒（閒置一段時間後第一次連線約需 1 分鐘）`);
+    }, 1000);
+    try {
+      for (;;) {
+        const sig = new SignalClient({ ...(url ? { url } : {}), requestTimeoutMs: 15000 });
+        try {
+          await sig.connect();
+          return sig;
+        } catch {
+          sig.close();
+        }
+        if (performance.now() - t0 > 100000) throw new Error('signal_unreachable');
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    } finally {
+      clearInterval(ticker);
+    }
   }
 
   private wrap(t: Transport): Transport {
@@ -105,8 +155,7 @@ export class OnlineLobby {
     this.busy = true;
     try {
       this.setStatus('連線到配對伺服器…');
-      const sig = (this.signal = this.newSignal());
-      await sig.connect();
+      const sig = (this.signal = await this.connectSignal());
       const room = await sig.createRoom();
       (window as unknown as { __onlineRoom?: string }).__onlineRoom = room;
       this.setStatus(`房號 ${room}，把它給對手。等待對方加入…`);
@@ -132,8 +181,7 @@ export class OnlineLobby {
     this.busy = true;
     try {
       this.setStatus('連線到配對伺服器…');
-      const sig = (this.signal = this.newSignal());
-      await sig.connect();
+      const sig = (this.signal = await this.connectSignal());
       await sig.joinRoom(code.toUpperCase());
       this.setStatus('已加入房間，建立直連中…');
       const rtc = await connectRtc({ signal: sig, role: 'guest', config: getRtcConfig(this.params) });
@@ -148,7 +196,14 @@ export class OnlineLobby {
   }
 
   private fail(e: unknown): void {
-    const reason = e instanceof SignalError ? e.code : e instanceof RtcConnectError ? e.reason : 'closed';
+    const reason =
+      e instanceof SignalError
+        ? e.code
+        : e instanceof RtcConnectError
+          ? e.reason
+          : e instanceof Error && e.message === 'signal_unreachable'
+            ? 'signal_unreachable'
+            : 'closed';
     this.setStatus(explain(reason));
     console.warn('[online]', e);
     this.signal?.close();

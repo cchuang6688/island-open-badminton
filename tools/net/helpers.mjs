@@ -19,9 +19,9 @@ export function freePort() {
 }
 
 /** Starts server.mjs in a child process; resolves with { port, url, wsUrl, stop(), output() }. */
-export async function startServer(env = {}) {
+export async function startServer(env = {}, script = 'server.mjs') {
   const port = await freePort();
-  const proc = spawn(process.execPath, [path.join(ROOT, 'server.mjs')], {
+  const proc = spawn(process.execPath, [path.join(ROOT, script)], {
     env: { ...process.env, PORT: String(port), ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
