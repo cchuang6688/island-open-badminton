@@ -177,6 +177,8 @@ export interface HostNetHooks {
     dive: boolean;
     hitterId: string;
     serve: boolean;
+    /** Phase 4: the launch happened this long ago in sim time (rewound late guest hit) */
+    lateBy: number;
   }): void;
   onServeReset?(pos: THREE.Vector3, team: TeamSide): void;
   onPoint?(info: PointEndInfo, score: ScoreSnapshot): void;
@@ -326,6 +328,19 @@ export class BadmintonGame {
   private guestRenderMs = 0;
   private guestShuttleTarget = 0;
   private guestLaunchH = 0;
+  /** Phase 4: last launch (re-simulated to rewind late guest hits) and its sim time */
+  private lastLaunch: {
+    origin: THREE.Vector3;
+    vel: THREE.Vector3;
+    team: TeamSide;
+    shotType: ShotType;
+    slice: number;
+    tumbling: boolean;
+  } | null = null;
+  private launchSimTime = 0;
+  private launchLateBy = 0;
+  /** Phase 4 counters for the host (remote presses with a chosen contact) */
+  public netHitStats = { chosenFuture: 0, rewound: 0, fallback: 0, lateMsSum: 0 };
 
   /** Touch controls: estimated contact of the human's upcoming stroke + SET-mode / aim state */
   private touchCtx = {
@@ -1015,6 +1030,7 @@ export class BadmintonGame {
 
     server.triggerSwing('serve', false, false, origin.y, faceContact, origin);
     this.shuttlePhysics.launch(origin, vel, server.team, 'serve', faceContact.sliceFactor, isShortLowServe);
+    this.noteLaunch(origin, vel, server.team, 'serve', faceContact.sliceFactor, isShortLowServe);
     this.netHooks?.onLaunch?.({
       origin,
       vel,
@@ -1030,6 +1046,7 @@ export class BadmintonGame {
       dive: false,
       hitterId: server.id,
       serve: true,
+      lateBy: 0,
     });
     this.shuttleVisuals.spawnHitShockwave(origin, vel, 'serve', 'good', true, faceContact.faceNormal);
     this.audio.playHit('serve', 'good', false);
@@ -1155,6 +1172,7 @@ export class BadmintonGame {
 
     const isTumblingNet = faceContact.isUnderhand && (shotType === 'net' || shotType === 'drop');
     this.shuttlePhysics.launch(origin, vel, actor.team, shotType, faceContact.sliceFactor, isTumblingNet);
+    this.noteLaunch(origin, vel, actor.team, shotType, faceContact.sliceFactor, isTumblingNet);
     this.netHooks?.onLaunch?.({
       origin,
       vel,
@@ -1170,6 +1188,7 @@ export class BadmintonGame {
       dive: isDive,
       hitterId: actor.id,
       serve: false,
+      lateBy: this.launchLateBy,
     });
     if (this.phase !== 'menu' && !this.stats) {
       if (isBlackFlash) this.replay.markHighlight('black_flash', origin, actor.id);
@@ -2225,8 +2244,123 @@ export class BadmintonGame {
     }
   }
 
+  private noteLaunch(origin: THREE.Vector3, vel: THREE.Vector3, team: TeamSide, shotType: ShotType, slice: number, tumbling: boolean): void {
+    this.lastLaunch = { origin: origin.clone(), vel: vel.clone(), team, shotType, slice, tumbling };
+    this.launchSimTime = this.elapsed - this.launchLateBy;
+  }
+
+  /** Shuttle position on the current flight at a whole number of 1/60 s steps after launch (host grid) */
+  private simulateLaunchSteps(steps: number): THREE.Vector3 | null {
+    const L = this.lastLaunch;
+    if (!L) return null;
+    const tmp = new ShuttlePhysics();
+    tmp.launch(L.origin, L.vel, L.team, L.shotType, L.slice, L.tumbling);
+    for (let i = 0; i < steps; i++) {
+      const res = tmp.step(1 / 60);
+      if (res.hitFloor || !tmp.active) return null;
+    }
+    return tmp.pos.clone();
+  }
+
+  /**
+   * Phase 4: a remote press that carries the contact the guest chose on what it saw.
+   * 'ok' = scheduled or hit, 'fallback' = use the normal auto-timing.
+   */
+  private scheduleRemoteContact(actor: ProceduralCharacter, queued: QueuedShotCommand, ctrl: PlayerController): 'ok' | 'fallback' {
+    const sp = this.shuttlePhysics;
+    const pred = sp.prediction;
+    const ct = queued.contactT;
+    if (ct === undefined || queued.launchH === undefined || !pred || pred.willHitNet || !sp.active) return 'fallback';
+    // The press must refer to the flight in the air now
+    if (Math.abs(queued.launchH - this.launchSimTime * 1000) > 2) return 'fallback';
+    const s = this.sideSign(actor.team);
+    const now = sp.flightTime;
+    if (ct >= now + 0.004) {
+      const smp = pred.samples.length
+        ? pred.samples.reduce((a, b) => (Math.abs(b.t - ct) < Math.abs(a.t - ct) ? b : a))
+        : null;
+      if (!smp || s * smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) return 'fallback';
+      const ahead = Math.min(0.3, ct - now);
+      const px = actor.pos.x + actor.vel.x * ahead * 0.6;
+      const pz = actor.pos.z + actor.vel.z * ahead * 0.6;
+      if (Math.hypot(smp.x - px, smp.z - pz) > 1.55) return 'fallback';
+      this.scheduleHumanSwing(actor, queued, ctrl, ct, smp);
+      this.netHitStats.chosenFuture++;
+      return 'ok';
+    }
+    // Late: rewind only the shuttle (its flight is deterministic) to the chosen contact, hit, fast-forward
+    const late = now - ct;
+    if (late > 0.15) return 'fallback';
+    const k = Math.max(1, Math.round(late * 60));
+    const stepsNow = Math.round(now * 60);
+    const at = this.simulateLaunchSteps(stepsNow - k);
+    if (!at) return 'fallback';
+    if (Math.hypot(at.x - actor.pos.x, at.z - actor.pos.z) > 1.62 || at.y < 0.18 || at.y > 3.0 || s * at.z < -0.15) {
+      return 'fallback';
+    }
+    sp.pos.copy(at);
+    const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, at.y, ctrl);
+    const aim = this.computeHumanAimTarget(actor, resolved.shotType, ctrl.getMoveVector(), ctrl.getAim());
+    this.launchLateBy = k / 60;
+    try {
+      this.executeShot({
+        actor,
+        shotType: resolved.shotType,
+        targetX: aim.x,
+        targetZ: aim.z,
+        isJumpSmash: resolved.isJumpSmash,
+        isDive: false,
+        timingGrade: queued.timingGrade,
+      });
+    } finally {
+      this.launchLateBy = 0;
+    }
+    for (let i = 0; i < k && sp.active; i++) {
+      const res = sp.step(1 / 60);
+      if (res.hitFloor && res.floorPos) {
+        this.handlePointEnd(res.floorPos.x, res.floorPos.z);
+        break;
+      }
+    }
+    this.netHitStats.rewound++;
+    this.netHitStats.lateMsSum += (k / 60) * 1000;
+    return 'ok';
+  }
+
+  /** Online guest: the contact this press would take on the flight on screen (what the host will use) */
+  public guestPickContact(q: QueuedShotCommand): void {
+    if (this.onlineMode !== 'guest') return;
+    const actor = this.localPlayers()[this.controlledNearIndex];
+    const sp = this.shuttlePhysics;
+    const pred = sp.prediction;
+    if (!actor || !sp.active || sp.lastHitterTeam === actor.team || !pred || pred.willHitNet) return;
+    const s = this.sideSign(actor.team);
+    const now = sp.flightTime;
+    let best: { t: number } | null = null;
+    let bestScore = Infinity;
+    for (const smp of pred.samples) {
+      if (smp.t < now + 0.02 || smp.t > now + 0.45) continue;
+      if (s * smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) continue;
+      const dist = Math.hypot(smp.x - actor.pos.x, smp.z - actor.pos.z);
+      if (dist > 1.45) continue;
+      const score = dist + (smp.t - now) * 0.4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = smp;
+      }
+    }
+    if (!best) return;
+    q.contactT = Math.round(best.t * 10000) / 10000;
+    q.launchH = this.guestLaunchH;
+  }
+
   /** Pick the contact sample for a buffered human shot and schedule the swing onto it */
   private scheduleHumanShot(actor: ProceduralCharacter, queued: QueuedShotCommand, ctrl: PlayerController): boolean {
+    if (queued.contactT !== undefined && ctrl.kind === 'remote') {
+      const r = this.scheduleRemoteContact(actor, queued, ctrl);
+      if (r === 'ok') return true;
+      this.netHitStats.fallback++;
+    }
     const s = this.sideSign(actor.team);
     const pred = this.shuttlePhysics.prediction;
     if (!pred || pred.willHitNet) return false;
@@ -2248,6 +2382,18 @@ export class BadmintonGame {
       }
     }
     if (!best) return false;
+    this.scheduleHumanSwing(actor, queued, ctrl, best.t, best);
+    return true;
+  }
+
+  private scheduleHumanSwing(
+    actor: ProceduralCharacter,
+    queued: QueuedShotCommand,
+    ctrl: PlayerController,
+    contactT: number,
+    best: { x: number; y: number; z: number }
+  ): void {
+    const s = this.sideSign(actor.team);
     const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, best.y, ctrl);
     const isUnderhand =
       resolved.shotType === 'net' ||
@@ -2257,7 +2403,7 @@ export class BadmintonGame {
     const relX = s * (best.x - actor.pos.x);
     this.scheduledHits.set(actor.id, {
       seq: this.shotSequence,
-      contactT: best.t,
+      contactT,
       shotType: resolved.shotType,
       aimX: 0,
       aimZ: 0,
@@ -2268,7 +2414,6 @@ export class BadmintonGame {
       humanAim: true,
       timingGrade: queued.timingGrade,
     });
-    return true;
   }
 
   /** M1: racket face the scheduled shot will most likely use (deterministic: no risky net-cord roll) */

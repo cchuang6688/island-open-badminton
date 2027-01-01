@@ -54,6 +54,9 @@ export interface ShotMsg {
   j: 0 | 1;
   g: TouchTimingGrade | null;
   src: 'keyboard' | 'mouse' | 'touch' | null;
+  /** Phase 4: contact the guest chose (flight clock, s) and that flight's launch time (host ms) */
+  ct?: number;
+  lh?: number;
 }
 export interface SplitMsg {
   t: 'split';

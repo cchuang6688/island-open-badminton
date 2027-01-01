@@ -165,6 +165,8 @@ export class HostSession {
       wantsJumpSmash: m.j === 1,
       timingGrade: m.g,
       source: m.src ?? undefined,
+      contactT: m.ct,
+      launchH: m.lh,
     });
   }
 
@@ -184,7 +186,6 @@ export class HostSession {
         onLaunch: (e) =>
           this.sendEvent({
             k: 'launch',
-            h: this.evTime(),
             o: v3(e.origin),
             v: v3(e.vel),
             team: e.team,
@@ -199,6 +200,7 @@ export class HostSession {
             dv: e.dive ? 1 : 0,
             hitter: e.hitterId,
             serve: e.serve ? 1 : 0,
+            h: Math.round((this.game.getSimTime() - e.lateBy) * 1000 * 10) / 10,
           }),
         onServeReset: (pos, team) => this.sendEvent({ k: 'reset', h: this.evTime(), pos: v3(pos), team }),
         onPoint: (info, score) => this.sendEvent({ k: 'point', h: this.evTime(), info, score }),
@@ -474,6 +476,7 @@ export class GuestSession implements GuestNetView {
     let sendState = false;
     if (q && q !== this.lastShotRef) {
       this.lastShotRef = q;
+      if (!this.noContact) g.guestPickContact(q);
       this.sendInput('reliable');
       sendState = true;
       const shot: ShotMsg = {
@@ -483,6 +486,8 @@ export class GuestSession implements GuestNetView {
         j: q.wantsJumpSmash ? 1 : 0,
         g: q.timingGrade ?? null,
         src: q.source ?? null,
+        ct: q.contactT,
+        lh: q.launchH,
       };
       send(this.transport, 'reliable', shot);
       this.counters.shotsSent++;
@@ -506,6 +511,8 @@ export class GuestSession implements GuestNetView {
   }
 
   private statusTick = 0;
+  /** Test switch (?nocontact): send presses without the chosen contact (Phase 3 behaviour) */
+  noContact = typeof location !== 'undefined' && new URLSearchParams(location.search).has('nocontact');
 
   private sendInput(ch: 'reliable' | 'unreliable'): void {
     const ctrl = this.game.getActiveLocalController();

@@ -12,6 +12,13 @@ export interface QueuedShotCommand {
   /** Set for touch button presses: graded against the timing ring when the press happened */
   timingGrade?: TouchTimingGrade | null;
   source?: 'keyboard' | 'mouse' | 'touch';
+  /**
+   * Online guest (Phase 4): the contact the player chose on the flight it was watching (flight clock, s) and
+   * the host sim time (ms) of that flight's launch. The host swings at that contact, or rewinds the shuttle
+   * to it when the press arrives a little late.
+   */
+  contactT?: number;
+  launchH?: number;
 }
 
 export type TouchButtonId = 'hit' | 'lob' | 'drop' | 'smash';

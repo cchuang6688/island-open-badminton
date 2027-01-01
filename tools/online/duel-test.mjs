@@ -68,7 +68,7 @@ try {
   if (!room) throw new Error('host did not get a room');
   await host.evaluate(`window.__online.game.setDisciplinePreview(${JSON.stringify(mode)})`);
   const t0 = Date.now();
-  const guest = await page(`${base}?join=${room}&bot=12&${common}${args.guestrender ? '&renderevery=1' : ''}`);
+  const guest = await page(`${base}?join=${room}&bot=12${args.botlead ? `&botlead=${args.botlead}` : ''}${args.nocontact ? '&nocontact' : ''}&${common}${args.guestrender ? '&renderevery=1' : ''}`);
   let started = false;
   for (let i = 0; i < 200 && !started; i++) {
     started = await guest.evaluate('!!(window.__online.lobby.guest && window.__online.lobby.guest.isStarted)').catch(() => false);
@@ -98,10 +98,15 @@ try {
     const far = st ? st.shots.filter((s) => s.team === 'far').length : null;
     const near = st ? st.shots.filter((s) => s.team === 'near').length : null;
     return { counters: h.counters, status: h.status, farShots: far, nearShots: near,
+      netHit: window.__online.game.netHitStats,
       rallies: st ? st.rallies.length : null, log: h.shuttleLog };
   })()`);
   const guestInfo = await guest.evaluate(`(() => { const g = window.__online.lobby.guest;
-    return { counters: g.counters, clock: g.clockInfo(), status: g.status, log: g.shuttleLog }; })()`);
+    return { counters: g.counters, clock: g.clockInfo(), status: g.status, log: g.shuttleLog,
+      botAttempts: window.__bot ? window.__bot.attempts : null }; })()`);
+  out.guestAcceptRate = guestInfo.botAttempts ? hostInfo.farShots / guestInfo.botAttempts : null;
+  out.guestBotAttempts = guestInfo.botAttempts;
+  out.netHit = hostInfo.netHit;
   out.host = { counters: hostInfo.counters, farShots: hostInfo.farShots, nearShots: hostInfo.nearShots, rallies: hostInfo.rallies, path: hostInfo.status.path };
   out.guest = { counters: guestInfo.counters, clock: guestInfo.clock, path: guestInfo.status.path };
 

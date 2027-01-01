@@ -97,7 +97,9 @@ if (params.get('side') === 'far') game.setLocalSide('far');
 if (params.has('bot')) {
   const bot = new BotController(() => game.getSimTime(), Number(params.get('bot')) || 7);
   bot.missRate = Math.max(0, Math.min(1, Number(params.get('botmiss') ?? '0') || 0));
+  if (params.has('botlead')) bot.pressLead = Math.max(0.05, Math.min(0.6, Number(params.get('botlead')) || 0.35));
   game.setLocalControllerOverride(bot);
+  (window as unknown as { __bot?: BotController }).__bot = bot;
 }
 
 // Online play (WebRTC, host-authoritative singles): lobby panel on the title menu; ?host / ?join=CODE for tests

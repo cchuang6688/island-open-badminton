@@ -14,6 +14,10 @@ export class BotController extends RemoteController {
 
   /** Chance to let an incoming shuttle go without pressing (so rallies end in tests) */
   public missRate = 0;
+  /** Seconds before the intercept (on what the bot sees) of its first press; a retry follows at 45 % of it */
+  public pressLead = 0.35;
+  /** Rally shots the bot tried to return (not counting deliberate misses) */
+  public attempts = 0;
   private skipThis = false;
 
   constructor(clock: () => number, seed = 7) {
@@ -56,8 +60,9 @@ export class BotController extends RemoteController {
     }
     // First press ~0.35 s before the intercept, one retry closer in (auto-timing picks the contact)
     if (this.skipThis) return;
-    const due = this.pressCount === 0 ? tti < 0.35 : this.pressCount === 1 ? tti < 0.15 : false;
+    const due = this.pressCount === 0 ? tti < this.pressLead : this.pressCount === 1 ? tti < this.pressLead * 0.45 : false;
     if (due) {
+      if (this.pressCount === 0) this.attempts++;
       this.pressCount++;
       const r = this.rng();
       this.pressShot({
