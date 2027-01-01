@@ -177,7 +177,7 @@ export async function openPage(cdp, url, { seed = 0, onConsole } = {}) {
   const nav = await cdp.send('Page.navigate', { url }, sessionId);
   if (nav.errorText) throw new Error(`navigation failed: ${nav.errorText}`);
   for (let i = 0; i < 300 && !loaded; i++) await sleep(100);
-  return { evaluate, errors, sessionId, targetId };
+  return { evaluate, errors, sessionId, targetId, cdp };
 }
 
 export function defaultChromeOpts(chrome) {

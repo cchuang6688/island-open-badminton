@@ -8,6 +8,7 @@ import { getMotionFlags } from './characters/MotionConfig';
 import { startVideoMatch } from './debug/videomatch/VideoMatchMode';
 import { setSimSeed } from './engine/Rng';
 import { BotController } from './game/BotController';
+import { OnlineLobby } from './net/OnlineLobby';
 
 const canvasContainer = document.getElementById('canvas-container')!;
 const hudRoot = document.getElementById('hud-root')!;
@@ -15,8 +16,10 @@ const menuRoot = document.getElementById('menu-root')!;
 
 let ui: GameUI | null = null;
 
+let lobby: OnlineLobby | null = null;
 const game = new BadmintonGame(canvasContainer, (state: GameUIState) => {
   if (ui) ui.render(state);
+  lobby?.update(state);
 });
 
 ui = new GameUI(hudRoot, menuRoot, game);
@@ -86,12 +89,23 @@ if (params.has('stats') || params.has('motionlog')) {
 //  ?cosmetichitstop  hit-stop slows only the camera, never the simulation
 //  ?side=far       play from the far half (camera, aim and keys mirrored) against the AI
 //  ?bot[=seed]     a scripted test player drives the local slot through the human code path
+if (params.has('renderevery')) game.renderEvery = Math.max(0, Math.floor(Number(params.get('renderevery')) || 0));
 if (params.has('simseed')) setSimSeed(Number(params.get('simseed')));
 if (params.has('fixedstep')) game.fixedStep60 = true;
 if (params.has('cosmetichitstop')) game.cosmeticHitStop = true;
 if (params.get('side') === 'far') game.setLocalSide('far');
 if (params.has('bot')) {
-  game.setLocalControllerOverride(new BotController(() => game.getSimTime(), Number(params.get('bot')) || 7));
+  const bot = new BotController(() => game.getSimTime(), Number(params.get('bot')) || 7);
+  bot.missRate = Math.max(0, Math.min(1, Number(params.get('botmiss') ?? '0') || 0));
+  game.setLocalControllerOverride(bot);
+}
+
+// Online play (WebRTC, host-authoritative singles): lobby panel on the title menu; ?host / ?join=CODE for tests
+if (!params.has('videomatch') && !params.has('nolobby')) {
+  lobby = new OnlineLobby(game);
+  const w = window as unknown as { __online?: unknown; __island?: Record<string, unknown> };
+  w.__online = { lobby, game };
+  if (!w.__island) w.__island = { game };
 }
 
 // Video-match mode (?videomatch, key V): line the game camera up with a real match video (src/debug/videomatch)

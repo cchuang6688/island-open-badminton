@@ -12,6 +12,10 @@ export class BotController extends RemoteController {
   private pressCount = 0;
   private serveWait = -1;
 
+  /** Chance to let an incoming shuttle go without pressing (so rallies end in tests) */
+  public missRate = 0;
+  private skipThis = false;
+
   constructor(clock: () => number, seed = 7) {
     super(clock, 'bot');
     let a = seed >>> 0 || 1;
@@ -47,9 +51,11 @@ export class BotController extends RemoteController {
     if (this.pressedSeq !== ctx.shotSequence) {
       this.pressedSeq = ctx.shotSequence;
       this.pressCount = 0;
+      this.skipThis = this.rng() < this.missRate;
       this.pickAim();
     }
     // First press ~0.35 s before the intercept, one retry closer in (auto-timing picks the contact)
+    if (this.skipThis) return;
     const due = this.pressCount === 0 ? tti < 0.35 : this.pressCount === 1 ? tti < 0.15 : false;
     if (due) {
       this.pressCount++;

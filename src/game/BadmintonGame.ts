@@ -54,6 +54,7 @@ import {
 import type { MotionRecorder } from '../debug/MotionRecorder';
 import { StickFigureOverlay, StickMode } from '../debug/StickFigureOverlay';
 import { ControllerAim, HumanControlMode, LocalController, PlayerController } from './PlayerController';
+import type { PlayerReplaySnapshot } from '../characters/ProceduralCharacter';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -156,6 +157,49 @@ export interface BotTickContext {
   shuttle: ShuttlePhysics;
   shotSequence: number;
   isServer: boolean;
+}
+
+/** Online host: the game reports what the guest needs (see net/OnlineSession) */
+export interface HostNetHooks {
+  onMatchStart?(): void;
+  onLaunch?(e: {
+    origin: THREE.Vector3;
+    vel: THREE.Vector3;
+    team: TeamSide;
+    shotType: ShotType;
+    slice: number;
+    tumbling: boolean;
+    quality: HitQuality;
+    underhand: boolean;
+    faceNormal: THREE.Vector3;
+    blackFlash: boolean;
+    jumpSmash: boolean;
+    dive: boolean;
+    hitterId: string;
+    serve: boolean;
+  }): void;
+  onServeReset?(pos: THREE.Vector3, team: TeamSide): void;
+  onPoint?(info: PointEndInfo, score: ScoreSnapshot): void;
+  onBanner?(text: string, accent: GameUIState['lastBannerAccent'], duration: number): void;
+  /** After every simulation step */
+  onStep?(dt: number): void;
+}
+
+/** Online guest: what the game draws each frame comes from here (see net/OnlineSession GuestSession) */
+export interface GuestNetView {
+  /** Host sim time (ms) the guest is showing now */
+  renderTimeMs(): number;
+  /** Apply events whose host time is <= renderTimeMs (called once per frame) */
+  drainEvents(upToMs: number, apply: (e: import('../net/Protocol').GameEvent) => void): void;
+  /** Interpolated pose of a player at renderTimeMs, or null before the first snapshot */
+  pose(id: string): { a: PlayerReplaySnapshot; b: PlayerReplaySnapshot; t: number; stamina: number } | null;
+  /** Shuttle position from the latest snapshot and whether the host has it in flight */
+  shuttle(): { x: number; y: number; z: number; active: boolean } | null;
+  phase(): MatchPhase;
+  score(): ScoreSnapshot | null;
+  lastShot(): GameUIState['lastShotInfo'];
+  /** Called after each guest frame (send input) */
+  afterFrame(dt: number): void;
 }
 
 const SHOT_LABELS: Record<ShotType, string> = {
@@ -269,6 +313,17 @@ export class BadmintonGame {
   /** Controllers that want a tick each step (test bots) */
   private botTickers: Array<{ ctrl: PlayerController & { tick?: (ctx: BotTickContext) => void }; team: TeamSide; slot: 0 | 1 }> = [];
   private frameVec = new THREE.Vector3();
+  /** Test switch (?renderevery=N): draw every Nth frame, 0 = never (headless network tests on software GL) */
+  public renderEvery = 1;
+  private renderCount = 0;
+  /** Online host hooks (null offline) */
+  public netHooks: HostNetHooks | null = null;
+  /** Online: highlight replays and pause are off (they would stop the host's clock) */
+  public onlineMode: 'offline' | 'host' | 'guest' = 'offline';
+  private guestView: GuestNetView | null = null;
+  private guestRenderMs = 0;
+  private guestShuttleTarget = 0;
+  private guestLaunchH = 0;
 
   /** Touch controls: estimated contact of the human's upcoming stroke + SET-mode / aim state */
   private touchCtx = {
@@ -313,7 +368,7 @@ export class BadmintonGame {
       return;
     }
     if (this.phase === 'menu' || this.isPaused) return;
-    if (e.code === 'KeyR' && !this.replay.active && this.replay.canReplay()) {
+    if (e.code === 'KeyR' && this.onlineMode === 'offline' && !this.replay.active && this.replay.canReplay()) {
       e.preventDefault();
       this.triggerManualReplay();
     } else if (this.replay.active && (e.code === 'Space' || e.code === 'Escape')) {
@@ -385,6 +440,7 @@ export class BadmintonGame {
     this.input.onToggleShowcase45 = () => this.setShowcase45(!this.config.showcase45);
     this.input.onToggleAiVsAi = () => this.toggleAiVsAi();
     this.input.onTogglePause = () => {
+      if (this.onlineMode !== 'offline') return;
       if (this.replay.active) {
         this.skipReplay();
         return;
@@ -448,6 +504,8 @@ export class BadmintonGame {
 
   // --- Public UI Controls ---
   public startMatch(partial?: Partial<MatchConfig>): void {
+    // The online guest's match is started by the host (startGuestMatch)
+    if (this.onlineMode === 'guest' && !this.guestStarting) return;
     this.audio.unlock();
     if (partial) {
       const venueChanged = partial.venue && partial.venue !== this.config.venue;
@@ -473,6 +531,41 @@ export class BadmintonGame {
     this.prepareServe(false);
     this.showBanner(`${this.config.discipline} MATCH START`, 'emerald', 1.6);
     this.emitUIState();
+    this.netHooks?.onMatchStart?.();
+  }
+
+  private guestStarting = false;
+
+  /** Online guest: start the match the host started, on the given half, then draw the host's world */
+  public startGuestMatch(cfg: Partial<MatchConfig>, side: TeamSide, view: GuestNetView): void {
+    this.onlineMode = 'guest';
+    this.guestView = view;
+    this.localSide = side;
+    this.rebuildBotTickers();
+    this.cosmeticHitStop = true;
+    this.guestStarting = true;
+    const mode = this.config.controlMode === 'ai_vs_ai' ? this.lastHumanControlMode : this.config.controlMode;
+    try {
+      this.startMatch({ ...cfg, controlMode: mode });
+    } finally {
+      this.guestStarting = false;
+    }
+    this.shuttlePhysics.resetAt(0, 1.0, 0, 'near');
+    this.guestRenderMs = view.renderTimeMs();
+    this.guestShuttleTarget = 0;
+  }
+
+  /** Leave online play (either role) and go back to the title menu */
+  public leaveOnline(): void {
+    this.onlineMode = 'offline';
+    this.guestView = null;
+    this.netHooks = null;
+    this.remoteHuman = null;
+    this.rebuildBotTickers();
+    this.fixedStep60 = false;
+    this.cosmeticHitStop = false;
+    this.localSide = 'near';
+    this.returnToMenu();
   }
 
   public returnToMenu(): void {
@@ -707,6 +800,11 @@ export class BadmintonGame {
     return null;
   }
 
+  /** The controller of this browser's player (a test bot when one is set) */
+  public getActiveLocalController(): PlayerController {
+    return this.localCtrlOverride ?? this.localController;
+  }
+
   /** Simulation clock in seconds (what buffered presses and controllers run on) */
   public getSimTime(): number {
     return this.elapsed;
@@ -715,6 +813,7 @@ export class BadmintonGame {
   /** The half the local player is on ('near' = classic view). Takes effect at once (camera, aim, input). */
   public setLocalSide(side: TeamSide): void {
     this.localSide = side;
+    this.rebuildBotTickers();
     this.applyLocalSideView();
     this.updateSelectionRings();
     this.emitUIState();
@@ -824,6 +923,7 @@ export class BadmintonGame {
       servingTeam === 'near' ? this.nearPlayers[serverSlot] : this.farPlayers[serverSlot];
     const holdPos = serverActor.getRacketHitOrigin(1.08);
     this.shuttlePhysics.resetAt(holdPos.x, holdPos.y, holdPos.z, servingTeam);
+    this.netHooks?.onServeReset?.(holdPos, servingTeam);
     this.netFaultPending = false;
     this.scheduledHits.clear();
     this.pendingServe = null;
@@ -905,6 +1005,22 @@ export class BadmintonGame {
 
     server.triggerSwing('serve', false, false, origin.y, faceContact, origin);
     this.shuttlePhysics.launch(origin, vel, server.team, 'serve', faceContact.sliceFactor, isShortLowServe);
+    this.netHooks?.onLaunch?.({
+      origin,
+      vel,
+      team: server.team,
+      shotType: 'serve',
+      slice: faceContact.sliceFactor,
+      tumbling: isShortLowServe,
+      quality: 'good',
+      underhand: true,
+      faceNormal: faceContact.faceNormal,
+      blackFlash: false,
+      jumpSmash: false,
+      dive: false,
+      hitterId: server.id,
+      serve: true,
+    });
     this.shuttleVisuals.spawnHitShockwave(origin, vel, 'serve', 'good', true, faceContact.faceNormal);
     this.audio.playHit('serve', 'good', false);
 
@@ -1029,6 +1145,22 @@ export class BadmintonGame {
 
     const isTumblingNet = faceContact.isUnderhand && (shotType === 'net' || shotType === 'drop');
     this.shuttlePhysics.launch(origin, vel, actor.team, shotType, faceContact.sliceFactor, isTumblingNet);
+    this.netHooks?.onLaunch?.({
+      origin,
+      vel,
+      team: actor.team,
+      shotType,
+      slice: faceContact.sliceFactor,
+      tumbling: isTumblingNet,
+      quality,
+      underhand: faceContact.isUnderhand,
+      faceNormal: faceContact.faceNormal,
+      blackFlash: isBlackFlash,
+      jumpSmash: isJumpSmash,
+      dive: isDive,
+      hitterId: actor.id,
+      serve: false,
+    });
     if (this.phase !== 'menu' && !this.stats) {
       if (isBlackFlash) this.replay.markHighlight('black_flash', origin, actor.id);
       else if (isDive) this.replay.markHighlight('dive', origin, actor.id);
@@ -1190,7 +1322,10 @@ export class BadmintonGame {
 
     this.videoMatchHooks?.beforeRender?.(dt);
     this.updateStickOverlay();
-    this.renderer.render(this.scene, this.dynamicCam.camera);
+    this.renderCount++;
+    if (this.renderEvery > 0 && this.renderCount % this.renderEvery === 0) {
+      this.renderer.render(this.scene, this.dynamicCam.camera);
+    }
     this.videoMatchHooks?.afterRender?.();
   };
 
@@ -1211,6 +1346,11 @@ export class BadmintonGame {
 
   public stepFrame(dt: number): void {
     if (this.debugFrozen) return;
+    if (this.onlineMode === 'guest' && this.guestView) {
+      this.elapsed += dt;
+      this.updateGuest(dt);
+      return;
+    }
     if (!this.isPaused) {
       if (this.hitStopTimer > 0) {
         // Tactile sweet-spot hit-stop: freeze shuttle & player rig right at contact while shockwave & camera pulse!
@@ -1229,6 +1369,7 @@ export class BadmintonGame {
         this.elapsed += dt;
         this.updateSimulation(dt);
       }
+      this.netHooks?.onStep?.(dt);
     }
   }
 
@@ -1539,6 +1680,36 @@ export class BadmintonGame {
     this.motionRec?.onFrame(dt, allPlayers, isRallyLive, (p) => this.getMotionAccelLimit(p));
 
     // 4. Update Venue, Camera, and Shuttle Visuals
+    this.updateViewLayer(dt);
+
+    if (
+      !isMenuDemo &&
+      !this.stats &&
+      (isRallyLive || (this.phase === 'point_celebration' && this.replayPendingDelay > 0))
+    ) {
+      this.replay.recordFrame({
+        t: this.elapsed,
+        shuttlePos: this.shuttlePhysics.pos,
+        shuttleVel: this.shuttlePhysics.vel,
+        shuttleActive: this.shuttlePhysics.active,
+        shuttleTumbling: this.shuttlePhysics.isTumbling,
+        lastShotType: this.shuttlePhysics.lastShotType,
+        players: allPlayers,
+      });
+    }
+
+    // Periodic UI sync for smooth stamina bar
+    this.uiEmitAccum += dt;
+    if (this.uiEmitAccum >= 0.08) {
+      this.uiEmitAccum = 0;
+      this.emitUIState();
+    }
+  }
+
+  /** Venue, camera and shuttle visuals for the current state (shared by the simulation and the online guest) */
+  private updateViewLayer(dt: number): void {
+    const isMenuDemo = this.phase === 'menu';
+    const isAiVsAi = this.config.controlMode === 'ai_vs_ai';
     this.venueManager.update(dt, this.elapsed, this.shuttlePhysics.pos);
 
     const focusPlayer = this.localPlayers()[this.controlledNearIndex] ?? this.localPlayers()[0];
@@ -1590,24 +1761,147 @@ export class BadmintonGame {
       aimZ: aimPoint.z,
       cameraPos: this.dynamicCam.camera.position,
     });
+  }
 
-    if (
-      !isMenuDemo &&
-      !this.stats &&
-      (isRallyLive || (this.phase === 'point_celebration' && this.replayPendingDelay > 0))
-    ) {
-      this.replay.recordFrame({
-        t: this.elapsed,
-        shuttlePos: this.shuttlePhysics.pos,
-        shuttleVel: this.shuttlePhysics.vel,
-        shuttleActive: this.shuttlePhysics.active,
-        shuttleTumbling: this.shuttlePhysics.isTumbling,
-        lastShotType: this.shuttlePhysics.lastShotType,
-        players: allPlayers,
-      });
+  // --- Online guest: draw the host's world ---
+
+  /** Host sim time (ms) of the online world, for net sessions (host: now, guest: what is on screen) */
+  public getNetTimeMs(): number {
+    return this.onlineMode === 'guest' ? this.guestRenderMs : this.elapsed * 1000;
+  }
+
+  /** Snapshot of every player for the network (host) */
+  public captureNetPlayers(): Array<{ id: string; stamina: number; snap: PlayerReplaySnapshot }> {
+    return [...this.nearPlayers, ...this.farPlayers].map((p) => ({ id: p.id, stamina: p.stamina, snap: p.captureReplaySnapshot() }));
+  }
+
+  public getShuttleState(): { x: number; y: number; z: number; active: boolean } {
+    const sp = this.shuttlePhysics;
+    return { x: sp.pos.x, y: sp.pos.y, z: sp.pos.z, active: sp.active };
+  }
+
+  public getPhase(): MatchPhase {
+    return this.phase;
+  }
+
+  public getScore(): ScoreSnapshot {
+    return this.rules.getSnapshot();
+  }
+
+  public getLastShotInfo(): GameUIState['lastShotInfo'] {
+    return this.lastShotInfo;
+  }
+
+  private applyGuestEvent(e: import('../net/Protocol').GameEvent): void {
+    const sp = this.shuttlePhysics;
+    if (e.k === 'launch') {
+      const origin = new THREE.Vector3(e.o[0], e.o[1], e.o[2]);
+      const vel = new THREE.Vector3(e.v[0], e.v[1], e.v[2]);
+      sp.launch(origin, vel, e.team, e.st, e.sl, e.tum === 1);
+      this.guestLaunchH = e.h;
+      this.guestShuttleTarget = 0;
+      const fn = new THREE.Vector3(e.fn[0], e.fn[1], e.fn[2]);
+      this.shuttleVisuals.spawnHitShockwave(origin, vel, e.st, e.q, e.un === 1, fn, e.bf === 1);
+      this.audio.playHit(e.st, e.q, e.js === 1, e.bf === 1);
+      if (e.serve) {
+        this.rules.rallyCount = 1;
+      } else {
+        this.rules.rallyCount += 1;
+      }
+      this.shotSequence += 1;
+      this.lastShotWasBlackFlash = e.bf === 1;
+    } else if (e.k === 'reset') {
+      sp.resetAt(e.pos[0], e.pos[1], e.pos[2], e.team);
+      this.scheduledHits.clear();
+    } else if (e.k === 'point') {
+      this.lastPointInfo = e.info;
+      this.venueManager.updateScoreboards(e.score.nearPoints, e.score.farPoints, e.score.nearSets, e.score.farSets);
+      this.venueManager.triggerCelebration(e.info.winner);
+      this.audio.playPointChime(e.info.winner === this.localSide);
+      this.audio.playCrowdCheer(e.info.rallyLength >= 6 || e.info.isMatchPoint || e.info.wasNetCord);
+      this.showPointBanner(e.info);
+      this.emitUIState();
+    } else if (e.k === 'banner') {
+      this.showBanner(e.text, e.accent, e.dur, 'local');
+    }
+  }
+
+  private updateGuest(dt: number): void {
+    const view = this.guestView!;
+    const renderMs = view.renderTimeMs();
+    this.guestRenderMs = renderMs;
+    view.drainEvents(renderMs, (e) => this.applyGuestEvent(e));
+
+    const prevPhase = this.phase;
+    this.phase = view.phase();
+    if (this.phase !== prevPhase) this.emitUIState();
+    const score = view.score();
+    if (score) {
+      this.rules.servingTeam = score.servingTeam;
+      this.rules.currentSet = score.currentSet;
+    }
+    if (this.botTickers.length > 0) this.tickBots(dt);
+
+    if (this.bannerTimer > 0) {
+      this.bannerTimer = Math.max(0, this.bannerTimer - dt);
+      if (this.bannerTimer === 0) this.lastBannerText = '';
     }
 
-    // Periodic UI sync for smooth stamina bar
+    // Shuttle: re-run the host's physics from the launch, in the host's own 1/60 s steps
+    const sp = this.shuttlePhysics;
+    if (sp.active) {
+      const target = (renderMs - this.guestLaunchH) / 1000;
+      let n = 0;
+      while (sp.active && sp.flightTime + 1 / 60 <= target + 1e-6 && n < 30) {
+        const res = sp.step(1 / 60);
+        n++;
+        if (res.netCollision) {
+          this.shuttleVisuals.triggerNetRipple();
+          this.venueManager.triggerNetWave(res.netContactPos?.x ?? 0);
+          this.audio.playNetCord(res.netCollision === 'over_cord');
+        }
+        if (res.hitFloor && res.floorPos) {
+          if (this.lastShotWasBlackFlash) {
+            this.shuttleVisuals.spawnBlackFlashShatter(res.floorPos.x, res.floorPos.z);
+            this.audio.playBlackFlashShatter();
+            this.lastShotWasBlackFlash = false;
+          }
+        }
+      }
+      // Far behind (tab was hidden): jump to the host's snapshot
+      if (sp.active && target - sp.flightTime > 0.6) {
+        const hs = view.shuttle();
+        if (hs) sp.pos.set(hs.x, hs.y, hs.z);
+      }
+    } else {
+      const hs = view.shuttle();
+      if (hs && !hs.active) sp.pos.set(hs.x, hs.y, hs.z);
+    }
+
+    // Players: interpolated host poses
+    for (const actor of [...this.nearPlayers, ...this.farPlayers]) {
+      const ps = view.pose(actor.id);
+      if (!ps) continue;
+      actor.applyReplaySnapshot(ps.a, ps.b, ps.t);
+      actor.pos.x = THREE.MathUtils.lerp(ps.a.x, ps.b.x, ps.t);
+      actor.pos.z = THREE.MathUtils.lerp(ps.a.z, ps.b.z, ps.t);
+      actor.stamina = ps.stamina;
+    }
+
+    if (this.input.touchEnabled) this.updateTouchContext(dt);
+    // Draw the shuttle at the render time, between two physics steps (the physics state stays on the host's grid)
+    let restore: THREE.Vector3 | null = null;
+    if (sp.active) {
+      const rem = (renderMs - this.guestLaunchH) / 1000 - sp.flightTime;
+      if (rem > 0 && rem < 1 / 60) {
+        restore = sp.pos.clone();
+        sp.pos.addScaledVector(sp.vel, rem);
+      }
+    }
+    this.updateViewLayer(dt);
+    view.afterFrame(dt);
+    if (restore) sp.pos.copy(restore);
+
     this.uiEmitAccum += dt;
     if (this.uiEmitAccum >= 0.08) {
       this.uiEmitAccum = 0;
@@ -1867,7 +2161,7 @@ export class BadmintonGame {
           actor.splitStepBoostTimer = 0.52;
           this.audio.playSplitStep(true);
           this.shuttleVisuals.spawnSplitPulse(actor.pos.x, actor.pos.z, true);
-          this.showBanner('PERFECT SPLIT-STEP! 節奏啟動', 'emerald', 0.75);
+          if (ctrl.kind === 'local') this.showBanner('PERFECT SPLIT-STEP! 節奏啟動', 'emerald', 0.75, 'local');
         } else {
           this.audio.playSplitStep(false);
           this.audio.playShoeSqueak();
@@ -2718,6 +3012,22 @@ export class BadmintonGame {
     this.audio.playPointChime(info.winner === this.localSide);
     this.audio.playCrowdCheer(info.rallyLength >= 6 || info.isMatchPoint || info.wasNetCord);
 
+    this.showPointBanner(info);
+    this.netHooks?.onPoint?.(info, snap);
+
+    this.phase = 'point_celebration';
+    this.phaseTimer = info.setWonBy ? 2.5 : 1.95;
+    if (!this.stats && this.onlineMode === 'offline' && this.replay.shouldAutoReplay(info.rallyLength, info.wasNetCord)) {
+      this.replayPendingDelay = 0.72;
+      this.phaseTimer = Math.max(this.phaseTimer, 2.2);
+    } else {
+      this.replayPendingDelay = 0;
+    }
+    this.emitUIState();
+  }
+
+  /** Point / set / match banner from this player's point of view */
+  private showPointBanner(info: PointEndInfo): void {
     const isAiVsAi = this.config.controlMode === 'ai_vs_ai';
     const winnerName =
       info.winner === 'near' ? this.roster.nearTeamLabel : this.roster.farTeamLabel;
@@ -2742,7 +3052,8 @@ export class BadmintonGame {
             ? 'CHAMPION! 贏得比賽！'
             : 'MATCH OVER 對手獲勝',
         info.matchWonBy === this.localSide ? 'gold' : isAiVsAi ? 'sky' : 'crimson',
-        3.2
+        3.2,
+        'local'
       );
     } else if (info.setWonBy) {
       this.showBanner(
@@ -2752,7 +3063,8 @@ export class BadmintonGame {
             ? 'SET WON 拿下本局！'
             : 'SET LOST 失掉本局',
         info.setWonBy === this.localSide ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
-        2.4
+        2.4,
+        'local'
       );
     } else {
       const prefix = isAiVsAi
@@ -2764,25 +3076,24 @@ export class BadmintonGame {
       this.showBanner(
         `${prefix}${reasonText}${gp}`,
         info.winner === this.localSide ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
-        2.0
+        2.0,
+        'local'
       );
     }
 
-    this.phase = 'point_celebration';
-    this.phaseTimer = info.setWonBy ? 2.5 : 1.95;
-    if (!this.stats && this.replay.shouldAutoReplay(info.rallyLength, info.wasNetCord)) {
-      this.replayPendingDelay = 0.72;
-      this.phaseTimer = Math.max(this.phaseTimer, 2.2);
-    } else {
-      this.replayPendingDelay = 0;
-    }
-    this.emitUIState();
   }
 
-  private showBanner(text: string, accent: GameUIState['lastBannerAccent'], duration: number): void {
+  /** scope 'all' banners are also shown to the online guest; 'local' ones are this player's own */
+  private showBanner(
+    text: string,
+    accent: GameUIState['lastBannerAccent'],
+    duration: number,
+    scope: 'all' | 'local' = 'all'
+  ): void {
     this.lastBannerText = text;
     this.lastBannerAccent = accent;
     this.bannerTimer = duration;
+    if (scope === 'all') this.netHooks?.onBanner?.(text, accent, duration);
   }
 
   private emitUIState(): void {
@@ -2792,7 +3103,7 @@ export class BadmintonGame {
     this.uiCallback({
       phase: this.phase,
       config: { ...this.config },
-      score: this.rules.getSnapshot(),
+      score: (this.onlineMode === 'guest' ? this.guestView?.score() : null) ?? this.rules.getSnapshot(),
       nearTeamLabel: this.roster.nearTeamLabel,
       farTeamLabel: this.roster.farTeamLabel,
       playerStamina: controlled ? controlled.stamina : 100,
@@ -2800,7 +3111,7 @@ export class BadmintonGame {
       controlledPlayerName: controlled ? controlled.palette.name : '',
       lastBannerText: this.lastBannerText,
       lastBannerAccent: this.lastBannerAccent,
-      lastShotInfo: this.lastShotInfo,
+      lastShotInfo: this.onlineMode === 'guest' ? this.guestView?.lastShot() ?? null : this.lastShotInfo,
       canHumanServe:
         this.phase === 'serve_ready' &&
         this.rules.servingTeam === this.localSide &&
