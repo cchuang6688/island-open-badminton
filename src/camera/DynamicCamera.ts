@@ -13,6 +13,13 @@ export class DynamicCamera {
   /** Video-match mode (?videomatch): when true, update()/updateReplay() leave the camera untouched so an
    *  external owner can pose it (fov, aspect, view offset). Off by default; normal play never sets it. */
   public frozen = false;
+  /**
+   * Online play Phase 1: +1 = classic view from behind the near baseline, -1 = the same framing from behind
+   * the far baseline (the whole shot is rotated 180 degrees about the court centre).
+   */
+  public sideSign: 1 | -1 = 1;
+  private mirrorShuttle = new THREE.Vector3();
+  private mirrorFocus = new THREE.Vector3();
 
   private currentPos = new THREE.Vector3(-4.45, 7.15, 11.65);
   private currentLook = new THREE.Vector3(0.18, 0.85, -0.35);
@@ -53,7 +60,15 @@ export class DynamicCamera {
     isPortrait45?: boolean;
   }): void {
     if (this.frozen) return;
-    const { dt, phase, rallyCount, shuttlePos, focusPlayerPos, elapsed, isPortrait45 } = params;
+    const { dt, phase, rallyCount, elapsed, isPortrait45 } = params;
+    const side = phase === 'menu' ? 1 : this.sideSign;
+    // Compute the framing in the local player's frame, then rotate it back to world space
+    const shuttlePos =
+      side < 0 ? this.mirrorShuttle.set(-params.shuttlePos.x, params.shuttlePos.y, -params.shuttlePos.z) : params.shuttlePos;
+    const focusPlayerPos =
+      side < 0
+        ? this.mirrorFocus.set(-params.focusPlayerPos.x, params.focusPlayerPos.y, -params.focusPlayerPos.z)
+        : params.focusPlayerPos;
 
     // Frame full court + near baseline + sidelines + overhead apex comfortably
     const distScale = isPortrait45 ? 1.38 : 1.0;
@@ -123,6 +138,10 @@ export class DynamicCamera {
       }
     }
 
+    if (side < 0) {
+      targetPos.set(-targetPos.x, targetPos.y, -targetPos.z);
+      targetLook.set(-targetLook.x, targetLook.y, -targetLook.z);
+    }
     const smooth = 1 - Math.exp(-dt * 3.8);
     this.currentPos.lerp(targetPos, smooth);
     this.currentLook.lerp(targetLook, smooth);

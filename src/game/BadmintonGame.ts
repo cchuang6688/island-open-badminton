@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { simRandom } from '../engine/Rng';
 import {
   CameraMode,
   ControlMode,
@@ -52,6 +53,7 @@ import {
 } from '../characters/ContactMotion';
 import type { MotionRecorder } from '../debug/MotionRecorder';
 import { StickFigureOverlay, StickMode } from '../debug/StickFigureOverlay';
+import { ControllerAim, HumanControlMode, LocalController, PlayerController } from './PlayerController';
 
 export interface GameUIState {
   phase: MatchPhase;
@@ -143,6 +145,19 @@ interface ScheduledHit {
   timingGrade?: TouchTimingGrade | null;
 }
 
+/** What a scripted test controller may look at each step (see BotController) */
+export interface BotTickContext {
+  dt: number;
+  now: number;
+  phase: MatchPhase;
+  actor: ProceduralCharacter;
+  /** +1 near, -1 far: world -> player frame */
+  s: 1 | -1;
+  shuttle: ShuttlePhysics;
+  shotSequence: number;
+  isServer: boolean;
+}
+
 const SHOT_LABELS: Record<ShotType, string> = {
   serve: 'SERVE 發球',
   clear: 'CLEAR 高遠球',
@@ -203,7 +218,8 @@ export class BadmintonGame {
   private squeakCooldown = 0;
   private footstepCooldown = 0;
   private hitStopTimer = 0;
-  private lastOpponentHitTime = -99;
+  /** Sim time of each team's last racket contact (split-step beat timing) */
+  private lastHitTime: Record<TeamSide, number> = { near: -99, far: -99 };
   private lastShotWasBlackFlash = false;
   private lastHumanControlMode: Exclude<ControlMode, 'ai_vs_ai'> = 'hybrid';
   private autoRematchTimer = 0;
@@ -236,6 +252,23 @@ export class BadmintonGame {
   public videoMatchPuppets = new Set<string>();
 
   private scheduledHits = new Map<string, ScheduledHit>();
+
+  // --- Online play Phase 0 / 1 ---
+  /** Phase 0: fixed 60 Hz simulation steps with an accumulator (online play, ?fixedstep); off = one variable step per frame */
+  public fixedStep60 = false;
+  private stepAccum = 0;
+  /** Phase 0: hit-stop only slows the camera and never freezes the simulation (online play keeps host time linear) */
+  public cosmeticHitStop = false;
+  /** Phase 1: the half the local keyboard / mouse / touch player is on */
+  private localSide: TeamSide = 'near';
+  private localController!: LocalController;
+  /** Test bots: drive the local slot instead of this browser's input */
+  private localCtrlOverride: PlayerController | null = null;
+  /** A second human on a given slot (the online guest, driven from the host), null = AI */
+  private remoteHuman: { team: TeamSide; slot: 0 | 1; ctrl: PlayerController } | null = null;
+  /** Controllers that want a tick each step (test bots) */
+  private botTickers: Array<{ ctrl: PlayerController & { tick?: (ctx: BotTickContext) => void }; team: TeamSide; slot: 0 | 1 }> = [];
+  private frameVec = new THREE.Vector3();
 
   /** Touch controls: estimated contact of the human's upcoming stroke + SET-mode / aim state */
   private touchCtx = {
@@ -325,6 +358,19 @@ export class BadmintonGame {
     this.rules = new RulesEngine(this.config);
     this.roster = getRosterForDiscipline(this.config.discipline);
     this.input = new InputManager(this.dynamicCam.camera, this.renderer.domElement);
+    // Phase 0: buffered presses expire on simulation time
+    this.input.clock = () => this.elapsed;
+    this.localController = new LocalController(
+      this.input,
+      () => this.humanControlMode(),
+      () => ({
+        active: this.usingTouchAim(),
+        setMode: this.touchCtx.setMode,
+        aimX: this.touchCtx.aimX,
+        aimDepth: this.touchCtx.aimDepth,
+        depthMetres: Math.abs(this.touchAimWorld.z),
+      })
+    );
 
     // Bind hotkeys
     this.input.onAnyInteract = () => this.audio.unlock();
@@ -421,6 +467,8 @@ export class BadmintonGame {
     this.lastPointInfo = null;
     this.lastShotInfo = null;
     this.phase = 'serve_ready';
+    this.applyLocalSideView();
+    this.updateSelectionRings();
     this.venueManager.updateScoreboards(0, 0, 0, 0);
     this.prepareServe(false);
     this.showBanner(`${this.config.discipline} MATCH START`, 'emerald', 1.6);
@@ -433,6 +481,7 @@ export class BadmintonGame {
     this.replayPendingDelay = 0;
     this.lastReplayProgress = 0;
     this.phase = 'menu';
+    this.applyLocalSideView();
     this.rules.resetMatch(this.config);
     this.rebuildPlayers();
     this.prepareServe(true);
@@ -592,14 +641,14 @@ export class BadmintonGame {
     const humanActive = this.phase !== 'menu' && this.config.controlMode !== 'ai_vs_ai';
     this.roster.near.forEach((pal, idx) => {
       const p = new ProceduralCharacter(`near-${idx}`, 'near', idx as 0 | 1, pal);
-      p.isHumanControlled = humanActive && idx === 0;
+      p.isHumanControlled = this.isHumanSlot('near', idx, humanActive);
       this.nearPlayers.push(p);
       this.playersGroup.add(p.root, p.swingTrailMesh);
     });
 
     this.roster.far.forEach((pal, idx) => {
       const p = new ProceduralCharacter(`far-${idx}`, 'far', idx as 0 | 1, pal);
-      p.isHumanControlled = false;
+      p.isHumanControlled = this.isHumanSlot('far', idx, humanActive);
       this.farPlayers.push(p);
       this.playersGroup.add(p.root, p.swingTrailMesh);
     });
@@ -610,11 +659,116 @@ export class BadmintonGame {
   private updateSelectionRings(): void {
     const humanActive = this.phase !== 'menu' && this.config.controlMode !== 'ai_vs_ai';
     const showRing = humanActive && !this.config.cinematicHud;
-    this.nearPlayers.forEach((p, idx) => {
-      p.isHumanControlled = humanActive && idx === this.controlledNearIndex;
-      p.setSelectionVisible(showRing && p.isHumanControlled, 0x38bdf8);
-    });
-    this.farPlayers.forEach((p) => p.setSelectionVisible(false));
+    for (const team of ['near', 'far'] as const) {
+      this.teamPlayers(team).forEach((p, idx) => {
+        p.isHumanControlled = this.isHumanSlot(team, idx, humanActive);
+        const isLocal = humanActive && team === this.localSide && idx === this.controlledNearIndex;
+        if (isLocal) p.setSelectionVisible(showRing, 0x38bdf8);
+        else p.setSelectionVisible(false);
+      });
+    }
+  }
+
+  // --- Online play Phase 1: human slots on either half ---
+
+  private sideSign(team: TeamSide): 1 | -1 {
+    return team === 'near' ? 1 : -1;
+  }
+
+  private oppTeam(team: TeamSide): TeamSide {
+    return team === 'near' ? 'far' : 'near';
+  }
+
+  private teamPlayers(team: TeamSide): ProceduralCharacter[] {
+    return team === 'near' ? this.nearPlayers : this.farPlayers;
+  }
+
+  private localPlayers(): ProceduralCharacter[] {
+    return this.teamPlayers(this.localSide);
+  }
+
+  private humanControlMode(): HumanControlMode {
+    return this.config.controlMode === 'ai_vs_ai' ? this.lastHumanControlMode : this.config.controlMode;
+  }
+
+  private isHumanSlot(team: TeamSide, idx: number, humanActive: boolean): boolean {
+    const r = this.remoteHuman;
+    if (r && this.phase !== 'menu' && team === r.team && idx === r.slot) return true;
+    return humanActive && team === this.localSide && idx === this.controlledNearIndex;
+  }
+
+  /** Who drives this human-controlled player (null = nobody: the AI plays it) */
+  private controllerFor(actor: ProceduralCharacter): PlayerController | null {
+    const r = this.remoteHuman;
+    if (r && actor.team === r.team && actor.slotIndex === r.slot) return r.ctrl;
+    if (actor.team === this.localSide && actor.slotIndex === this.controlledNearIndex) {
+      return this.localCtrlOverride ?? this.localController;
+    }
+    return null;
+  }
+
+  /** Simulation clock in seconds (what buffered presses and controllers run on) */
+  public getSimTime(): number {
+    return this.elapsed;
+  }
+
+  /** The half the local player is on ('near' = classic view). Takes effect at once (camera, aim, input). */
+  public setLocalSide(side: TeamSide): void {
+    this.localSide = side;
+    this.applyLocalSideView();
+    this.updateSelectionRings();
+    this.emitUIState();
+  }
+
+  public getLocalSide(): TeamSide {
+    return this.localSide;
+  }
+
+  /** Test bots: drive the local slot from a script instead of this browser's input (null = back to input) */
+  public setLocalControllerOverride(ctrl: PlayerController | null): void {
+    this.localCtrlOverride = ctrl;
+    this.rebuildBotTickers();
+  }
+
+  /** Put a second human (driven by ctrl, e.g. the online guest) on team/slot; null hands it back to the AI */
+  public setRemoteHuman(team: TeamSide, slot: 0 | 1, ctrl: PlayerController | null): void {
+    this.remoteHuman = ctrl ? { team, slot, ctrl } : null;
+    this.rebuildBotTickers();
+    this.updateSelectionRings();
+  }
+
+  private rebuildBotTickers(): void {
+    this.botTickers = [];
+    const add = (ctrl: PlayerController | null, team: TeamSide, slot: 0 | 1): void => {
+      const c = ctrl as (PlayerController & { tick?: (ctx: BotTickContext) => void }) | null;
+      if (c && typeof c.tick === 'function') this.botTickers.push({ ctrl: c, team, slot });
+    };
+    add(this.localCtrlOverride, this.localSide, this.controlledNearIndex);
+    if (this.remoteHuman) add(this.remoteHuman.ctrl, this.remoteHuman.team, this.remoteHuman.slot);
+  }
+
+  private applyLocalSideView(): void {
+    const s = this.phase === 'menu' ? 1 : this.sideSign(this.localSide);
+    this.dynamicCam.sideSign = s;
+    this.input.frameSign = s;
+  }
+
+  private tickBots(dt: number): void {
+    for (const b of this.botTickers) {
+      const actor = this.teamPlayers(b.team)[b.slot];
+      if (!actor || !actor.isHumanControlled) continue;
+      const serverSlot = this.rules.getServerSlotIndex();
+      b.ctrl.tick?.({
+        dt,
+        now: this.elapsed,
+        phase: this.phase,
+        actor,
+        s: this.sideSign(b.team),
+        shuttle: this.shuttlePhysics,
+        shotSequence: this.shotSequence,
+        isServer: this.rules.servingTeam === b.team && serverSlot === b.slot,
+      });
+    }
   }
 
   private prepareServe(isMenuDemo: boolean): void {
@@ -624,7 +778,7 @@ export class BadmintonGame {
     const serverSlot = this.rules.getServerSlotIndex();
 
     // Ensure human controls the server when near team serves in Doubles (feels super natural!)
-    if (!isMenuDemo && doubles && servingTeam === 'near') {
+    if (!isMenuDemo && doubles && servingTeam === this.localSide) {
       this.controlledNearIndex = serverSlot;
     }
     this.updateSelectionRings();
@@ -676,6 +830,8 @@ export class BadmintonGame {
     this.aiServeDelay = isMenuDemo ? 0.55 : 0.85;
     this.ai.reset();
     this.input.consumeShot();
+    this.localCtrlOverride?.consumeShot();
+    this.remoteHuman?.ctrl.consumeShot();
   }
 
   /** Start the serve swing; the shuttle leaves the racket on the swing's contact frame */
@@ -705,8 +861,8 @@ export class BadmintonGame {
     const rightSign = oppSide === 'far' ? -1 : 1;
     const xSign = box === 'right' ? rightSign : -rightSign;
     return {
-      x: xSign * (0.95 + Math.random() * 0.75),
-      z: oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65),
+      x: xSign * (0.95 + simRandom() * 0.75),
+      z: oppSignZ * (isShortLowServe ? 2.35 + simRandom() * 0.45 : doubles ? 5.15 : 5.65),
     };
   }
 
@@ -732,8 +888,8 @@ export class BadmintonGame {
     const rightSign = oppSide === 'far' ? -1 : 1;
     const xSign = box === 'right' ? rightSign : -rightSign;
 
-    const targetX = picked ? picked.x : xSign * (0.95 + Math.random() * 0.75);
-    const targetZ = picked ? picked.z : oppSignZ * (isShortLowServe ? 2.35 + Math.random() * 0.45 : doubles ? 5.15 : 5.65);
+    const targetX = picked ? picked.x : xSign * (0.95 + simRandom() * 0.75);
+    const targetZ = picked ? picked.z : oppSignZ * (isShortLowServe ? 2.35 + simRandom() * 0.45 : doubles ? 5.15 : 5.65);
 
     const origin = server.getRacketHitOrigin(1.08);
     const { velocity: vel, faceContact } = solveShotWithRacketFace({
@@ -768,9 +924,7 @@ export class BadmintonGame {
       [...this.nearPlayers, ...this.farPlayers].map((p) => p.id),
       'serve'
     );
-    if (server.team === 'far') {
-      this.lastOpponentHitTime = this.elapsed;
-    }
+    this.lastHitTime[server.team] = this.elapsed;
     this.lastShotWasBlackFlash = false;
     this.replay.resetRally();
     this.replayPendingDelay = 0;
@@ -804,7 +958,7 @@ export class BadmintonGame {
       !isDive &&
       isJumpSmash &&
       quality === 'perfect' &&
-      ((horizContactDist < 0.46 && origin.y >= 2.28) || Math.random() < 0.14);
+      ((horizContactDist < 0.46 && origin.y >= 2.28) || simRandom() < 0.14);
     this.lastShotWasBlackFlash = isBlackFlash;
 
     const aiDiffPower = !actor.isHumanControlled ? this.ai.getPowerMultiplier(this.config.difficulty) : 1.0;
@@ -851,20 +1005,20 @@ export class BadmintonGame {
     // Sweet-spot tactile Hit-Stop + Camera FOV Pulse matching the Threads rally rhythm!
     if (this.phase !== 'menu') {
       if (isBlackFlash) {
-        this.hitStopTimer = 0.042;
+        this.setHitStop(0.042);
         this.dynamicCam.addFovPulse(-2.2);
         this.dynamicCam.addShake(0.24, 0.24);
       } else if (isJumpSmash) {
-        this.hitStopTimer = 0.030;
+        this.setHitStop(0.030);
         this.dynamicCam.addFovPulse(-1.35);
       } else if (isDive) {
-        this.hitStopTimer = 0.020;
+        this.setHitStop(0.020);
         this.dynamicCam.addFovPulse(-1.05);
       } else if (shotType === 'smash') {
-        this.hitStopTimer = quality === 'perfect' ? 0.024 : 0.015;
+        this.setHitStop(quality === 'perfect' ? 0.024 : 0.015);
         if (quality === 'perfect') this.dynamicCam.addFovPulse(-0.75);
       } else if (quality === 'perfect' && (shotType === 'drive' || shotType === 'clear')) {
-        this.hitStopTimer = 0.011;
+        this.setHitStop(0.011);
       }
     }
 
@@ -901,9 +1055,7 @@ export class BadmintonGame {
       }
     }
 
-    if (actor.team === 'far') {
-      this.lastOpponentHitTime = this.elapsed;
-    }
+    this.lastHitTime[actor.team] = this.elapsed;
 
     // Receiving team lands their rhythmic split-step right on contact beat!
     const defenders = actor.team === 'near' ? this.farPlayers : this.nearPlayers;
@@ -1006,17 +1158,34 @@ export class BadmintonGame {
     }
   }
 
+  /** Hit-stop freezes the simulation briefly, unless it is cosmetic (online play) */
+  private setHitStop(seconds: number): void {
+    if (!this.cosmeticHitStop) this.hitStopTimer = seconds;
+  }
+
   // --- Main Frame Loop ---
   private loop = (nowMs: number): void => {
     this.rafId = requestAnimationFrame(this.loop);
-    const dt = Math.min(0.04, Math.max(0.001, (nowMs - this.lastFrameMs) * 0.001));
+    const rawDt = Math.max(0, (nowMs - this.lastFrameMs) * 0.001);
+    const dt = Math.min(0.04, Math.max(0.001, rawDt));
     this.lastFrameMs = nowMs;
 
     const fixedStep = this.simSpeed > 1 || this.simStepHz !== 60;
-    const steps =
-      this.simSpeed <= 0 ? 0 : fixedStep ? Math.max(1, Math.round((this.simSpeed * this.simStepHz) / 60)) : 1;
-    for (let i = 0; i < steps; i++) {
-      this.stepFrame(fixedStep ? 1 / this.simStepHz : dt);
+    if (this.fixedStep60 && !fixedStep && this.simSpeed > 0) {
+      // Phase 0: deterministic 60 Hz steps; at most 0.25 s is caught up after a stall (background tab)
+      this.stepAccum = Math.min(this.stepAccum + rawDt, 0.25);
+      let n = 0;
+      while (this.stepAccum >= 1 / 60 - 1e-9 && n < 15) {
+        this.stepFrame(1 / 60);
+        this.stepAccum -= 1 / 60;
+        n++;
+      }
+    } else {
+      const steps =
+        this.simSpeed <= 0 ? 0 : fixedStep ? Math.max(1, Math.round((this.simSpeed * this.simStepHz) / 60)) : 1;
+      for (let i = 0; i < steps; i++) {
+        this.stepFrame(fixedStep ? 1 / this.simStepHz : dt);
+      }
     }
 
     this.videoMatchHooks?.beforeRender?.(dt);
@@ -1046,7 +1215,7 @@ export class BadmintonGame {
       if (this.hitStopTimer > 0) {
         // Tactile sweet-spot hit-stop: freeze shuttle & player rig right at contact while shockwave & camera pulse!
         this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
-        const focusPlayer = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
+        const focusPlayer = this.localPlayers()[this.controlledNearIndex] ?? this.localPlayers()[0];
         this.dynamicCam.update({
           dt: dt * 0.35,
           phase: this.phase,
@@ -1154,6 +1323,8 @@ export class BadmintonGame {
       }
     }
 
+    if (this.botTickers.length > 0 && !isMenuDemo) this.tickBots(dt);
+
     // 1. Phase state handling
     if (this.phase === 'serve_ready' || (isMenuDemo && !this.shuttlePhysics.active)) {
       const serverSlot = this.rules.getServerSlotIndex();
@@ -1164,11 +1335,12 @@ export class BadmintonGame {
       const hold = server.getRacketHitOrigin(1.08);
       this.shuttlePhysics.pos.copy(hold);
 
-      if (!isMenuDemo && !isAiVsAi && this.rules.servingTeam === 'near') {
-        const queued = this.input.peekFreshShot();
-        const splitPressed = this.input.consumeSplitOrDive();
+      const serveCtrl = !isMenuDemo && server.isHumanControlled ? this.controllerFor(server) : null;
+      if (serveCtrl) {
+        const queued = serveCtrl.peekFreshShot();
+        const splitPressed = serveCtrl.consumeSplitOrDive();
         if ((queued || splitPressed) && !this.pendingServe) {
-          this.input.consumeShot();
+          serveCtrl.consumeShot();
           const shortServe = queued?.shotType === 'auto_soft' || queued?.shotType === 'drop';
           this.beginServe(server, shortServe);
         }
@@ -1176,8 +1348,8 @@ export class BadmintonGame {
         this.aiServeDelay -= dt;
         if (this.aiServeDelay <= 0) {
           const shortServe = this.rules.isDoubles()
-            ? Math.random() < 0.75
-            : Math.random() < 0.42;
+            ? simRandom() < 0.75
+            : simRandom() < 0.42;
           this.beginServe(server, shortServe);
         }
       }
@@ -1275,8 +1447,9 @@ export class BadmintonGame {
           : this.farPlayers.find((p) => p !== actor) ?? null;
       const opponents = actor.team === 'near' ? this.farPlayers : this.nearPlayers;
 
-      if (actor.isHumanControlled && !isMenuDemo && this.phase === 'rally') {
-        this.updateHumanPlayer(actor, baseMoveSpeed, dt);
+      const ctrl = actor.isHumanControlled && !isMenuDemo && this.phase === 'rally' ? this.controllerFor(actor) : null;
+      if (ctrl) {
+        this.updateHumanPlayer(actor, ctrl, baseMoveSpeed, dt);
       } else if (isRallyLive) {
         this.updateAIPlayer(actor, teammate, opponents, baseMoveSpeed, dt);
       } else {
@@ -1368,7 +1541,7 @@ export class BadmintonGame {
     // 4. Update Venue, Camera, and Shuttle Visuals
     this.venueManager.update(dt, this.elapsed, this.shuttlePhysics.pos);
 
-    const focusPlayer = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
+    const focusPlayer = this.localPlayers()[this.controlledNearIndex] ?? this.localPlayers()[0];
     this.dynamicCam.update({
       dt,
       phase: this.phase,
@@ -1385,7 +1558,7 @@ export class BadmintonGame {
       !isAiVsAi &&
       !this.config.cinematicHud &&
       this.shuttlePhysics.active &&
-      this.shuttlePhysics.lastHitterTeam === 'far' &&
+      this.shuttlePhysics.lastHitterTeam === this.oppTeam(this.localSide) &&
       pred !== null &&
       !pred.willHitNet;
 
@@ -1396,7 +1569,9 @@ export class BadmintonGame {
       (this.phase === 'rally' || this.phase === 'serve_ready') &&
       ((this.config.controlMode !== 'keyboard' && this.input.hasPointerMoved && !this.usingTouchAim()) ||
         (this.usingTouchAim() && this.touchCtx.setMode));
-    const aimPoint = this.usingTouchAim() ? this.touchAimWorld : this.input.mouseAimWorld;
+    const aimFrame = this.usingTouchAim() ? this.touchAimWorld : this.input.mouseAimWorld;
+    const ls = this.sideSign(this.localSide);
+    const aimPoint = this.frameVec.set(ls * aimFrame.x, 0, ls * aimFrame.z);
 
     this.shuttleVisuals.update({
       dt,
@@ -1486,7 +1661,7 @@ export class BadmintonGame {
       actor.update(dt, false);
     }
     this.venueManager.update(dt, this.elapsed, this.shuttlePhysics.pos);
-    const focusPlayer = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
+    const focusPlayer = this.localPlayers()[this.controlledNearIndex] ?? this.localPlayers()[0];
     this.dynamicCam.update({
       dt,
       phase: this.phase,
@@ -1552,8 +1727,11 @@ export class BadmintonGame {
     return getMoveLimits(actor, realism, scale).accel;
   }
 
-  private updateHumanPlayer(actor: ProceduralCharacter, baseMoveSpeed: number, dt: number): void {
-    const moveVec = this.input.getMoveVector();
+  private updateHumanPlayer(actor: ProceduralCharacter, ctrl: PlayerController, baseMoveSpeed: number, dt: number): void {
+    // Phase 1: ctrl reports in the player's frame (own half +z); s maps frame <-> world (near: identity)
+    const s = this.sideSign(actor.team);
+    const opp = this.oppTeam(actor.team);
+    const moveVec = ctrl.getMoveVector();
     let desiredVx = 0;
     let desiredVz = 0;
     void baseMoveSpeed;
@@ -1561,21 +1739,22 @@ export class BadmintonGame {
     const maxSpeed = limits.vmax;
 
     // Touch SET mode reuses the mouse auto-footwork: the joystick is steering the shot instead
-    const touchSet = this.input.touchEnabled && this.touchCtx.setMode;
-    if ((this.config.controlMode === 'mouse' || touchSet) && moveVec.x === 0 && moveVec.z === 0) {
+    const touchSet = ctrl.autoFootworkHold();
+    if ((ctrl.controlMode() === 'mouse' || touchSet) && moveVec.x === 0 && moveVec.z === 0) {
       // Pure mouse auto-footwork: guides character smoothly toward shuttle intercept or base recovery!
       let targetX = 0;
-      let targetZ = 3.85;
+      let targetZ = s * 3.85;
       const pred = this.shuttlePhysics.prediction;
-      if (this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === 'far' && pred && !pred.willHitNet) {
+      const pointer = ctrl.getCourtPointer();
+      if (this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === opp && pred && !pred.willHitNet) {
         targetX = pred.interceptPoint.x;
-        targetZ = Math.max(0.45, pred.interceptPoint.z);
+        targetZ = s * Math.max(0.45, s * pred.interceptPoint.z);
       } else if (touchSet) {
         targetX = actor.pos.x;
         targetZ = actor.pos.z;
-      } else if (this.input.mouseCourtRaw.z > 0.3) {
-        targetX = THREE.MathUtils.clamp(this.input.mouseCourtRaw.x, -3.2, 3.2);
-        targetZ = THREE.MathUtils.clamp(this.input.mouseCourtRaw.z, 0.5, 6.6);
+      } else if (pointer.z > 0.3) {
+        targetX = s * THREE.MathUtils.clamp(pointer.x, -3.2, 3.2);
+        targetZ = s * THREE.MathUtils.clamp(pointer.z, 0.5, 6.6);
       }
       const dx = targetX - actor.pos.x;
       const dz = targetZ - actor.pos.z;
@@ -1586,8 +1765,8 @@ export class BadmintonGame {
         desiredVz = (dz / dist) * sp;
       }
     } else {
-      desiredVx = moveVec.x * maxSpeed;
-      desiredVz = moveVec.z * maxSpeed;
+      desiredVx = s * moveVec.x * maxSpeed;
+      desiredVz = s * moveVec.z * maxSpeed;
     }
 
     // Play sharp court squeak on rapid direction reversal
@@ -1619,15 +1798,17 @@ export class BadmintonGame {
     }
 
     // Evaluate Split-Step / Dive Save / Shot Input
-    const shuttleIncoming = this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === 'far';
+    const shuttleIncoming = this.shuttlePhysics.active && this.shuttlePhysics.lastHitterTeam === opp;
     const distXZ = Math.hypot(
       this.shuttlePhysics.pos.x - actor.pos.x,
       this.shuttlePhysics.pos.z - actor.pos.z
     );
     const shuttleY = this.shuttlePhysics.pos.y;
-    const shuttleOnNearSide = this.shuttlePhysics.pos.z > -0.15;
+    const shuttleOnNearSide = s * this.shuttlePhysics.pos.z > -0.15;
+    const frameZ = s * actor.pos.z;
+    const aimIn = ctrl.getAim();
 
-    const splitOrDive = this.input.consumeSplitOrDive();
+    const splitOrDive = ctrl.consumeSplitOrDive();
     if (splitOrDive) {
       // If shuttle is dropping out of normal reach -> full-body Diving Save!
       if (
@@ -1640,12 +1821,12 @@ export class BadmintonGame {
         shuttleY >= 0.22 &&
         shuttleY <= 1.55
       ) {
-        const aim = this.computeHumanAimTarget(actor, 'lift', moveVec);
+        const aim = this.computeHumanAimTarget(actor, 'lift', moveVec, aimIn);
         this.executeShot({
           actor,
-          shotType: actor.pos.z < 2.6 ? 'net' : 'lift',
+          shotType: frameZ < 2.6 ? 'net' : 'lift',
           targetX: aim.x,
-          targetZ: actor.pos.z < 2.6 ? -1.15 : -5.6,
+          targetZ: s * (frameZ < 2.6 ? -1.15 : -5.6),
           isJumpSmash: false,
           isDive: true,
         });
@@ -1659,7 +1840,7 @@ export class BadmintonGame {
         distXZ <= 1.55 &&
         shuttleY >= 1.78
       ) {
-        const aim = this.computeHumanAimTarget(actor, 'smash', moveVec);
+        const aim = this.computeHumanAimTarget(actor, 'smash', moveVec, aimIn);
         this.executeShot({
           actor,
           shotType: 'smash',
@@ -1675,10 +1856,10 @@ export class BadmintonGame {
       const pred = this.shuttlePhysics.prediction;
       const preBeat =
         this.shuttlePhysics.active &&
-        this.shuttlePhysics.lastHitterTeam === 'near' &&
+        this.shuttlePhysics.lastHitterTeam === actor.team &&
         pred !== null &&
         pred.interceptTime - this.shuttlePhysics.flightTime < 0.24;
-      const postBeat = this.elapsed - this.lastOpponentHitTime <= 0.26;
+      const postBeat = this.elapsed - this.lastHitTime[opp] <= 0.26;
       const isPerfectBeat = preBeat || postBeat;
 
       if (actor.triggerSplitStep()) {
@@ -1696,19 +1877,19 @@ export class BadmintonGame {
     }
 
     // Check buffered shot commands (Left/Right Click or J/K/L/U)
-    const queued = this.input.peekFreshShot();
+    const queued = ctrl.peekFreshShot();
     if (queued && shuttleIncoming && actor.hitCooldown <= 0 && !this.scheduledHits.has(actor.id)) {
       // Auto-timing: schedule the swing onto the best contact point in reach over the next ~0.45 s
-      if (this.scheduleHumanShot(actor, queued)) {
-        this.input.consumeShot();
+      if (this.scheduleHumanShot(actor, queued, ctrl)) {
+        ctrl.consumeShot();
         return;
       }
     }
     if (queued && shuttleIncoming && shuttleOnNearSide && actor.hitCooldown <= 0 && !this.scheduledHits.has(actor.id)) {
       if (distXZ <= 1.58 && shuttleY >= 0.22 && shuttleY <= 2.95) {
-        this.input.consumeShot();
-        const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, shuttleY);
-        const aim = this.computeHumanAimTarget(actor, resolved.shotType, moveVec);
+        ctrl.consumeShot();
+        const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, shuttleY, ctrl);
+        const aim = this.computeHumanAimTarget(actor, resolved.shotType, moveVec, aimIn);
         this.executeShot({
           actor,
           shotType: resolved.shotType,
@@ -1726,13 +1907,13 @@ export class BadmintonGame {
         shuttleY <= 1.38
       ) {
         // Automatic dramatic diving save when reaching desperately for a low drop/smash!
-        this.input.consumeShot();
-        const aim = this.computeHumanAimTarget(actor, 'lift', moveVec);
+        ctrl.consumeShot();
+        const aim = this.computeHumanAimTarget(actor, 'lift', moveVec, aimIn);
         this.executeShot({
           actor,
-          shotType: actor.pos.z < 2.6 ? 'net' : 'lift',
+          shotType: frameZ < 2.6 ? 'net' : 'lift',
           targetX: aim.x,
-          targetZ: actor.pos.z < 2.6 ? -1.15 : -5.6,
+          targetZ: s * (frameZ < 2.6 ? -1.15 : -5.6),
           isJumpSmash: false,
           isDive: true,
         });
@@ -1741,7 +1922,8 @@ export class BadmintonGame {
   }
 
   /** Pick the contact sample for a buffered human shot and schedule the swing onto it */
-  private scheduleHumanShot(actor: ProceduralCharacter, queued: QueuedShotCommand): boolean {
+  private scheduleHumanShot(actor: ProceduralCharacter, queued: QueuedShotCommand, ctrl: PlayerController): boolean {
+    const s = this.sideSign(actor.team);
     const pred = this.shuttlePhysics.prediction;
     if (!pred || pred.willHitNet) return false;
     const now = this.shuttlePhysics.flightTime;
@@ -1749,7 +1931,7 @@ export class BadmintonGame {
     let bestScore = Infinity;
     for (const smp of pred.samples) {
       if (smp.t < now + 0.02 || smp.t > now + 0.45) continue;
-      if (smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) continue;
+      if (s * smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) continue;
       const ahead = Math.min(0.3, smp.t - now);
       const px = actor.pos.x + actor.vel.x * ahead * 0.6;
       const pz = actor.pos.z + actor.vel.z * ahead * 0.6;
@@ -1762,13 +1944,13 @@ export class BadmintonGame {
       }
     }
     if (!best) return false;
-    const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, best.y);
+    const resolved = this.resolveHumanShotType(actor, queued.shotType, queued.wantsJumpSmash, best.y, ctrl);
     const isUnderhand =
       resolved.shotType === 'net' ||
       resolved.shotType === 'lift' ||
       (Math.abs(best.z) <= 2.98 && best.y < 1.85) ||
       best.y < 1.28;
-    const relX = best.x - actor.pos.x;
+    const relX = s * (best.x - actor.pos.x);
     this.scheduledHits.set(actor.id, {
       seq: this.shotSequence,
       contactT: best.t,
@@ -1864,7 +2046,8 @@ export class BadmintonGame {
     let aimX = sh.aimX;
     let aimZ = sh.aimZ;
     if (sh.humanAim) {
-      const aim = this.computeHumanAimTarget(actor, sh.shotType, this.input.getMoveVector());
+      const hc = this.controllerFor(actor);
+      const aim = this.computeHumanAimTarget(actor, sh.shotType, hc ? hc.getMoveVector() : { x: 0, z: 0 }, hc ? hc.getAim() : null);
       aimX = aim.x;
       aimZ = aim.z;
     }
@@ -1883,9 +2066,11 @@ export class BadmintonGame {
     actor: ProceduralCharacter,
     cmd: QueuedShotCommand['shotType'],
     wantsJump: boolean,
-    shuttleY: number
+    shuttleY: number,
+    ctrl: PlayerController
   ): { shotType: ShotType; isJumpSmash: boolean } {
-    const isFrontCourt = actor.pos.z < 2.98;
+    const frameZ = this.sideSign(actor.team) * actor.pos.z;
+    const isFrontCourt = frameZ < 2.98;
 
     // Touch LOB: overhead clear off a high shuttle, underhand lift otherwise
     if (cmd === 'auto_lob') {
@@ -1899,7 +2084,7 @@ export class BadmintonGame {
         return { shotType: 'net', isJumpSmash: false };
       }
       if (cmd === 'auto_attack') {
-        const aimDepth = this.getHumanAimDepth();
+        const aimDepth = ctrl.getAimDepth();
         if (aimDepth < 2.3) return { shotType: 'net', isJumpSmash: false };
         if (aimDepth < 4.7 && shuttleY >= 1.2) return { shotType: 'drive', isJumpSmash: false };
         return { shotType: 'lift', isJumpSmash: false };
@@ -1914,8 +2099,8 @@ export class BadmintonGame {
     }
 
     if (cmd === 'auto_attack') {
-      const aimDepth = this.getHumanAimDepth();
-      if (shuttleY >= 1.82 && aimDepth < 5.15 && actor.pos.z < 5.5) {
+      const aimDepth = ctrl.getAimDepth();
+      if (shuttleY >= 1.82 && aimDepth < 5.15 && frameZ < 5.5) {
         return { shotType: 'smash', isJumpSmash: wantsJump || (shuttleY >= 2.18 && actor.stamina > 35) };
       }
       if (shuttleY >= 1.55 && aimDepth >= 5.15) {
@@ -1928,7 +2113,7 @@ export class BadmintonGame {
     }
 
     if (cmd === 'auto_soft') {
-      if (actor.pos.z < 2.98 && shuttleY < 1.85) {
+      if (frameZ < 2.98 && shuttleY < 1.85) {
         return { shotType: 'net', isJumpSmash: false };
       }
       return { shotType: 'drop', isJumpSmash: false };
@@ -1941,21 +2126,35 @@ export class BadmintonGame {
       }
       return { shotType: 'smash', isJumpSmash: wantsJump || (shuttleY >= 2.1 && actor.stamina > 35) };
     }
-    if (cmd === 'drop' && actor.pos.z < 2.98 && shuttleY < 1.85) {
+    if (cmd === 'drop' && frameZ < 2.98 && shuttleY < 1.85) {
       return { shotType: 'net', isJumpSmash: false };
     }
     return { shotType: cmd, isJumpSmash: false };
   }
 
+  /** Aim point for a human stroke in world space (computed in the player's frame, see PlayerController) */
   private computeHumanAimTarget(
     actor: ProceduralCharacter,
     shotType: ShotType,
-    moveVec: { x: number; z: number }
+    moveVec: { x: number; z: number },
+    aim: ControllerAim | null
+  ): { x: number; z: number } {
+    const s = this.sideSign(actor.team);
+    const f = this.computeHumanAimFrame(actor, shotType, moveVec, aim, s);
+    return { x: s * f.x, z: s * f.z };
+  }
+
+  private computeHumanAimFrame(
+    actor: ProceduralCharacter,
+    shotType: ShotType,
+    moveVec: { x: number; z: number },
+    aim: ControllerAim | null,
+    s: 1 | -1
   ): { x: number; z: number } {
     const doubles = this.rules.isDoubles();
     const halfW = doubles ? COURT.HALF_DOUBLES_WIDTH - 0.24 : COURT.HALF_SINGLES_WIDTH - 0.22;
 
-    if (this.usingTouchAim()) {
+    if (aim && aim.kind === 'touch') {
       // Touch SET joystick: left/right = line, up = deeper / down = shorter within each shot's sensible range
       const range: Record<ShotType, [number, number]> = {
         net: [-0.7, -1.6],
@@ -1967,13 +2166,13 @@ export class BadmintonGame {
         serve: [-2.0, -6.3],
       };
       const [shortZ, deepZ] = range[shotType];
-      const x = THREE.MathUtils.clamp(this.touchCtx.aimX, -halfW, halfW);
-      return { x, z: THREE.MathUtils.lerp(shortZ, deepZ, this.touchCtx.aimDepth) };
+      const x = THREE.MathUtils.clamp(aim.x, -halfW, halfW);
+      return { x, z: THREE.MathUtils.lerp(shortZ, deepZ, aim.depth) };
     }
 
-    if (this.config.controlMode !== 'keyboard' && this.input.hasPointerMoved) {
-      const x = THREE.MathUtils.clamp(this.input.mouseAimWorld.x, -halfW, halfW);
-      let z = this.input.mouseAimWorld.z;
+    if (aim && aim.kind === 'mouse') {
+      const x = THREE.MathUtils.clamp(aim.x, -halfW, halfW);
+      let z = aim.z;
       // Keep shot depths physically sensible for each shot type
       if (shotType === 'net') z = THREE.MathUtils.clamp(z, -1.65, -0.62);
       else if (shotType === 'drop') z = THREE.MathUtils.clamp(z, -2.55, -1.05);
@@ -1985,7 +2184,7 @@ export class BadmintonGame {
 
     // Pure keyboard directional aiming
     const aimX = THREE.MathUtils.clamp(
-      moveVec.x !== 0 ? moveVec.x * halfW * 0.86 : -actor.pos.x * 0.35 + (Math.random() - 0.5) * 0.8,
+      moveVec.x !== 0 ? moveVec.x * halfW * 0.86 : -(s * actor.pos.x) * 0.35 + (simRandom() - 0.5) * 0.8,
       -halfW,
       halfW
     );
@@ -2018,14 +2217,9 @@ export class BadmintonGame {
     return this.input.touchEnabled && (this.input.lastAimSource === 'touch' || !this.input.hasPointerMoved);
   }
 
-  /** Intended shot depth (metres from the net) used to pick auto strokes */
-  private getHumanAimDepth(): number {
-    return Math.abs(this.usingTouchAim() ? this.touchAimWorld.z : this.input.mouseAimWorld.z);
-  }
-
   private getHumanActor(): ProceduralCharacter | null {
-    const actor = this.nearPlayers[this.controlledNearIndex] ?? null;
-    return actor && actor.isHumanControlled ? actor : null;
+    const actor = this.localPlayers()[this.controlledNearIndex] ?? null;
+    return actor && actor.isHumanControlled && !this.localCtrlOverride ? actor : null;
   }
 
   /**
@@ -2041,12 +2235,13 @@ export class BadmintonGame {
       return { t: sh.contactT, y: smp?.y ?? 1.5, z: smp?.z ?? actor.pos.z };
     }
     if (!pred || pred.willHitNet) return null;
+    const s = this.sideSign(actor.team);
     const now = this.shuttlePhysics.flightTime;
     let best: { t: number; y: number; z: number } | null = null;
     let bestScore = Infinity;
     for (const smp of pred.samples) {
       if (smp.t < now + 0.02 || smp.t > now + 0.7) continue;
-      if (smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) continue;
+      if (s * smp.z < -0.15 || smp.y < 0.22 || smp.y > 2.95) continue;
       const dist = Math.hypot(smp.x - actor.pos.x, smp.z - actor.pos.z);
       if (dist > 1.45) continue;
       const score = dist + (smp.t - now) * 0.4;
@@ -2064,7 +2259,7 @@ export class BadmintonGame {
     const ctx = this.touchCtx;
     const actor = this.phase === 'rally' ? this.getHumanActor() : null;
     const shuttle = this.shuttlePhysics;
-    const incoming = !!actor && shuttle.active && shuttle.lastHitterTeam === 'far';
+    const incoming = !!actor && shuttle.active && shuttle.lastHitterTeam === this.oppTeam(actor.team);
     const est = incoming && actor ? this.estimateHumanContact(actor) : null;
 
     if (!est || !actor) {
@@ -2093,7 +2288,7 @@ export class BadmintonGame {
     const j = this.input.getTouchAimVector();
     const steer = Math.hypot(j.x, j.z) > 0.18;
     const halfW = this.rules.isDoubles() ? COURT.HALF_DOUBLES_WIDTH - 0.24 : COURT.HALF_SINGLES_WIDTH - 0.22;
-    const ax = actor ? -actor.pos.x * 0.45 : 0;
+    const ax = actor ? -(this.sideSign(actor.team) * actor.pos.x) * 0.45 : 0;
     ctx.aimX = steer ? THREE.MathUtils.clamp(j.x * 1.15, -1, 1) * halfW * 0.92 : ax;
     ctx.aimDepth = steer ? THREE.MathUtils.clamp(0.55 - j.z * 0.5, 0, 1) : 0.55;
     this.touchAimWorld.set(THREE.MathUtils.clamp(ctx.aimX, -halfW, halfW), 0, -(1.0 + ctx.aimDepth * 5.3));
@@ -2190,7 +2385,7 @@ export class BadmintonGame {
       lastGradeAge: this.elapsed - ctx.lastGradeAt,
       playerScreen,
       canServe:
-        this.phase === 'serve_ready' && this.rules.servingTeam === 'near' && this.config.controlMode !== 'ai_vs_ai',
+        this.phase === 'serve_ready' && this.rules.servingTeam === this.localSide && this.config.controlMode !== 'ai_vs_ai',
     };
   }
 
@@ -2520,7 +2715,7 @@ export class BadmintonGame {
     });
     this.venueManager.triggerCelebration(info.winner);
 
-    this.audio.playPointChime(info.winner === 'near');
+    this.audio.playPointChime(info.winner === this.localSide);
     this.audio.playCrowdCheer(info.rallyLength >= 6 || info.isMatchPoint || info.wasNetCord);
 
     const isAiVsAi = this.config.controlMode === 'ai_vs_ai';
@@ -2543,32 +2738,32 @@ export class BadmintonGame {
       this.showBanner(
         isAiVsAi
           ? `CHAMPION · ${winnerName} 奪冠！`
-          : info.matchWonBy === 'near'
+          : info.matchWonBy === this.localSide
             ? 'CHAMPION! 贏得比賽！'
             : 'MATCH OVER 對手獲勝',
-        info.matchWonBy === 'near' ? 'gold' : isAiVsAi ? 'sky' : 'crimson',
+        info.matchWonBy === this.localSide ? 'gold' : isAiVsAi ? 'sky' : 'crimson',
         3.2
       );
     } else if (info.setWonBy) {
       this.showBanner(
         isAiVsAi
           ? `SET WON · ${winnerName} 拿下本局`
-          : info.setWonBy === 'near'
+          : info.setWonBy === this.localSide
             ? 'SET WON 拿下本局！'
             : 'SET LOST 失掉本局',
-        info.setWonBy === 'near' ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
+        info.setWonBy === this.localSide ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
         2.4
       );
     } else {
       const prefix = isAiVsAi
         ? `${winnerName} · `
-        : info.winner === 'near'
+        : info.winner === this.localSide
           ? 'YOU · '
           : 'OPP · ';
       const gp = info.isMatchPoint ? ' — MATCH POINT!' : info.isGamePoint ? ' — GAME POINT!' : '';
       this.showBanner(
         `${prefix}${reasonText}${gp}`,
-        info.winner === 'near' ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
+        info.winner === this.localSide ? 'emerald' : isAiVsAi ? 'sky' : 'crimson',
         2.0
       );
     }
@@ -2591,8 +2786,9 @@ export class BadmintonGame {
   }
 
   private emitUIState(): void {
-    const controlled = this.nearPlayers[this.controlledNearIndex] ?? this.nearPlayers[0];
-    const partner = this.nearPlayers.length > 1 ? this.nearPlayers[this.controlledNearIndex === 0 ? 1 : 0] : null;
+    const team = this.localPlayers();
+    const controlled = team[this.controlledNearIndex] ?? team[0];
+    const partner = team.length > 1 ? team[this.controlledNearIndex === 0 ? 1 : 0] : null;
     this.uiCallback({
       phase: this.phase,
       config: { ...this.config },
@@ -2607,7 +2803,7 @@ export class BadmintonGame {
       lastShotInfo: this.lastShotInfo,
       canHumanServe:
         this.phase === 'serve_ready' &&
-        this.rules.servingTeam === 'near' &&
+        this.rules.servingTeam === this.localSide &&
         this.config.controlMode !== 'ai_vs_ai',
       isPaused: this.isPaused,
       lastPointInfo: this.lastPointInfo,

@@ -6,6 +6,8 @@ import { MotionRecorder } from './debug/MotionRecorder';
 import { StickFigureOverlay } from './debug/StickFigureOverlay';
 import { getMotionFlags } from './characters/MotionConfig';
 import { startVideoMatch } from './debug/videomatch/VideoMatchMode';
+import { setSimSeed } from './engine/Rng';
+import { BotController } from './game/BotController';
 
 const canvasContainer = document.getElementById('canvas-container')!;
 const hudRoot = document.getElementById('hud-root')!;
@@ -76,6 +78,20 @@ if (params.has('stats') || params.has('motionlog')) {
     document.body.appendChild(hud);
     setInterval(() => (hud.textContent = rec.compact()), 1000);
   }
+}
+
+// Online play Phase 0 / 1 test switches:
+//  ?simseed=N      seeded simulation random stream (same seed = same match whatever the renderer does)
+//  ?fixedstep      fixed 60 Hz steps with an accumulator (the online host runs this way)
+//  ?cosmetichitstop  hit-stop slows only the camera, never the simulation
+//  ?side=far       play from the far half (camera, aim and keys mirrored) against the AI
+//  ?bot[=seed]     a scripted test player drives the local slot through the human code path
+if (params.has('simseed')) setSimSeed(Number(params.get('simseed')));
+if (params.has('fixedstep')) game.fixedStep60 = true;
+if (params.has('cosmetichitstop')) game.cosmeticHitStop = true;
+if (params.get('side') === 'far') game.setLocalSide('far');
+if (params.has('bot')) {
+  game.setLocalControllerOverride(new BotController(() => game.getSimTime(), Number(params.get('bot')) || 7));
 }
 
 // Video-match mode (?videomatch, key V): line the game camera up with a real match video (src/debug/videomatch)
