@@ -3,9 +3,13 @@
 //   ALLOWED_ORIGINS  comma-separated page origins allowed to open the WebSocket, e.g.
 //                    https://island-open-badminton-15336101658.asia-east1.run.app,localhost
 //                    ('localhost' allows http://localhost:* and http://127.0.0.1:* for development; empty = any)
-// Endpoints: GET /healthz (CORS-enabled, used by the page to wake a sleeping free instance), WebSocket /ws.
+//   CF_TURN_KEY_ID, CF_TURN_KEY_API_TOKEN (or TURN_URLS, TURN_USERNAME, TURN_CREDENTIAL)  TURN relay, see ice.mjs
+// Endpoints: GET /healthz (CORS-enabled, used by the page to wake a sleeping free instance),
+//            GET /ice (ICE servers for the page: STUN, plus short-lived TURN credentials when configured),
+//            WebSocket /ws.
 import http from 'node:http';
 import { attachSignalling, originAllowed, parseAllowedOrigins, signallingStats } from './signal-core.mjs';
+import { handleIceRequest, iceOriginOk } from './ice.mjs';
 
 const PORT = Number(process.env.PORT) || 8787;
 const allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
@@ -26,6 +30,10 @@ const server = http.createServer((req, res) => {
   if (urlPath === '/healthz') {
     res.writeHead(200, { ...cors, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ ok: true, ...signallingStats() }));
+    return;
+  }
+  if (urlPath === '/ice' && req.method === 'GET') {
+    void handleIceRequest(req, res, { cors, originOk: iceOriginOk(req, allowedOrigins) });
     return;
   }
   if (urlPath === '/') {

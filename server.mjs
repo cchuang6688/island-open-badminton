@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { attachSignalling, parseAllowedOrigins } from './signal/signal-core.mjs';
+import { handleIceRequest, iceOriginOk } from './signal/ice.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.join(__dirname, 'dist');
@@ -35,6 +36,12 @@ const server = http.createServer((req, res) => {
   if (urlPath === '/island-config.json') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
     res.end(JSON.stringify({ signalUrl: process.env.SIGNAL_URL || null }));
+    return;
+  }
+
+  // ICE servers for same-origin signalling (the page asks the signalling server it uses; see signal/ice.mjs)
+  if (urlPath === '/ice' && req.method === 'GET' && process.env.SIGNAL !== 'off') {
+    void handleIceRequest(req, res, { originOk: iceOriginOk(req, parseAllowedOrigins(process.env.ALLOWED_ORIGINS)) });
     return;
   }
 

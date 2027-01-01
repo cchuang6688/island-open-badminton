@@ -16,7 +16,51 @@ export type RtcSignal =
   | { kind: 'answer'; sdp: string }
   | { kind: 'candidate'; candidate: RTCIceCandidateInit | null };
 
-export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [{ urls: 'stun:stun.l.google.com:19302' }];
+export const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
+  { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+];
+
+/** True when the URL parameters set the ICE servers themselves (?stun= or ?turn=): they win over /ice. */
+export function iceOverriddenByUrl(search: URLSearchParams): boolean {
+  return search.has('stun') || search.has('turn');
+}
+
+/** What happened during ICE, for the lobby's diagnosis line and for bug reports. */
+export interface RtcDiag {
+  /** Candidate types this side found: host (local network), srflx (public address via STUN), relay (TURN). */
+  local: Record<string, number>;
+  /** Candidate types received from the other side. */
+  remote: Record<string, number>;
+  /** Whether the ICE server list had a TURN entry. */
+  turnConfigured: boolean;
+  gathering: string;
+  ice: string;
+  /** onicecandidateerror events: code and server, e.g. '701 stun:…' (unreachable) or '401 turn:…' (bad credentials). */
+  errors: string[];
+  /** Candidate pair states at the end, e.g. { failed: 4, 'in-progress': 1 }. */
+  pairs: Record<string, number>;
+  /** Selected pair's types when connected, e.g. 'srflx/srflx' or 'relay/host'. */
+  selected: string | null;
+}
+
+function candidateType(c: { type?: string | null; candidate?: string } | null | undefined): string | null {
+  if (!c) return null;
+  if (c.type) return c.type;
+  const m = / typ (\w+)/.exec(c.candidate || '');
+  return m ? m[1] : null;
+}
+
+/** One line, e.g. '本機 host2 srflx1 relay0｜對方 host1 srflx0 relay0｜中繼 未設定｜ICE failed'. */
+export function formatDiag(d: RtcDiag | null | undefined): string {
+  if (!d) return '';
+  const types = (r: Record<string, number>) => ['host', 'srflx', 'relay'].map((t) => `${t}${r[t] || 0}`).join(' ');
+  const parts = [`本機 ${types(d.local)}`, `對方 ${types(d.remote)}`, `中繼 ${d.turnConfigured ? '有' : '未設定'}`, `ICE ${d.ice}`];
+  if (d.selected) parts.push(`路徑 ${d.selected}`);
+  const pairs = Object.entries(d.pairs).map(([k, v]) => `${k}${v}`).join(' ');
+  if (pairs) parts.push(`配對 ${pairs}`);
+  if (d.errors.length) parts.push(`錯誤 ${d.errors.slice(-3).join('、')}`);
+  return parts.join('｜');
+}
 
 /**
  * ICE servers from URL parameters:
@@ -83,6 +127,7 @@ export class RtcTransport implements Transport {
   droppedUnreliable = 0;
   /** performance.now() when the transport became open. */
   openedAt: number | null = null;
+  readonly diag: RtcDiag;
 
   private readonly sig: (data: RtcSignal) => void;
   private readonly o: { statsIntervalMs: number; disconnectTimeoutMs: number; maxUnreliableBuffered: number };
@@ -108,11 +153,31 @@ export class RtcTransport implements Transport {
     };
     const PC = opts.PeerConnection ?? (globalThis as any).RTCPeerConnection;
     if (typeof PC !== 'function') throw new Error('RtcTransport: WebRTC is not available in this browser');
-    this.pc = new PC(opts.config ?? { iceServers: DEFAULT_ICE_SERVERS });
+    const config = opts.config ?? { iceServers: DEFAULT_ICE_SERVERS };
+    this.pc = new PC(config);
     const pc = this.pc;
+    this.diag = {
+      local: {},
+      remote: {},
+      turnConfigured: (config.iceServers || []).some((sv) =>
+        (Array.isArray(sv.urls) ? sv.urls : [sv.urls]).some((u) => /^turns?:/.test(String(u)))
+      ),
+      gathering: 'new',
+      ice: 'new',
+      errors: [],
+      pairs: {},
+      selected: null,
+    };
     pc.onicecandidate = (ev) => {
       if (this.state === 'closed') return;
+      const t = candidateType(ev.candidate);
+      if (t) this.diag.local[t] = (this.diag.local[t] || 0) + 1;
       this.sig({ kind: 'candidate', candidate: ev.candidate ? ev.candidate.toJSON() : null });
+    };
+    pc.onicegatheringstatechange = () => (this.diag.gathering = pc.iceGatheringState);
+    pc.oniceconnectionstatechange = () => (this.diag.ice = pc.iceConnectionState);
+    (pc as any).onicecandidateerror = (ev: any) => {
+      if (this.diag.errors.length < 20) this.diag.errors.push(`${ev.errorCode ?? '?'} ${String(ev.url ?? '').replace(/\?.*$/, '')}`.trim());
     };
     pc.onconnectionstatechange = () => this.onPcState(pc.connectionState);
     if (this.role === 'guest') {
@@ -154,6 +219,8 @@ export class RtcTransport implements Transport {
         await this.flushCandidates();
       } else if (m.kind === 'candidate') {
         const c = (m as any).candidate ?? null;
+        const t = candidateType(c);
+        if (t) this.diag.remote[t] = (this.diag.remote[t] || 0) + 1;
         if (!this.remoteSet) this.pendingCandidates.push(c);
         else await this.addCandidate(c);
       }
@@ -226,6 +293,21 @@ export class RtcTransport implements Transport {
     const lt = local?.candidateType;
     const rt = remote?.candidateType;
     if (lt || rt) this.path = lt === 'relay' || rt === 'relay' ? 'relay' : 'direct';
+    if (lt || rt) this.diag.selected = `${lt ?? '?'}/${rt ?? '?'}`;
+  }
+
+  /** Counts candidate pair states now (for the diagnosis after a failure). */
+  async snapshotPairs(): Promise<void> {
+    try {
+      const report = await this.pc.getStats();
+      const pairs: Record<string, number> = {};
+      report.forEach((st: any) => {
+        if (st.type === 'candidate-pair') pairs[st.state] = (pairs[st.state] || 0) + 1;
+      });
+      this.diag.pairs = pairs;
+    } catch {
+      // closed
+    }
   }
 
   private attachChannel(ch: RTCDataChannel): void {
@@ -258,7 +340,11 @@ export class RtcTransport implements Transport {
 
   private onPcState(s: RTCPeerConnectionState): void {
     if (this.state === 'closed') return;
-    if (s === 'failed') return this.shutdown('ice_failed');
+    if (s === 'failed') {
+      // keep the candidate pair states for the diagnosis, then close
+      void this.snapshotPairs().finally(() => this.shutdown('ice_failed'));
+      return;
+    }
     if (s === 'closed') return this.shutdown('connection_closed');
     if (s === 'disconnected') {
       if (!this.disconnectTimer) {
@@ -322,7 +408,7 @@ export interface ConnectRtcOptions {
   iceServers?: RTCIceServer[];
   /** Full configuration, e.g. getRtcConfig(new URLSearchParams(location.search)). */
   config?: RTCConfiguration;
-  /** Give up after this long (default 15000 ms). */
+  /** Give up after this long (default 20000 ms). */
   timeoutMs?: number;
   /** Passed through to RtcTransport. */
   transportOptions?: Partial<Omit<RtcTransportOptions, 'role' | 'signal' | 'config'>>;
@@ -332,6 +418,8 @@ export interface ConnectRtcOptions {
  * reason of RtcTransport ('ice_failed', 'setup_failed', ...). */
 export class RtcConnectError extends Error {
   reason: string;
+  /** What ICE did before it gave up (see formatDiag). */
+  diag: RtcDiag | null = null;
   constructor(reason: string, message?: string) {
     super(message ?? `WebRTC connection failed: ${reason}`);
     this.name = 'RtcConnectError';
@@ -346,7 +434,7 @@ export class RtcConnectError extends Error {
  */
 export function connectRtc(opts: ConnectRtcOptions): Promise<RtcTransport> {
   const { signal, role } = opts;
-  const timeoutMs = opts.timeoutMs ?? 15000;
+  const timeoutMs = opts.timeoutMs ?? 20000;
   const config: RTCConfiguration = opts.config ?? { iceServers: opts.iceServers ?? DEFAULT_ICE_SERVERS };
   return new Promise<RtcTransport>((resolve, reject) => {
     let done = false;
@@ -361,8 +449,13 @@ export function connectRtc(opts: ConnectRtcOptions): Promise<RtcTransport> {
       if (done) return;
       done = true;
       for (const c of cleanups) c();
-      t.close(reason);
-      reject(new RtcConnectError(reason, message));
+      const err = new RtcConnectError(reason, message);
+      err.diag = t.diag;
+      // read the candidate pair states before closing, then reject
+      void t.snapshotPairs().finally(() => {
+        t.close(reason);
+        reject(err);
+      });
     };
     const offSignal = signal.on('signal', (m) => void t.handleSignal(m.data));
     const offLeft = signal.on('peer-left', () => {

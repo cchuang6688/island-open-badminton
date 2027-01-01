@@ -16,3 +16,9 @@ services:
         value: https://island-open-badminton-15336101658.asia-east1.run.app,localhost
       - key: NODE_VERSION
         value: "22"
+      # TURN relay (Cloudflare Realtime TURN): Render asks for these when the Blueprint is created; leave them
+      # empty for direct connections only. The token stays on the server; pages get short-lived credentials.
+      - key: CF_TURN_KEY_ID
+        sync: false
+      - key: CF_TURN_KEY_API_TOKEN
+        sync: false

@@ -2,7 +2,7 @@
 // covered by run-rtc-selftest.mjs in headless Chromium).   node --test tools/net/rtc-logic.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { RtcTransport, getIceServers, getRtcConfig, connectRtc, RtcConnectError } from '../../src/net/RtcTransport.ts';
+import { RtcTransport, getIceServers, getRtcConfig, connectRtc, DEFAULT_ICE_SERVERS, RtcConnectError } from '../../src/net/RtcTransport.ts';
 
 class FakeChannel {
   constructor(label, opts) {
@@ -74,7 +74,8 @@ class FakePC {
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
 test('ICE config from URL parameters', () => {
-  assert.deepEqual(getIceServers(new URLSearchParams('')), [{ urls: 'stun:stun.l.google.com:19302' }]);
+  assert.deepEqual(getIceServers(new URLSearchParams('')), DEFAULT_ICE_SERVERS);
+  assert.ok(DEFAULT_ICE_SERVERS[0].urls.includes('stun:stun.l.google.com:19302'));
   assert.deepEqual(getIceServers(new URLSearchParams('stun=none')), []);
   assert.deepEqual(getIceServers(new URLSearchParams('stun=none&turn=turn:t.example:3478&turnuser=u&turncred=p')), [
     { urls: ['turn:t.example:3478'], username: 'u', credential: 'p' },
@@ -124,6 +125,7 @@ test('host: channels, offer, early candidates queued until the answer, open, sta
   pc.channels[0].onmessage({ data: 'r' });
   assert.deepEqual(got, [['unreliable', 'u'], ['reliable', 'r']]);
   pc._state('failed');
+  await new Promise((r) => setTimeout(r, 0)); // the pair states are read (getStats) before the close
   assert.deepEqual(states, [['open', undefined], ['closed', 'ice_failed']]);
   assert.equal(t.closeReason, 'ice_failed');
 });

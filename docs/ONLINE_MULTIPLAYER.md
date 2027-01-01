@@ -2,7 +2,11 @@
 
 Status: Phases 0-3 of the online plan, plus the first Phase 4 piece (guest presses carry the contact chosen
 on screen; the host swings there, or rewinds only the shuttle for presses up to 150 ms late). Singles only; doubles, reconnect, change of ends and cheating checks
-are later phases. No TURN server is configured yet, so players behind strict NATs may not connect.
+are later phases. ICE servers come from the signalling server's `GET /ice` (STUN, plus short-lived TURN
+credentials when `CF_TURN_KEY_ID`/`CF_TURN_KEY_API_TOKEN` or `TURN_URLS`/`TURN_USERNAME`/`TURN_CREDENTIAL`
+are set, see signal/README.md). Without TURN, players that can't reach each other directly (carrier NAT on
+mobile data, some Wi-Fi) can't connect; the lobby then shows a diagnosis line (candidate types found on each
+side, whether a relay was offered, ICE state, STUN/TURN errors).
 
 ## How it works
 - The player who creates a room is the **host** and stays on the near half. The host's browser runs the whole
@@ -31,7 +35,7 @@ URL switches (tests / debugging):
 | `?host`, `?join=CODE` | create / join at once |
 | `?signal=ws://host:port/ws` | other signalling server (overrides `/island-config.json`) |
 | `?nocontact` | guest presses without the chosen contact (Phase 3 behaviour) |
-| `?stun=none`, `?stun=stun:...`, `?turn=turn:..&turnuser=..&turncred=..`, `?relay=1` | ICE configuration |
+| `?stun=none`, `?stun=stun:...`, `?turn=turn:..&turnuser=..&turncred=..`, `?relay=1` | ICE configuration (overrides `/ice`) |
 | `?netsim=latencyMs,jitterMs,lossPct` | simulated network on what this side sends |
 | `?side=far` | offline: play the far half against the AI |
 | `?simseed=N`, `?fixedstep`, `?cosmetichitstop` | Phase 0 switches (the online host turns these on) |
